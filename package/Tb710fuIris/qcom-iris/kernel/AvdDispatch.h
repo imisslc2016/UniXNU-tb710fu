@@ -4,6 +4,7 @@
 #include "AvdCreate.h"
 #include "AvdSequence.h"
 #include "AvdCapability.h"
+#include "AvdTile.h"
 
 namespace avd26 {
 struct Activity {
@@ -13,6 +14,11 @@ struct Activity {
     uint32_t surfaces, coded, mapFault, submitFault;
     uint32_t unsupported, invalid, rejectedProfile;
     uint32_t tileRejected, busyTarget, busyOutput, busyReserve, sequenceGap, queueTimeout;
+    uint32_t tileSessions, tileDelivered, tileStaged;
+    // Completed tile copies only. Durations are cumulative Mach ticks.
+    uint64_t tileReadBytes, tileWriteBytes, tileFlushBytes, tileOffsets;
+    uint64_t tileReadTicks, tileMapTicks, tileCopyTicks, tileFlushTicks;
+    void add(uint64_t &field, uint64_t n) { __atomic_fetch_add(&field, n, __ATOMIC_RELAXED); }
     void record(uint32_t &field, uint32_t value) { __atomic_store_n(&field, value, __ATOMIC_RELAXED); }
     void count(uint32_t &value) { __atomic_fetch_add(&value, 1u, __ATOMIC_RELAXED); }
     void fail(uint32_t method, uint32_t status) {
@@ -41,7 +47,8 @@ struct Stream {
     }
 
     static SequenceStatus negotiateStatus(const UserParserProfile &abi, Bytes in, const Configuration &cfg, Stream &out,
-                                          uint32_t *spsProfile = nullptr, bool *tileRejected = nullptr) {
+                                          uint32_t *spsProfile = nullptr, bool *tileRejected = nullptr,
+                                          bool (*claimGrid)() = nullptr) {
         if (tileRejected) *tileRejected = false;
         if (!abi.valid() || !in.matches(Method::Create) || word(in.data + 0x11c) != 6) return SequenceStatus::Invalid;
         const auto codec = Codec(word(in.data + 0x15c));
@@ -51,12 +58,14 @@ struct Stream {
         const Stream stream{abi, codec, seq.width, seq.height, seq.profile, seq.depth, seq.level};
         if (word(in.data) != stream.width || word(in.data + 4) != ((stream.height + 15u) & ~15u))
             return SequenceStatus::Invalid;
-        // The tile decoder pipelines several pieces into the same canvas.
-        // Frames::reserve requires exclusive ownership of a destination until
-        // completion. A synchronous Busy hereafter strands the client's CPBs.
-        // Decline at Create, before allocating a queue or accepting a tile.
-        // Use the tile flag from prepareReply, not the normalized SPS profile.
+        // Default to software before accepting any CPBs. A one-shot trial
+        // may admit only the 8-bit Main grid covered by our replay.
         if (codec == Codec::HEVC && in.data[0x158] == 1) {
+            if (stream.valid() && claimGrid && Tile::eligible(stream.width, stream.height, stream.profileId,
+                stream.depth, stream.level, cfg.lengthBytes) && claimGrid()) {
+                out = stream;
+                return SequenceStatus::Ok;
+            }
             if (tileRejected) *tileRejected = true;
             return SequenceStatus::Unsupported;
         }

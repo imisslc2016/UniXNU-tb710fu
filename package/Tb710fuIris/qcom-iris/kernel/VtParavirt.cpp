@@ -360,6 +360,16 @@ static int vt_paravirt_sysctl(struct sysctl_oid *oidp, void *, int, struct sysct
 
 static struct sysctl_oid vt_paravirt_oid;
 static struct sysctl_oid iris_avd_oid;
+extern "C" int tb710fu_grid_trial(int);
+static struct sysctl_oid iris_grid_oid;
+static int iris_grid_sysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int value = tb710fu_grid_trial(-1);
+    const int err = sysctl_handle_int(oid, &value, 0, req);
+    if (err || !req->newptr) return err;
+    if (value != 0 && value != 1) return EINVAL;
+    tb710fu_grid_trial(value);
+    return 0;
+}
 
 // Report automatic registration and allow a root-only manual request
 // when automatic registration was disabled for this boot.
@@ -406,6 +416,15 @@ int vt_paravirt_attach(void) {
     iris_avd_oid.oid_descr = "Iris33 clear AVD registration state";
     iris_avd_oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&iris_avd_oid);
+    iris_grid_oid.oid_parent = &sysctl__kern_children;
+    iris_grid_oid.oid_number = OID_AUTO;
+    iris_grid_oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    iris_grid_oid.oid_name = "tb710fu_iris33_grid_trial";
+    iris_grid_oid.oid_handler = iris_grid_sysctl;
+    iris_grid_oid.oid_fmt = "I";
+    iris_grid_oid.oid_descr = "One eligible 1024x1024 HEIC Main tile session within 30 s";
+    iris_grid_oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&iris_grid_oid);
     if (!enabled) return 0;
     const int result = publish();
     uint32_t native = 1;

@@ -16,8 +16,8 @@ static NSString *digest(const void *bytes, size_t n) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc != 3 || (strcmp(argv[1], "full") && strcmp(argv[1], "thumb"))) {
-            fprintf(stderr, "usage: %s full|thumb local.heic\n", argv[0]);
+        if ((argc != 3 && argc != 4) || (strcmp(argv[1], "full") && strcmp(argv[1], "thumb"))) {
+            fprintf(stderr, "usage: %s full|thumb local.heic [fresh.rgba]\n", argv[0]);
             return 2;
         }
         const bool thumb = !strcmp(argv[1], "thumb");
@@ -29,6 +29,7 @@ int main(int argc, char **argv) {
         CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)input, NULL);
         if (!src) return 2;
         size_t index = CGImageSourceGetPrimaryImageIndex(src);
+        double sourceReady = NSProcessInfo.processInfo.systemUptime;
         NSDictionary *opts = @{
             (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES,
             (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
@@ -40,6 +41,7 @@ int main(int argc, char **argv) {
             : CGImageSourceCreateImageAtIndex(src, index, NULL);
         CFRelease(src);
         if (!image) return 2;
+        double imageReady = NSProcessInfo.processInfo.systemUptime;
         size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
         size_t limit = thumb ? 512 : 8192;
         if (!w || !h || w > limit || h > limit) return 2;
@@ -51,7 +53,10 @@ int main(int argc, char **argv) {
         if (!ctx) return 2;
         CGContextSetBlendMode(ctx, kCGBlendModeCopy);
         CGContextClearRect(ctx, CGRectMake(0, 0, w, h));
+        // A lazy ImageIO decode may occur inside DrawImage.
+        double contextReady = NSProcessInfo.processInfo.systemUptime;
         CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image);
+        double drawn = NSProcessInfo.processInfo.systemUptime;
         CGImageRelease(image);
         unsigned char *data = CGBitmapContextGetData(ctx);
         double ms = (NSProcessInfo.processInfo.systemUptime - start) * 1000;
@@ -60,9 +65,20 @@ int main(int argc, char **argv) {
         while (i < w*h && !memcmp(data, data+4*i, 4)) ++i;
         if (i == w*h) return 3; // Require a nonuniform test picture.
         NSString *rgba = digest(data, 4*w*h);
+        // Optional capture for numeric comparison. Save only after timing the draw.
+        if (argc == 4) {
+            NSData *raw = [NSData dataWithBytesNoCopy:data length:4*w*h freeWhenDone:NO];
+            if (![raw writeToFile:@(argv[3]) options:NSDataWritingWithoutOverwriting error:NULL]) {
+                CGContextRelease(ctx);
+                return 4;
+            }
+        }
         CGContextRelease(ctx);
         printf("{\"mode\":\"%s\",\"input\":\"%s\",\"index\":%zu,\"width\":%zu,\"height\":%zu,"
-               "\"rgba\":\"%s\",\"render_ms\":%.3f}\n", argv[1], sha.UTF8String, index, w, h, rgba.UTF8String, ms);
+               "\"rgba\":\"%s\",\"render_ms\":%.3f,\"source_ms\":%.3f,\"image_ms\":%.3f,"
+               "\"context_ms\":%.3f,\"draw_ms\":%.3f}\n", argv[1], sha.UTF8String, index, w, h,
+               rgba.UTF8String, ms, (sourceReady-start)*1000, (imageReady-sourceReady)*1000,
+               (contextReady-imageReady)*1000, (drawn-contextReady)*1000);
         return 0;
     }
 }

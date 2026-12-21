@@ -84,10 +84,17 @@ extern int tb710fu_iris33_trigger(int start);
 static int iris33_status_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)oidp; (void)arg1; (void)arg2;
-    char buf[1024];
-    buf[0] = '\0';
-    (void)tb710fu_iris33_report(buf, sizeof(buf));
-    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+    const size_t capacity = 2048;
+    char *buf = IOMallocData(capacity);
+    if (!buf) return ENOMEM;
+    unsigned count = tb710fu_iris33_report(buf, capacity);
+    int err = EOVERFLOW;
+    if (count && count < capacity) {
+        buf[count] = '\0';
+        err = SYSCTL_OUT(req, buf, count + 1);
+    }
+    IOFreeData(buf, capacity);
+    return err;
 }
 
 static int iris33_start_sysctl SYSCTL_HANDLER_ARGS

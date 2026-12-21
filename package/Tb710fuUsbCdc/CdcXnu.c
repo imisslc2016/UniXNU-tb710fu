@@ -1114,9 +1114,13 @@ static void cdc_exec_pending_cmd(void)
         else
             cdc_log("TB710FU SHELL: iris unavailable\n");
         if (tb710fu_iris33_report) {
-            char iris_buf[768];
-            if (tb710fu_iris33_report(iris_buf, sizeof(iris_buf)))
-                cdc_log("%s", iris_buf);
+            const size_t capacity = 2048;
+            char *iris_buf = IOMallocData(capacity);
+            if (iris_buf) {
+                const unsigned n = tb710fu_iris33_report(iris_buf, capacity);
+                if (n && n < capacity) tb710fu_cdc_log_tap_append(iris_buf, n);
+                IOFreeData(iris_buf, capacity);
+            }
         }
         return;
     } else if (cmd >= 7u && cmd <= 10u) {

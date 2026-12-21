@@ -89,7 +89,7 @@ struct Connection {
         uint32_t spsProfile = 0;
         if (!copyin(address, copy, length) && configuration(in, {copy, length}, config)) {
             bool tileRejected = false;
-            status = Stream::negotiateStatus(profile, in, config, stream, &spsProfile, &tileRejected);
+            status = Stream::negotiateStatus(profile, in, config, stream, &spsProfile, &tileRejected, claimGridTrial);
             if (tileRejected) activity.count(activity.tileRejected);
             if (status == SequenceStatus::Ok) queue = openQueue(receiver, config, stream.height, stream.codec);
         }
@@ -110,6 +110,7 @@ struct Connection {
         }
         thread_deallocate(thread);
         worker = true;
+        if (queue->tiles) activity.count(activity.tileSessions);
         stage = Stage::Running;
         activity.count(activity.creates);
         return kIOReturnSuccess;
@@ -231,7 +232,16 @@ struct Connection {
             }
             case Method::Map: return map(in, out);
             case Method::Unmap: return unmap(in);
-            case Method::Submit: return submit(in);
+            case Method::Submit: {
+                const auto result = submit(in);
+                // A rejected tile breaks the client's sequence. Ensure the
+                // worker fails outstanding slots now instead of stranding CPBs.
+                if (result && queue && queue->tiles) {
+                    queue->failed = true;
+                    wake();
+                }
+                return result;
+            }
             case Method::Destroy:
                 if (word(in.data)) return kIOReturnBadArgument;
                 // A rejected Create still owns the registered callback.

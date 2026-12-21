@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include "AvdWire.h"
+#include "AvdTile.h"
 
 namespace avd26 {
 // Correlate CAPTURE timestamps, never OUTPUT indices, with the decoder's
@@ -10,6 +11,7 @@ public:
     struct Frame {
         int64_t tag;
         uint32_t sequence, surfaceId;
+        Tile tile{};
         uint32_t slot() const { return sequence & 15; }
         template<class Word> void arguments(Word (&args)[6], int32_t status = 0) const {
             args[0] = 0;
@@ -23,10 +25,11 @@ public:
         if (tag > 0) for (const auto &f : pending) if (f.tag == tag) return &f;
         return nullptr;
     }
-    int64_t reserve(const Submission &s, const SurfaceRecord &surface) {
+    int64_t reserve(const Submission &s, const SurfaceRecord &surface, Tile tile = {}) {
         if (!surface.selectedBy(s) || pending[s.slot()].tag || next == INT64_MAX) return 0;
-        for (const auto &f : pending) if (f.surfaceId == surface.surfaceId) return 0;
-        pending[s.slot()] = {++next, s.sequence, surface.surfaceId};
+        for (const auto &f : pending)
+            if (f.surfaceId == surface.surfaceId && !f.tile.separate(tile)) return 0;
+        pending[s.slot()] = {++next, s.sequence, surface.surfaceId, tile};
         return next;
     }
     bool retire(int64_t tag) {

@@ -2795,6 +2795,26 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
 
 }  // namespace
 
+namespace avd26 {
+// Only the first compatible Create in a short, explicitly armed window
+// can take this path. Keep normal ImageIO requests on the proven fallback.
+static uint64_t gridDeadline;
+static bool claimGridTrial() {
+    auto deadline = __atomic_load_n(&gridDeadline, __ATOMIC_RELAXED);
+    return deadline && mach_absolute_time() < deadline &&
+           __atomic_compare_exchange_n(&gridDeadline, &deadline, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+}
+
+extern "C" int tb710fu_grid_trial(int set) {
+    if (set == 0 || set == 1) {
+        uint64_t until = 0;
+        if (set) clock_interval_to_deadline(30000, kMillisecondScale, &until);
+        __atomic_store_n(&avd26::gridDeadline, until, __ATOMIC_RELAXED);
+    }
+    return mach_absolute_time() < __atomic_load_n(&avd26::gridDeadline, __ATOMIC_RELAXED);
+}
+
 #include "AvdQueue.inc"
 #include "AvdSurface.inc"
 #include "AvdDispatch.inc"
@@ -2819,14 +2839,40 @@ int iris_avd_report(char *out, size_t cap) {
                     read(a.clients), read(a.creates), read(a.maps), read(a.accepted), read(a.delivered),
                     read(a.failures), read(a.selector), read(a.error), read(a.surfaces), read(a.coded),
                     read(a.mapFault), read(a.submitFault), read(a.unsupported), read(a.invalid), read(a.rejectedProfile));
-    // CDC has a smaller buffer than sysctl. Never truncate the original line
+    // Caller capacity may vary. Never truncate the original line
     // to make room for the optional counters or publish a partial second line.
     if (n <= 0 || size_t(n) >= cap) return n;
     const int extra = snprintf(out + n, cap - size_t(n),
         "TB710FU iris33-reject: tiles=%u target=%u output=%u reserve=%u gap=%u timeout=%u\n",
         read(a.tileRejected), read(a.busyTarget), read(a.busyOutput),
         read(a.busyReserve), read(a.sequenceGap), read(a.queueTimeout));
-    if (extra > 0 && size_t(extra) < cap - size_t(n)) return n + extra;
+    if (extra > 0 && size_t(extra) < cap - size_t(n)) {
+        const auto used = n + extra;
+        const auto left = cap - size_t(used);
+        const int grid = snprintf(out + used, left, "TB710FU iris33-grid: sessions=%u delivered=%u staged=%u\n",
+            read(a.tileSessions), read(a.tileDelivered), read(a.tileStaged));
+        if (grid > 0 && size_t(grid) < left) {
+            const auto start = used + grid;
+            auto total = [](const uint64_t &v) -> unsigned long long {
+                return __atomic_load_n(&v, __ATOMIC_RELAXED);
+            };
+            auto micros = [&](const uint64_t &v) -> unsigned long long {
+                uint64_t ns = 0;
+                absolutetime_to_nanoseconds(total(v), &ns);
+                return ns / 1000;
+            };
+            const int detail = snprintf(out + start, cap - start,
+                "TB710FU iris33-copy: read_bytes=%llu write_bytes=%llu flush_bytes=%llu offset_tiles=%llu "
+                "read_us=%llu map_us=%llu copy_us=%llu flush_us=%llu\n",
+                total(a.tileReadBytes), total(a.tileWriteBytes), total(a.tileFlushBytes), total(a.tileOffsets),
+                micros(a.tileReadTicks), micros(a.tileMapTicks), micros(a.tileCopyTicks), micros(a.tileFlushTicks));
+            if (detail > 0 && size_t(detail) < cap - start) return start + detail;
+            out[start] = 0;
+            return start;
+        }
+        out[used] = 0;
+        return used;
+    }
     out[n] = 0;
     return n;
 }

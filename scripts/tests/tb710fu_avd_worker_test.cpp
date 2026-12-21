@@ -109,6 +109,8 @@ struct IOMemoryDescriptor {
     vector<uint8_t> data;
     int refs = 1;
     bool wired = false;
+    bool tileCanvas = false;
+    unsigned spans = 0;
     uint64_t getLength() { return data.size(); }
     int prepare() {
         assert(!wired);
@@ -121,7 +123,12 @@ struct IOMemoryDescriptor {
         return 0;
     }
     int performOperation(int op, int offset, uint64_t len) {
-        assert(op == kIOMemoryIncoherentIOFlush && !offset && len == data.size());
+        assert(op == kIOMemoryIncoherentIOFlush);
+        if (tileCanvas) {
+            assert(wired && offset >= 0 && len && offset + len <= data.size());
+            assert(len < data.size() && (offset % 1024) == 0);
+            if (++spans % 2) return 0;
+        } else assert(!offset && len == data.size());
         ++flushes;
         return 0;
     }
@@ -248,6 +255,7 @@ void thread_deallocate(int) {}
 void thread_terminate(int) {}
 int current_thread() { return 1; }
 void *IOMalloc(unsigned n) { return malloc(n); }
+void IOFree(void *p, unsigned) { free(p); }
 int copyin(uint64_t a, void *dst, unsigned n) {
     if (a < 0x10000)
         return -1;
@@ -356,8 +364,8 @@ int surfaceMethod(IOUserClient *c, unsigned selector, const uint64_t *id, int co
 }
 #include "IrisSurfacePort.inc"
 void *IOMallocZero(unsigned n) { return calloc(1, n); }
-void IOFree(void *p, unsigned) { free(p); }
 #include "AvdSurface.inc"
+static bool claimGridTrial() { assert(false && "ineligible session claimed the grid trial"); return false; }
 #include "AvdDispatch.inc"
 static void checkCopies(int limit, bool cancel) {
     using namespace avd26;
@@ -417,6 +425,83 @@ static void checkCopies(int limit, bool cancel) {
     sends = 0;
     flushes = 0;
 }
+static void checkGridQueue(bool early) {
+    using namespace avd26;
+    Queue q{};
+    q.hevc = q.tiles = true;
+    q.ref[0] = 77; q.ref[1] = 1; q.ref[2] = 3;
+    auto &s = q.session;
+    s.lock = IOLockAlloc();
+    s.width = s.height = 1024;
+    s.nalLength = 4;
+    s.parameterSetsSize = 0;
+    s.open = s.outputStreaming = true;
+    assert(!prepareDecoderOutput(&s,0) && setUpCapture(&s,false));
+    startCopies(&q);
+    assert(!q.copiers);
+    assert(q.regions.ring.allocate(CreateStorage::ringSize) && q.regions.ring.publish(21));
+    auto *ring = static_cast<uint8_t *>(q.regions.ring.memory->getBytesNoCopy());
+    auto put = [](uint8_t *p, uint32_t v) { memcpy(p,&v,4); };
+    constexpr unsigned width = 5*1024, yBytes = width*1024;
+    IOMemoryDescriptor dst;
+    dst.data.resize(yBytes*3/2,0xee);
+    dst.tileCanvas = true;
+    uint8_t lookup[0xc68] = {}, map[48] = {}, cmd[2888] = {};
+    put(lookup+0x18,7); put(lookup+0x20,dst.data.size());
+    put(lookup+0x48,0x34323076); put(lookup+0x58,2);
+    put(lookup+0x88,width); put(lookup+0x90,1024); put(lookup+0xa8,width);
+    put(lookup+0x120,width/2); put(lookup+0x128,512);
+    put(lookup+0x138,yBytes); put(lookup+0x140,width);
+    uint8_t nal[] = {0,0,0,3,0x26,1,0x80};
+    put(map,UINT32_MAX); put(map+32,sizeof nal);
+    CodedBuffer coded;
+    assert(coded.bindPrefix({map,sizeof map},{cmd+16,176},{nal,sizeof nal}));
+    put(cmd+0x160,sizeof nal); put(cmd+0x128,7); put(cmd+0x154,7);
+    SurfaceRecord rec{};
+    rec.surfaceId=rec.key=7;
+    const auto send = [&] {
+        return queueSample(&q,{cmd,sizeof cmd},coded,rec,{lookup,sizeof lookup},&dst);
+    };
+    sends=sendErr=failures=0;
+    flushes=0;
+    for (unsigned i=0;i<5;++i) {
+        put(cmd+0x12c,i);
+        put(ring+CreateStorage::slotSize*i+0xe38,1024*i);
+        assert(!send());
+    }
+    assert(q.waiting.count==1 && q.targets[4].staged && dst.refs==6);
+    nal[6]=0;
+    put(cmd+0x12c,5);
+    assert(send()==kIOReturnBusy && q.waiting.count==1); // origin (0,0) is still held
+    const auto writtenBefore = activity.tileWriteBytes, flushedBefore = activity.tileFlushBytes;
+    const auto offsetsBefore = activity.tileOffsets;
+    if (early) {
+        s.push({MediaEvtDqbuf,TypeCaptureMplane,0,1024*1024*3/2,0,5});
+        assert(pump(&q)==Step::Failed && !sends && !dst.spans);
+        assert(activity.tileWriteBytes == writtenBefore && activity.tileFlushBytes == flushedBefore);
+        failPending(&q);
+        assert(failures==5 && !q.targets[4].staged);
+    } else {
+        assert(drain(&q) && s.eventHead==s.eventTail);
+        s.push({MediaEvtDqbuf,TypeOutputMplane,0});
+        for (int i=1;i<=5;i++) s.push({MediaEvtDqbuf,TypeCaptureMplane,0,1024*1024*3/2,0,i});
+        assert(pump(&q)==Step::Progress && !q.waiting.count && submitted.sec==5);
+        assert(s.output[0].bytes[6]==0x80 && !q.targets[4].staged);
+        for (unsigned i=0;i<5;i++) {
+            memset(s.capture[0].bytes, i+1, s.capture[0].length);
+            assert(pump(&q)==Step::Delivered && lastSeq==i);
+            assert(dst.data[i*1024]==i+1 && dst.data[yBytes+i*1024]==i+1);
+        }
+        assert(pump(&q)==Step::Progress && pump(&q)==Step::Drained);
+        assert(!failures && dst.spans==10 && !flushes);
+        assert(activity.tileWriteBytes - writtenBefore == uint64_t(yBytes)*3/2);
+        assert(activity.tileFlushBytes - flushedBefore == 5ull*(width*(1023+511)+2*1024));
+        assert(activity.tileOffsets - offsetsBefore == 4);
+    }
+    assert(sends==5 && dst.refs==1 && !dst.wired && q.frames.idle());
+    IOLockFree(s.lock);
+}
+
 int main() {
     using namespace avd26;
     for (int n=0; n<=3; ++n) {
@@ -678,4 +763,8 @@ int main() {
         assert(!active && !clients && releases == 603);
     }
     printf("603 connections: %d async sends, %d port releases\n", sends, releases);
+    checkGridQueue(false);
+    checkGridQueue(true);
+    assert(!active);
+    puts("PASS shared tile queue: deferred input, serial copies, EOS and premature capture failure");
 }
