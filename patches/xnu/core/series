@@ -24,3 +24,4 @@
 0024-tb710fu-root-data-space.patch
 0025-tb710fu-platform-sleep.patch
 0026-tb710fu-necp-allow-local-network.patch
+0027-tb710fu-foreground-prime-wake.patch

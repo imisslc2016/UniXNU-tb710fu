@@ -1,0 +1,131 @@
+Subject: [PATCH] Edge: leave the idle prime available when restoring A720 locality
+
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -6058,6 +6058,53 @@
+ 	goto migrate_candidate_available_check;
+ }
+ 
++#if XNU_TARGET_OS_OSX && !SCHED_TEST_HARNESS
++extern int tb710fu_prime_wake;
++extern uint64_t tb710fu_prime_candidates, tb710fu_prime_redirects;
++extern uint64_t tb710fu_prime_fg_wakes, tb710fu_prime_fg_picks;
++
++/*
++ * The boot node only contains the E set. choose_starting_pset() clears
++ * a last-P hint before Edge reselects the P set. With no hint the idle
++ * X4 gets first choice even for utility work. Restore A720 locality for
++ * DF/UT only, with both processors idle and the chosen pset locked.
++ */
++static processor_t
++tb710fu_idle_peer(processor_set_t pset, processor_t hint, thread_t thread,
++    sched_options_t options, uint64_t *fg_prime)
++{
++	if (!(options & SCHED_PREEMPT) || (options & (SCHED_CSW | SCHED_STIR_POT | SCHED_REBALANCE)) ||
++	    thread->sched_mode != TH_MODE_TIMESHARE || thread->sched_pri >= BASEPRI_RTQUEUES ||
++	    SCHED_CLUTCH_THREAD_PSET_BOUND(thread) || thread->bound_processor != PROCESSOR_NULL ||
++	    pset->pset_type != PSET_AMP_P || pset->perfcontrol_cpu_migration_bitmask) {
++		return PROCESSOR_NULL;
++	}
++	uint64_t prime = pset->perfcontrol_cpu_preferred_bitmask;
++	if (!prime || (prime & (prime - 1))) {
++		return PROCESSOR_NULL;
++	}
++	if (thread->th_sched_bucket == TH_BUCKET_SHARE_FG) {
++		*fg_prime = prime;
++		__atomic_fetch_add(&tb710fu_prime_fg_wakes, 1, __ATOMIC_RELAXED);
++		return PROCESSOR_NULL;
++	}
++	if ((thread->th_sched_bucket != TH_BUCKET_SHARE_DF && thread->th_sched_bucket != TH_BUCKET_SHARE_UT) ||
++	    thread->sched_pri > BASEPRI_DEFAULT || (thread->sched_flags & (TH_SFLAG_PROMOTE_REASON_MASK |
++	    TH_SFLAG_DEMOTED_MASK | TH_SFLAG_DEPRESSED_MASK)) ||
++	    (hint && hint->processor_set == pset)) {
++		return PROCESSOR_NULL;
++	}
++	processor_t last = thread->last_processor;
++	uint64_t idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask;
++	if (!last || last->processor_set != pset || !(prime & idle) ||
++	    !bit_test((idle & ~prime), last->cpu_id) || !last->is_recommended || last->state != PROCESSOR_IDLE) {
++		return PROCESSOR_NULL;
++	}
++	__atomic_fetch_add(&tb710fu_prime_candidates, 1, __ATOMIC_RELAXED);
++	return __atomic_load_n(&tb710fu_prime_wake, __ATOMIC_RELAXED) ? last : PROCESSOR_NULL;
++}
++#endif
++
+ static processor_t
+ sched_edge_choose_processor(processor_set_t pset, processor_t processor, thread_t thread, sched_options_t *options_inout)
+ {
+@@ -6083,6 +6130,22 @@
+ 	 */
+ 	chosen_pset = sched_edge_migrate_candidate(preferred_pset, thread, pset, true, &processor, options_inout);
+ 	if (chosen_pset) {
++#if XNU_TARGET_OS_OSX && !SCHED_TEST_HARNESS
++		uint64_t fg_prime = 0;
++		processor_t peer = chosen_pset == preferred_pset ?
++		    tb710fu_idle_peer(chosen_pset, processor, thread, *options_inout, &fg_prime) : PROCESSOR_NULL;
++		if (peer) {
++			processor = peer;
++		}
++#endif
+ 		chosen_processor = choose_processor(chosen_pset, processor, thread, options_inout);
++#if XNU_TARGET_OS_OSX && !SCHED_TEST_HARNESS
++		if (peer && chosen_processor == peer) {
++			__atomic_fetch_add(&tb710fu_prime_redirects, 1, __ATOMIC_RELAXED);
++		}
++		if (fg_prime && chosen_processor && bit_test(fg_prime, chosen_processor->cpu_id)) {
++			__atomic_fetch_add(&tb710fu_prime_fg_picks, 1, __ATOMIC_RELAXED);
++		}
++#endif
+ 	}
+ 	return chosen_processor;
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -460,6 +460,47 @@
+ 
+ SYSCTL_PROC(_kern, KERN_THREADNAME, threadname, CTLFLAG_ANYBODY | CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_handle_kern_threadname, "A", "");
+ 
++#if XNU_TARGET_OS_OSX
++int tb710fu_prime_wake = 0;
++uint64_t tb710fu_prime_candidates, tb710fu_prime_redirects;
++uint64_t tb710fu_prime_fg_wakes, tb710fu_prime_fg_picks;
++
++static int
++tb710fu_prime_control SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int policy = __atomic_load_n(&tb710fu_prime_wake, __ATOMIC_RELAXED);
++	int changed;
++	int error = sysctl_io_number(req, policy, sizeof(policy), &policy, &changed);
++	if (error || !changed) {
++		return error;
++	}
++	if (policy != 0 && policy != 1) {
++		return EINVAL;
++	}
++	__atomic_store_n(&tb710fu_prime_wake, policy, __ATOMIC_RELAXED);
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, tb710fu_prime_wake, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, tb710fu_prime_control, "I", "Keep DF and UT wakeups on the last idle peer beside the idle prime");
++
++static int
++tb710fu_prime_stats SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg2)
++	uint64_t count = __atomic_load_n((uint64_t *)arg1, __ATOMIC_RELAXED);
++	return SYSCTL_OUT(req, &count, sizeof(count));
++}
++SYSCTL_PROC(_kern, OID_AUTO, tb710fu_prime_candidates, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
++    &tb710fu_prime_candidates, 0, tb710fu_prime_stats, "Q", "Eligible A720 locality hints");
++SYSCTL_PROC(_kern, OID_AUTO, tb710fu_prime_redirects, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
++    &tb710fu_prime_redirects, 0, tb710fu_prime_stats, "Q", "Accepted A720 locality hints");
++SYSCTL_PROC(_kern, OID_AUTO, tb710fu_prime_fg_wakes, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
++    &tb710fu_prime_fg_wakes, 0, tb710fu_prime_stats, "Q", "Foreground wakes to the preferred P set");
++SYSCTL_PROC(_kern, OID_AUTO, tb710fu_prime_fg_picks, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
++    &tb710fu_prime_fg_picks, 0, tb710fu_prime_stats, "Q", "Foreground prime selections");
++#endif
++
+ #define WORKLOAD_CONFIG_MAX_SIZE (128 * 1024 * 1024)
+ 
+ /* Called locked - sysctl defined without CTLFLAG_LOCKED. */
