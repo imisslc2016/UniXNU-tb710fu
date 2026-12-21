@@ -14,6 +14,19 @@ inline void copyLinear(uint8_t *dst, const uint8_t *src, uint64_t bytes) {
         dst += bulk;
         src += bulk;
         bytes -= bulk;
+        if (!bytes) return;
+    }
+    // Padded NV12 canvases can leave 1..63 active bytes at the end of
+    // every row. Only issue naturally aligned accesses on device mappings.
+    // Fixed size transfers plus volatile prevent a paired end-relative copy.
+    if (bytes >= 8 && !((uintptr_t(dst) | uintptr_t(src)) & 7)) {
+        using Word = uint64_t __attribute__((may_alias));
+        do {
+            *reinterpret_cast<volatile Word *>(dst) = *reinterpret_cast<const volatile Word *>(src);
+            dst += 8;
+            src += 8;
+            bytes -= 8;
+        } while (bytes >= 8);
     }
     volatile uint8_t *out = dst;
     const volatile uint8_t *in = src;
@@ -87,6 +100,31 @@ struct Picture {
     }
 };
 
+// NV12 to P010 on the little-endian VPU. The kernel is built without SIMD.
+// Expand four samples with one naturally aligned load and store. Shift the
+// original byte into the high eight bits and clear all low bits.
+inline void expandDepth(uint8_t *dst, const uint8_t *src, uint64_t samples) {
+    using Wide = uint64_t __attribute__((may_alias));
+    using Slim = uint32_t __attribute__((may_alias));
+    if (!(uintptr_t(dst) & 7) && !(uintptr_t(src) & 3)) {
+        while (samples >= 4) {
+            const uint64_t x = *reinterpret_cast<const volatile Slim *>(src);
+            const uint64_t pair = (x & 0xffffu) | ((x & 0xffff0000u) << 16);
+            *reinterpret_cast<volatile Wide *>(dst) =
+                ((pair & 0x000000ff000000ffull) << 8) | ((pair & 0x0000ff000000ff00ull) << 16);
+            src += 4;
+            dst += 8;
+            samples -= 4;
+        }
+    }
+    const volatile uint8_t *p = src;
+    volatile uint8_t *q = dst;
+    for (uint64_t x = 0; x < samples; ++x) {
+        q[2*x] = 0;
+        q[2*x+1] = p[x];
+    }
+}
+
 // Linear NV12/P010, little-endian. Only copy active pixels. Never expose
 // row padding or the VPU's extra scanlines through the destination.
 inline bool copyPicture(uint32_t width, uint32_t height,
@@ -140,10 +178,7 @@ inline bool copyPicture(uint32_t width, uint32_t height,
             } else if (src.p010) {
                 for (uint64_t x = 0; x < samples; ++x) q[x] = p[2*x+1];
             } else {
-                for (uint64_t x = 0; x < samples; ++x) {
-                    q[2*x] = 0;
-                    q[2*x+1] = p[x];
-                }
+                expandDepth(q, p, samples);
             }
         }
     };

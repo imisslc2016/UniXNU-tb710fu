@@ -2,8 +2,30 @@
 #include "IrisPicture.h"
 #include <cassert>
 #include <cstring>
+#include <initializer_list>
 
 int main() {
+    // First and last group boundaries, all relative alignments. Test
+    // low bytes with nonzero data and compare every guard byte as well.
+    for (unsigned i = 0; i < 8; ++i) for (unsigned j = 0; j < 8; ++j) {
+        alignas(16) uint8_t src[2080], dst[2080], expected[2080];
+        for (unsigned b=0; b<sizeof src; ++b) src[b]=uint8_t((b*47u) ^ (b>>3) ^ (b*7u>>4));
+        for (unsigned n : {1u,2u,3u,4u,5u,7u,8u,11u,15u,16u,17u,63u,64u,65u,127u,255u,511u,512u,886u,1023u}) {
+            memset(dst, 0xcd, sizeof dst);
+            memset(expected, 0xcd, sizeof expected);
+            for (unsigned x=0; x<n; ++x) {
+                expected[j+2*x]=0;
+                expected[j+2*x+1]=src[i+x];
+            }
+            iris::expandDepth(dst+j,src+i,n);
+            assert(!memcmp(dst, expected, sizeof dst));
+            memset(dst, 0xcd, sizeof dst);
+            memset(expected, 0xcd, sizeof expected);
+            memcpy(expected+j,src+i,n);
+            iris::copyLinear(dst+j,src+i,n);
+            assert(!memcmp(dst, expected, sizeof dst));
+        }
+    }
     // Safari Today preview: 886 active bytes, stride 896, 664 visible rows.
     {
         constexpr unsigned pitch = 896, h = 664, size = pitch * (h + h/2);

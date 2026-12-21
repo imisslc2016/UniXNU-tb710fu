@@ -150,7 +150,12 @@ static IOReturn queueSample(Queue *q, Bytes command, const CodedBuffer &coded, c
         !lookupLayout(lookup, surface.surfaceId, s->width, s->height, layout) ||
         destination->getLength() != layout.bytes || !surface.selectedBy(frame))
         return kIOReturnBadArgument;
-    for (const auto &t : q->targets) if (t.memory == destination) return kIOReturnBusy;
+    for (const auto &t : q->targets) {
+        if (t.memory == destination) {
+            activity.count(activity.busyTarget);
+            return kIOReturnBusy;
+        }
+    }
     if (q->tiles) {
         // Snapshot the byte column and luma row from this command's slot.
         // All bounds and plane addresses still come from the held surface.
@@ -173,7 +178,10 @@ static IOReturn queueSample(Queue *q, Bytes command, const CodedBuffer &coded, c
     }
     unsigned i = 0;
     while (i < OutputBuffers && s->output[i].queued) ++i;
-    if (i == OutputBuffers) return kIOReturnBusy;
+    if (i == OutputBuffers) {
+        activity.count(activity.busyOutput);
+        return kIOReturnBusy;
+    }
     auto &out = s->output[i];
     const uint32_t prefix = q->first ? s->parameterSetsSize : 0;
     if (!out.bytes || out.length > UINT32_MAX || prefix >= out.length) return kIOReturnNoSpace;
@@ -181,7 +189,10 @@ static IOReturn queueSample(Queue *q, Bytes command, const CodedBuffer &coded, c
     if (!au.appendSample(sample.data, sample.size, s->nalLength)) return kIOReturnBadArgument;
     if (prefix) memcpy(out.bytes, s->parameterSets, prefix);
     const auto tag = q->frames.reserve(frame, surface);
-    if (!tag) return kIOReturnBusy;
+    if (!tag) {
+        activity.count(activity.busyReserve);
+        return kIOReturnBusy;
+    }
     V4l2Buffer b = {};
     b.type = TypeOutputMplane;
     b.index = i;
@@ -335,7 +346,10 @@ Step pump(Queue *q) {
         if (q->progressAt) {
             uint64_t timeout;
             nanoseconds_to_absolutetime(5000000000ull, &timeout);
-            if (mach_absolute_time() - q->progressAt >= timeout) return fail();
+            if (mach_absolute_time() - q->progressAt >= timeout) {
+                activity.count(activity.queueTimeout);
+                return fail();
+            }
         }
         return Step::Idle;
     }

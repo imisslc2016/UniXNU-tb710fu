@@ -4,7 +4,8 @@ TB710FU provides boot-enabled SM8650 Iris33 (`vpu33_4v.mbn`) hardware video deco
 
 ## Supported Paths & Guarantees
 
-- **Clear Hardware Decode (`AppleAVD` + `VtParavirt`)**: Progressive H.264 (AVC), HEVC Main, HEVC Main10 (`P010 → p420`), and HEVC Main Still Picture (HEIC single and tiled images).
+- **Clear Hardware Decode (`AppleAVD` + `VtParavirt`)**: Progressive H.264 (AVC), HEVC Main, HEVC Main10 (`P010 → p420`), and compatible HEVC Main Still Picture single images.
+- **Tiled HEIC** requests software fallback at Create. The hardware queue cannot accept concurrent tiles for a shared destination. Check Appearance rendering, output pixels, and CPU time on the tablet before treating fallback as verified.
 - **Clean Software Fallback**: Unsupported profiles (e.g. Profile 4 / alpha planes) return `kIOReturnUnsupported` (`0xe00002c7`) without secondary cleanup errors so macOS falls back cleanly to software decode.
 - **Session Isolation & Memory Safety**: Per-connection `IOUserClient` state, bounded copyin from owning task, strict IOSurface/canvas bounds validation, and explicit VPU/IOSurface cache maintenance.
 - **Camera Coexistence**: `Tb710fuCamera` pre-reserves DMA at `+3s` and starts at `+18s` after Iris33 settles (`phase=2 stage=6 err=0 fault=0`).
@@ -46,5 +47,8 @@ clang -fobjc-arc -O2 scripts/tests/tb710fu_heic_tiles.m -o /tmp/tb710fu-tiles \
 
 ## Limits
 
+- `tb710fu_heic_tiles` requires hardware delivery for its pass result. For a tiled image that falls back, compare the pixel digest against a trusted decode and check for no accepted AVD tiles or CPB timeouts. Do not count fallback as a hardware pass.
 - Protected/DRM playback and non-zero 10-bit canvas offsets are not qualified; software fallback remains required for unsupported profiles.
 - Key maintenance entry points: `AvdSequence.h` (SPS/profile validation), `AvdQueue.inc` (canvas bounds & cache sync), `VtParavirt.cpp` (registration & lifecycle).
+
+The optional second line iris33-reject in hw.tb710fu_iris33_status counts tiled HEVC refusals at Create (tiles), Submit Busy due to a held destination (target), exhausted output buffers (output) or failed frame reservation (reserve), sequence discontinuities (gap) and five-second queue stalls (timeout). Measure deltas in isolation. A refusal alone cannot verify that ImageIO rendered a fallback image. No client data or addresses are recorded.

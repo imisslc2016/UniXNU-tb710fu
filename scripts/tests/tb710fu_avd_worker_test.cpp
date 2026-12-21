@@ -555,7 +555,15 @@ int main() {
                 put(cmd + 0x154, 7);
                 put(cmd + 0x12c, it);
                 assert(!call(Method::Submit, cmd));
+                const auto gap = activity.sequenceGap;
                 assert(call(Method::Submit, cmd) == kIOReturnBadArgument);
+                assert(activity.sequenceGap == gap + 1);
+                const auto busy = activity.busyTarget;
+                put(cmd + 0x12c, it + 1);
+                assert(call(Method::Submit, cmd) == kIOReturnBusy);
+                assert(activity.busyTarget == busy + 1 && !activity.busyOutput && !activity.busyReserve);
+                assert(c->nextSequence == it + 1);
+                put(cmd + 0x12c, it);
                 assert(!call(Method::Unmap, drop) && call(Method::Unmap, drop) == kIOReturnBusy);
                 if (it % 6 != 2) {
                     auto *s = &c->queue->session;
@@ -634,10 +642,40 @@ int main() {
         memcpy(req + 0x148, &ptr, 8);
         assert(call(Method::Create, req) == kIOReturnUnsupported && !active);
         assert(activity.unsupported == 1 && activity.invalid == 601 && activity.rejectedProfile == 4);
+        assert(!activity.tileRejected);
         assert(call(Method::Destroy, zero) == kIOReturnSuccess && releases == 602);
         assert(call(Method::Destroy, zero) == kIOReturnNotReady);
         disconnectStream(c);
         assert(!active && !clients && releases == 602);
+
+        // Same receiver lifecycle for a supported Main-compatible still
+        // whose client asks to decode tiles onto a shared canvas.
+        c = connectStream(21, profile);
+        assert(c && !dispatch(c, a));
+        const uint8_t stillParams[] = {
+            0, 0, 0, 23,
+            0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x03, 0x70, 0x00, 0x00, 0x03, 0x00,
+            0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0x70, 0x24,
+            0, 0, 0, 34,
+            0x42, 0x01, 0x01, 0x03, 0x70, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00, 0x00,
+            0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0xa0, 0x04, 0x02, 0x00, 0x80, 0x58,
+            0x87, 0xb9, 0x16, 0x55, 0x37, 0x02, 0x02, 0x06, 0xa4, 0x02,
+            0, 0, 0, 9,
+            0x44, 0x01, 0xc0, 0x61, 0x72, 0xc8, 0x40, 0x53, 0x24,
+        };
+        req[0x158] = 1;
+        put(req + 8, uint32_t(sizeof stillParams) | (4u << 24));
+        ptr = (uintptr_t)stillParams;
+        memcpy(req + 0x148, &ptr, 8);
+        const auto accepted = activity.accepted;
+        assert(call(Method::Create, req) == kIOReturnUnsupported);
+        assert(!active && !c->queue && !c->worker && c->stage == Stage::Rejected);
+        assert(activity.unsupported == 2 && activity.invalid == 601 && activity.accepted == accepted);
+        assert(activity.tileRejected == 1);
+        assert(call(Method::Destroy, zero) == kIOReturnSuccess && releases == 603);
+        assert(call(Method::Destroy, zero) == kIOReturnNotReady);
+        disconnectStream(c);
+        assert(!active && !clients && releases == 603);
     }
-    printf("602 connections: %d async sends, %d port releases\n", sends, releases);
+    printf("603 connections: %d async sends, %d port releases\n", sends, releases);
 }

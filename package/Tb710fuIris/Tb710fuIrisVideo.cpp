@@ -360,6 +360,10 @@ void powerOffController(void *)
     pad_iris_clock_controller_off(&v.ccIo, &v.cc);
 }
 
+// Counts firmware loads, not decoded frames or successful sessions.
+uint32_t firmwareAttempts;
+uint32_t firmwareSuccesses;
+
 int loadFirmwareImage()
 {
     for (uint64_t at = TB710FU_IRIS_REGION_BASE; at < (uint64_t)TB710FU_IRIS_REGION_BASE + TB710FU_IRIS_REGION_BYTES; at += PAGE_SIZE)
@@ -367,11 +371,9 @@ int loadFirmwareImage()
 
     Tb710fuIrisVfsFirmware *fw = IONewZero(Tb710fuIrisVfsFirmware, 1);
     if (!fw) return -ENOMEM;
+    // The shared media lock is held and the VPU is powered. Do not poll
+    // for a Data file here. A later session gets a fresh, validated read.
     int rc = tb710fu_iris_read_vfs_firmware(fw);
-    for (unsigned wait = 0; (rc == EAGAIN || rc == ENOENT) && wait < 150; ++wait) {
-        IOSleep(100);
-        rc = tb710fu_iris_read_vfs_firmware(fw);
-    }
     if (rc) {
         tb710fu_iris_release_vfs_firmware(fw);
         IODelete(fw, Tb710fuIrisVfsFirmware, 1);
@@ -472,6 +474,8 @@ int loadFirmware(void *)
 {
     const int rc = loadFirmwareImage();
     tb710fu_video_stats[10] = rc;
+    if (!rc) __atomic_fetch_add(&firmwareSuccesses, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&firmwareAttempts, 1u, __ATOMIC_RELEASE);
     return rc;
 }
 void unloadFirmware(void *) { scmCall(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, 1, QCOM_IRIS_PAS_ID); }
@@ -838,18 +842,19 @@ void QcomIrisDeviceReleaseInternal(void *handle)
 extern "C" unsigned tb710fu_iris33_report(char *dst, size_t size)
 {
     const uint32_t p = __atomic_load_n(&startPhase, __ATOMIC_ACQUIRE);
+    const uint32_t attempts = __atomic_load_n(&firmwareAttempts, __ATOMIC_ACQUIRE);
     const uint32_t bank = (uint32_t)tb710fu_video_stats[2] & 0xffu;
     const uint32_t asid = ((uint32_t)tb710fu_video_stats[2] >> 8) & 0xffu;
     const uint32_t oas  = ((uint32_t)tb710fu_video_stats[2] >> 24) & 0xffu;
     int n = snprintf(dst, size,
-        "TB710FU iris33-video: phase=%u stage=%d err=%d cb=%u asid=%u oas=%u fault=%#x irqs=%d passes=%d core=%d sys_err=%#x susp=%d res=%d fw_rc=%d cc=%#x scm=(%d,%d) rpmh=%d bufs=%d pages=%d vtpv_rc=%d\n",
+        "TB710FU iris33-video: phase=%u stage=%d err=%d cb=%u asid=%u oas=%u fault=%#x irqs=%d passes=%d core=%d sys_err=%#x susp=%d res=%d fw_rc=%d cc=%#x scm=(%d,%d) rpmh=%d bufs=%d pages=%d vtpv_rc=%d fw_attempts=%u fw_ok=%u\n",
         p, tb710fu_video_stats[0], tb710fu_video_stats[1], bank, asid, oas,
         tb710fu_video_smmu_fault, tb710fu_video_stats[3], tb710fu_video_stats[4],
         tb710fu_video_stats[5], tb710fu_video_stats[6], tb710fu_video_stats[8],
         tb710fu_video_stats[9], tb710fu_video_stats[10],
         tb710fu_video_stats[11], tb710fu_video_stats[12], tb710fu_video_stats[13],
         tb710fu_video_stats[14], tb710fu_video_stats[17], tb710fu_video_stats[16],
-        tb710fu_vtpv_attach_rc);
+        tb710fu_vtpv_attach_rc, attempts, __atomic_load_n(&firmwareSuccesses, __ATOMIC_RELAXED));
     if (n <= 0 || static_cast<size_t>(n) >= size) return 0;
     if (&vt_paravirt_stage && &vt_host_sessions) {
         const size_t used = static_cast<size_t>(n);

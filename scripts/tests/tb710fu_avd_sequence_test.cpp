@@ -36,6 +36,20 @@ static void check(Codec codec, unsigned w, unsigned h, unsigned profile, unsigne
         assert(Stream::negotiate(abi, request, cfg, s));
         assert(s.width == w && s.height == h && s.profileId == profile && s.depth == depth);
         assert(s.level == (codec == Codec::AVC ? 40 : depth == 10 ? 150 : 120));
+        // A grid reuses its destination across in-flight tile submissions.
+        // Ordinary HEVC Main, Main10 and single stills must remain eligible.
+        create[0x158] = 1;
+        Stream grid{};
+        auto status = Stream::negotiateStatus(abi, request, cfg, grid);
+        assert(status == (codec == Codec::HEVC ? SequenceStatus::Unsupported : SequenceStatus::Ok));
+        if (codec == Codec::HEVC) {
+            assert(!grid.valid());
+            put(create, w + 1);
+            assert(Stream::negotiateStatus(abi, request, cfg, grid) == SequenceStatus::Invalid);
+            put(create, w);
+        }
+        create[0x158] = 0;
+        assert(Stream::negotiate(abi, request, cfg, s));
         for (unsigned n = 0; n < count; ++n) {
             cfg.parameters.size = n;
             assert(!Stream::negotiate(abi, request, cfg, s));
