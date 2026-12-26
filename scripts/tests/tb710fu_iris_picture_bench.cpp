@@ -52,4 +52,8 @@ int main() {
     bench("nv12_p010_hd",1920,1080,1920,false,true);
     bench("p010_nv12_pad",886,664,896,true,false);
     bench("p010_nv12_hd",1920,1080,1920,true,false);
+    bench("nv12_p010_pitch866",854,512,866,false,true);
+    bench("p010_nv12_pitch866",854,512,866,true,false);
+    bench("nv12_p010_odd",513,512,519,false,true);
+    bench("p010_nv12_odd",513,512,519,true,false);
 }

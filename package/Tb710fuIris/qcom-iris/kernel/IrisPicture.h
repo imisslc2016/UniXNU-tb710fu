@@ -140,6 +140,23 @@ struct Picture {
 inline void expandDepth(uint8_t *dst, const uint8_t *src, uint64_t samples) {
     using Wide = uint64_t __attribute__((may_alias));
     using Slim = uint32_t __attribute__((may_alias));
+    // A common sample pitch (e.g. 866) can skew both row starts by
+    // the same number of samples. Peel 1..3 samples only when they will
+    // align BOTH the 4-byte read and the 8-byte store. No speculative
+    // access to the preceding pixels or to row padding on device mappings.
+    const unsigned offset = uintptr_t(src) & 3u;
+    if (offset && samples >= 64 && (uintptr_t(dst) & 7u) == 2u * offset) {
+        const unsigned n = 4u - offset;
+        const volatile uint8_t *p = src;
+        volatile uint8_t *q = dst;
+        for (unsigned i = 0; i < n; ++i) {
+            q[2*i] = 0;
+            q[2*i+1] = p[i];
+        }
+        src += n;
+        dst += 2*n;
+        samples -= n;
+    }
     if (!(uintptr_t(dst) & 7) && !(uintptr_t(src) & 3)) {
         // Insert zero bytes in two independent shift/mask steps, leaving
         // the active eight bits in the high byte of each P010 component.
@@ -169,6 +186,18 @@ inline void expandDepth(uint8_t *dst, const uint8_t *src, uint64_t samples) {
 // Avoid SIMD in XNU and unaligned accesses on device-backed surfaces.
 inline void reduceDepth(uint8_t *dst, const uint8_t *src, uint64_t samples) {
     using Wide = uint64_t __attribute__((may_alias));
+    // For the inverse conversion the output moves one byte per sample
+    // and the input moves two. The same pitch works modulo eight bytes.
+    const unsigned offset = uintptr_t(dst) & 7u;
+    if (offset && samples >= 64 && (uintptr_t(src) & 7u) == ((2u * offset) & 7u)) {
+        const unsigned n = 8u - offset;
+        const volatile uint8_t *p = src;
+        volatile uint8_t *q = dst;
+        for (unsigned i = 0; i < n; ++i) q[i] = p[2*i+1];
+        src += 2*n;
+        dst += n;
+        samples -= n;
+    }
     if (!(uintptr_t(dst) & 7) && !(uintptr_t(src) & 7)) {
         const auto pack = [](uint64_t word) -> uint32_t {
             const uint64_t hi = (word >> 8) & 0x00ff00ff00ff00ffull;

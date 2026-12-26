@@ -1,5 +1,20 @@
 # TB710FU Iris video decoding
 
+## NV12 and P010 row alignment
+
+The wide conversion loops require naturally aligned reads and writes on
+device mappings. A pitch of 866 samples gives successive rows different
+byte offsets. On sufficiently long rows the conversion handles up to three
+NV12 or seven P010 input samples using individual bytes when that brings
+both addresses into alignment. Incompatible offsets keep the scalar path.
+The code never reads before the row or uses padding as scratch storage.
+
+`python3 scripts/check-tb710fu-tablet-host.py --bench` exercises the two
+directions, odd widths, 866-sample pitch and aligned controls. The correctness
+test checks each offset pair against scalar results with guard bytes. These
+are copy microbenchmarks. Playback throughput also depends on decode,
+synchronization, display and the memory attributes of the real surface.
+
 ## Runtime on macOS 27.3
 
 Iris33 opens `/private/var/firmware/qcom/sm8650/xiaoxin/gt/vpu33_4v.mbn`
