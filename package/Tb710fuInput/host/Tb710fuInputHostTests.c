@@ -1038,6 +1038,51 @@ static void test_pen_switches(void)
     CHECK_EQ(sink.accepted[7][1], 0x37);
 }
 
+static void test_touch_slots(void)
+{
+    /* Exercise every count and destination alignment, including a stale
+     * report buffer with a larger caller-provided capacity. */
+    uint8_t buf[TB710FU_HID_TOUCH_BYTES + 16u];
+    struct tb710fu_hid_contact points[TB710FU_HID_TOUCH_MAX_CONTACTS];
+    unsigned n, i, r;
+    for (r = 0u; r < 8u; ++r) {
+        for (i = 0u; i < TB710FU_HID_TOUCH_MAX_CONTACTS; ++i) {
+            points[i].id = (uint8_t)(i == r ? 0u : 255u - i);
+            points[i].active = (int)((i + r) % 3u) - 1;
+            points[i].x = (uint16_t)(i * 7193u + r * 257u);
+            points[i].y = (uint16_t)(65535u - points[i].x);
+        }
+        for (n = 0u; n <= TB710FU_HID_TOUCH_MAX_CONTACTS; ++n) {
+            uint8_t *report = buf + r;
+            const unsigned capacity = TB710FU_HID_TOUCH_BYTES + 4u;
+            memset(buf, 0xabu, sizeof buf);
+            CHECK_EQ(tb710fu_hid_touch_report(n ? points : NULL, n, report, capacity),
+                     TB710FU_HID_TOUCH_BYTES);
+            CHECK_EQ(report[0], 3u);
+            CHECK_EQ(report[61], n);
+            for (i = 0u; i < n; ++i) {
+                const struct tb710fu_hid_contact *p = &points[i];
+                const uint8_t *b = report + 1u + 6u * i;
+                const int empty = !p->id && !p->active;
+                const unsigned flags = empty || p->active < 0 ? 0u : p->active ? 3u : 2u;
+                CHECK_EQ(b[0], flags);
+                CHECK_EQ(b[1], p->id);
+                CHECK_EQ(b[2] + 256u*b[3], empty ? 0u : p->x > 32767u ? 32767u : p->x);
+                CHECK_EQ(b[4] + 256u*b[5], empty ? 0u : p->y > 32767u ? 32767u : p->y);
+            }
+            for (i = 0; i < sizeof buf; ++i) {
+                if (i < r || i >= r + capacity) CHECK_EQ(buf[i], 0xabu);
+                else if (i > r + 6u*n && i != r + 61u) CHECK_EQ(buf[i], 0u);
+            }
+        }
+    }
+    memset(buf, 0xa5, sizeof buf);
+    CHECK_EQ(tb710fu_hid_touch_report(points, 11u, buf, sizeof buf), 0u);
+    CHECK_EQ(tb710fu_hid_touch_report(points, 1u, NULL, sizeof buf), 0u);
+    CHECK_EQ(tb710fu_hid_touch_report(points, 1u, buf, 61u), 0u);
+    for (i = 0u; i < sizeof buf; ++i) CHECK_EQ(buf[i], 0xa5u);
+}
+
 static void test_hid(void)
 {
     struct tb710fu_hid_contact contacts[TB710FU_HID_TOUCH_MAX_CONTACTS];
@@ -1634,6 +1679,7 @@ int main(void)
     test_nvt();
     test_tracker();
     test_hid();
+    test_touch_slots();
     test_pen_raw_edges();
     test_pen_switch_only();
     test_pen_click();

@@ -267,74 +267,41 @@ const unsigned tb710fu_hid_pen_descriptor_bytes =
 const unsigned tb710fu_hid_pogo_mouse_descriptor_bytes =
     (unsigned)(sizeof(tb710fu_hid_pogo_mouse_descriptor) / sizeof(tb710fu_hid_pogo_mouse_descriptor[0]));
 
-/* ---- bit writer ---- */
-
-struct bit_writer {
-    uint8_t *report;
-    size_t bytes;
-    unsigned bit;
-    int overflow;
-};
-
-static void put_bits(struct bit_writer *writer, uint32_t value, unsigned bits)
-{
-    unsigned i;
-
-    for (i = 0u; i < bits; ++i) {
-        const unsigned index = writer->bit >> 3;
-        const unsigned offset = writer->bit & 7u;
-
-        if (index >= writer->bytes) {
-            writer->overflow = 1;
-            return;
-        }
-        if ((value >> i) & 1u) writer->report[index] |= (uint8_t)(1u << offset);
-        writer->bit++;
-    }
-}
-
 /* ---- report writers ---- */
+
+/* The descriptor pads the two switch bits to a byte. Each contact then
+ * has a byte-aligned ID and two little-endian 16-bit coordinates. Write
+ * only the supplied contacts. The zeroed tail represents unused slots. */
+enum { touch_slot_bytes = 6u };
+_Static_assert(1u + touch_slot_bytes * TB710FU_HID_TOUCH_MAX_CONTACTS ==
+               TB710FU_HID_TOUCH_PAYLOAD_BYTES, "touch slots plus contact count");
+_Static_assert(1u + TB710FU_HID_TOUCH_PAYLOAD_BYTES == TB710FU_HID_TOUCH_BYTES,
+               "touch report ID plus payload");
 
 unsigned tb710fu_hid_touch_report(const struct tb710fu_hid_contact *contacts, unsigned count,
                                   uint8_t *report, size_t bytes)
 {
-    struct bit_writer writer;
     unsigned i;
-
     if (!report || bytes < TB710FU_HID_TOUCH_BYTES) return 0;
-    if (count > TB710FU_HID_TOUCH_MAX_CONTACTS) return 0;
-    if (count != 0u && !contacts) return 0;
+    if (count > TB710FU_HID_TOUCH_MAX_CONTACTS || (count && !contacts)) return 0;
     memset(report, 0, bytes);
     report[0] = TB710FU_HID_TOUCH_REPORT_ID;
-    writer.report = report + 1u;
-    writer.bytes = bytes - 1u;
-    writer.bit = 0u;
-    writer.overflow = 0;
-
-    for (i = 0u; i < TB710FU_HID_TOUCH_MAX_CONTACTS; ++i) {
-        const struct tb710fu_hid_contact *contact = i < count ? &contacts[i] : NULL;
+    for (i = 0u; i < count; ++i) {
+        const struct tb710fu_hid_contact *contact = &contacts[i];
+        uint8_t *slot = report + 1u + i * touch_slot_bytes;
         uint16_t x, y;
-        uint32_t flags;
-
-        if (!contact || (contact->id == 0u && !contact->active)) {
-            put_bits(&writer, 0u, 8u);
-            put_bits(&writer, 0u, 8u);
-            put_bits(&writer, 0u, 16u);
-            put_bits(&writer, 0u, 16u);
-            continue;
-        }
+        if (contact->id == 0u && !contact->active) continue;
         x = contact->x > TB710FU_HID_TOUCH_NORM_MAX ? TB710FU_HID_TOUCH_NORM_MAX : contact->x;
         y = contact->y > TB710FU_HID_TOUCH_NORM_MAX ? TB710FU_HID_TOUCH_NORM_MAX : contact->y;
-        flags = contact->active == TB710FU_TOUCH_CANCELLED ? 0u :
-                (contact->active ? 0x03u : 0x02u); /* bit0=TipSwitch, bit1=TouchValid */
-        put_bits(&writer, flags, 2u);
-        put_bits(&writer, 0u, 6u);
-        put_bits(&writer, contact->id, 8u);
-        put_bits(&writer, (uint32_t)x, 16u);
-        put_bits(&writer, (uint32_t)y, 16u);
+        slot[0] = contact->active == TB710FU_TOUCH_CANCELLED ? 0u :
+                  (contact->active ? 0x03u : 0x02u); /* TipSwitch, TouchValid */
+        slot[1] = contact->id;
+        slot[2] = (uint8_t)x;
+        slot[3] = (uint8_t)(x >> 8);
+        slot[4] = (uint8_t)y;
+        slot[5] = (uint8_t)(y >> 8);
     }
-    put_bits(&writer, count, 8u);
-    if (writer.overflow || writer.bit != TB710FU_HID_TOUCH_PAYLOAD_BYTES * 8u) return 0;
+    report[TB710FU_HID_TOUCH_BYTES - 1u] = (uint8_t)count;
     return TB710FU_HID_TOUCH_BYTES;
 }
 
