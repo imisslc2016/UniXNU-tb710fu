@@ -197,6 +197,13 @@ def main():
         raise SystemExit('Unexpected XNU source revision')
     work = ctx.work
     (ROOT / '.work/resolved-work.txt').write_text(str(work) + '\n')
+    # Keep the legacy DarwinBoot 4 KiB variant capable of loading macOS.
+    # A board defconfig can override the earlier profile default.
+    from tb710fu_boot_layout import check_build, code_signature_policy
+    config_text = (work / '.config').read_text()
+    shift, cache = code_signature_policy(config_text)
+    if ctx.need_config().get('XNU_NATIVE_CS_HASH_CACHE') is not cache:
+        raise SystemExit('Resolved code-signature cache differs from the generated .config')
     if args.mode == 'configure':
         status_snapshot(driver, common, source, output / 'status.json')
         print(f'Configured {PROFILE}; output {work}', flush=True)
@@ -240,7 +247,15 @@ def main():
               'source_commit': actual, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest(),
               'cpu_subtype': checked['cpu_subtype'], 'mach_o_filetype': checked['mach_o_filetype'],
               'prelink_skipped': native, 'hardware_boot_verified': False}
+    record['xnu_page_policy'] = dict(arm_pgshift=shift, kernel_page_bytes=1 << shift,
+                                     native_cs_hash_cache=cache)
     if native:
+        obj = ctx.tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
+        assym = obj / 'osfmk/DEVELOPMENT/assym.s'
+        command_file = obj / 'bsd/DEVELOPMENT/ubc_subr.o.json'
+        check_build(config_text, assym.read_text(), command_file.read_text())
+        for path in (assym, command_file):
+            shutil.copy2(path, output / path.name)
         from verify_cdc_integration import verify as verify_cdc
         integrated_cdc = verify_cdc(ctx.tree, ctx.need_config(), ctx.tree / ctx.board['kernel']['prelink']['kernel'])
         if (ROOT / 'tools/verify_live_log_integration.py').is_file():

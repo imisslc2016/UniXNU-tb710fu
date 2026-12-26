@@ -41,6 +41,15 @@ def hook_symbol(macho, symbol='_native_source_storage_start'):
     return matches
 
 
+def check_hash_cache(image):
+    # Lazy entry points exist in both configurations. Only a verifying
+    # build defines this version object (a strong global in its own right).
+    version = hook_symbol(image, '_cs_native4k_hash_cache_version')
+    require(len(version) == 1 and version[0]['kind'] & 14 == 14 and
+            version[0]['kind'] & 1 and not version[0]['desc'] & 0x80,
+            'Native 4 KiB code-signature cache is not linked')
+
+
 def force_load_count(text, archive):
     parts = shlex.split(text)
     count = parts.count('-Wl,-force_load,' + str(archive))
@@ -107,6 +116,8 @@ def verify(tree, config, native_path):
             not definitions[0]['desc'] & 0x80,
             'Final native kernel must define the source-storage startup exactly once')
     symbols = image.nlists()
+    if config.get('XNU_NATIVE_CS_HASH_CACHE') is True:
+        check_hash_cache(image)
     for name in ('_native_source_root_policies_load', '_native_ufs_source_create',
                  '_native_ufs_block_authenticates', '_native_verified_block_root_authorized',
                  '_native_verified_block_manifest_sha384', '_native_verified_block_volume_device',
