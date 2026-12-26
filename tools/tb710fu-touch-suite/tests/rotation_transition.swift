@@ -6,6 +6,24 @@ import QuartzCore
 @main
 struct TBRotationTransitionTests {
     @MainActor static func main() throws {
+        var checks = 0
+        func trusted(_ result: Bool) -> Bool { checks += 1; return result }
+        for pid: pid_t in [-1, 0, 1, 2] {
+            for regular in [false, true] {
+                for ignored in [false, true] {
+                    for granted in [false, true] {
+                        let before = checks
+                        let source = TBRotationWindowSource.choose(pid: pid, ownPID: 1, regular: regular,
+                            ignored: ignored, trusted: trusted(granted))
+                        let eligible = pid > 0 && regular && !ignored
+                        precondition(checks - before == (eligible && pid == 2 ? 1 : 0))
+                        precondition((source == .external) == (eligible && pid == 2 && granted))
+                        precondition((source == .local) == (eligible && pid == 1))
+                    }
+                }
+            }
+        }
+        precondition(checks == 2)
         let angles = [0, 90, 180, 270]
         let turns = [[0,90,180,-90], [-90,0,90,180], [180,-90,0,90], [90,180,-90,0]]
         for (i, from) in angles.enumerated() {

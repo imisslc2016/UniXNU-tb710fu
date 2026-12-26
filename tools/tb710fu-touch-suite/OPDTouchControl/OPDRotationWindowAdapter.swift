@@ -3,12 +3,12 @@
 // to fit the new visible screen frame after display rotation.
 //
 // Design:
-//   - Captures a lock-free CGWindowList snapshot immediately before rotation so
-//     WindowServer's temporary clamping does not erase the pre-rotation window size.
+//   - Captures local geometry directly. Only snapshot CGWindowList for eligible
+//     external apps before WindowServer temporarily clamps the window size.
 //   - Debounces NSApplication.didChangeScreenParametersNotification (~220 ms) so
 //     SLSSetDisplayRotation + preserveHiDPIScale + Dock relayout settle first.
 //   - Runs all cross-process AXUIElement IPC off @MainActor on a serial queue with
-//     short messaging timeouts; stays completely idle (0% CPU, 0 prompts) if untrusted.
+//     short messaging timeouts. Never prompt for AX access.
 
 import AppKit
 @preconcurrency import ApplicationServices
@@ -100,17 +100,41 @@ final class OPDRotationWindowAdapter {
         }
     }
 
-    /// Fast, non-blocking snapshot called right before SLSSetDisplayRotation runs.
+    private static func windowSource(_ front: NSRunningApplication) -> TBRotationWindowSource {
+        TBRotationWindowSource.choose(pid: front.processIdentifier,
+            ownPID: ProcessInfo.processInfo.processIdentifier,
+            regular: front.activationPolicy == .regular,
+            ignored: ignoredBundleIDs.contains(front.bundleIdentifier ?? ""),
+            trusted: AXIsProcessTrusted())
+    }
+
+    private func resizableLocalWindow() -> NSWindow? {
+        guard let win = localMainWindowProvider?(), win.isVisible, !win.isMiniaturized,
+              !win.styleMask.contains(.fullScreen), win.styleMask.contains(.resizable) else { return nil }
+        return win
+    }
+
+    /// Called on the main thread before SLSSetDisplayRotation.
     func capturePreRotationSnapshot() {
+        preSnapshot = nil
         guard isEnabled, Self.isSessionInteractive() else { return }
         let deg = Self.currentPanelRotationDeg()
         guard let scr = Self.builtinScreen() else { return }
         let vf = scr.visibleFrame
-        let maxY = NSScreen.screens.first?.frame.maxY ?? scr.frame.maxY
-        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let front = NSWorkspace.shared.frontmostApplication
+        let frontPid = front?.processIdentifier ?? 0
         var wins: [WindowSnapshot] = []
-        if frontPid > 0 {
-            wins = Self.snapshotWindowsForPid(frontPid, primaryScreenMaxY: maxY)
+        if let front {
+            switch Self.windowSource(front) {
+            case .none: break
+            case .local:
+                if let window = resizableLocalWindow() {
+                    wins = [WindowSnapshot(name: window.title, frameAppKit: window.frame)]
+                }
+            case .external:
+                let maxY = NSScreen.screens.first?.frame.maxY ?? scr.frame.maxY
+                wins = Self.snapshotWindowsForPid(frontPid, primaryScreenMaxY: maxY)
+            }
         }
         preSnapshot = PreRotationSnapshot(
             timestamp: CACurrentMediaTime(),
@@ -204,22 +228,15 @@ final class OPDRotationWindowAdapter {
     ) {
         guard let front = NSWorkspace.shared.frontmostApplication else { return }
         let pid = front.processIdentifier
-        let myPid = ProcessInfo.processInfo.processIdentifier
-        let bundleID = front.bundleIdentifier ?? ""
-        let appName = front.localizedName ?? bundleID
-
-        if Self.ignoredBundleIDs.contains(bundleID) { return }
-        guard front.activationPolicy == .regular else { return }
+        // The foreground app and accessibility permission can both change
+        // while the display settles. Never reuse an earlier permission check.
+        let source = Self.windowSource(front)
+        guard source != .none else { return }
+        let appName = front.localizedName ?? front.bundleIdentifier ?? ""
 
         // Fast path for our own OPDTouchControl Control Center window (works even without AX trust).
-        if pid == myPid {
-            guard let win = localMainWindowProvider?(),
-                  win.isVisible,
-                  !win.isMiniaturized,
-                  !win.styleMask.contains(.fullScreen),
-                  win.styleMask.contains(.resizable) else {
-                return
-            }
+        if source == .local {
+            guard let win = resizableLocalWindow() else { return }
             let prior = snapshot?.frontPid == pid
                 ? Self.matchSnapshotFrame(title: win.title, snapshots: snapshot?.windows ?? [])
                 : nil
@@ -248,7 +265,6 @@ final class OPDRotationWindowAdapter {
             return
         }
 
-        guard AXIsProcessTrusted() else { return }
         let snapWindows = (snapshot?.frontPid == pid) ? (snapshot?.windows ?? []) : []
 
         axQueue.async {

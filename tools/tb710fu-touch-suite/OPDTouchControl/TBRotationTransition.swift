@@ -2,6 +2,19 @@
 import AppKit
 import QuartzCore
 
+// A display change still needs the old visible frame, even when there is
+// no window we are allowed to resize. Consult AX only for eligible peers.
+enum TBRotationWindowSource {
+    case none, local, external
+
+    static func choose(pid: pid_t, ownPID: pid_t, regular: Bool, ignored: Bool,
+                       trusted: @autoclosure () -> Bool) -> Self {
+        guard pid > 0, regular, !ignored else { return .none }
+        if pid == ownPID { return .local }
+        return trusted() ? .external : .none
+    }
+}
+
 // The display turns clockwise according to CGDisplayRotation. On a stationary
 // panel the desktop moves counterclockwise in AppKit's y-up coordinates.
 struct TBRotationTurn {
