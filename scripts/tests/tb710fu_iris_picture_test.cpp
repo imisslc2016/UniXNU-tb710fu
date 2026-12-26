@@ -21,10 +21,28 @@ int main() {
             assert(!memcmp(dst, expected, sizeof dst));
             memset(dst, 0xcd, sizeof dst);
             memset(expected, 0xcd, sizeof expected);
+            for (unsigned x=0; x<n; ++x) expected[j+x] = src[i+2*x+1];
+            iris::reduceDepth(dst+j,src+i,n);
+            assert(!memcmp(dst, expected, sizeof dst));
+            memset(dst, 0xcd, sizeof dst);
+            memset(expected, 0xcd, sizeof expected);
             memcpy(expected+j,src+i,n);
             iris::copyLinear(dst+j,src+i,n);
             assert(!memcmp(dst, expected, sizeof dst));
         }
+    }
+    // Cover every scalar tail with independent source and destination
+    // offsets. A halfword-aligned destination need not be word-aligned.
+    {
+        alignas(64) uint8_t src[192], dst[192];
+        for (unsigned n = 0; n < sizeof src; ++n) src[n] = uint8_t(n * 59u + 17u);
+        for (unsigned i = 0; i < 16; ++i) for (unsigned j = 0; j < 16; ++j)
+            for (unsigned n = 0; n <= 128; ++n) {
+                memset(dst, 0x7b, sizeof dst);
+                iris::copyLinear(dst + 16 + j, src + i, n);
+                assert(!memcmp(dst + 16 + j, src + i, n));
+                assert(dst[15+j] == 0x7b && dst[16+j+n] == 0x7b);
+            }
     }
     // Safari Today preview: 886 active bytes, stride 896, 664 visible rows.
     {

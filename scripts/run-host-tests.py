@@ -24,6 +24,20 @@ ROOT = Path(__file__).resolve().parents[1]
 # Portable host C/C++ tests: (name, lang, sources, include_dirs, extra_flags)
 HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
     (
+        "tb710fu_camera_uvc",
+        "c++",
+        ["tests/tb710fu_camera_uvc.cpp"],
+        [],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
+        "tb710fu_iris_picture",
+        "c++",
+        ["scripts/tests/tb710fu_iris_picture_test.cpp"],
+        ["package/Tb710fuIris/qcom-iris/kernel"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
         "tb710fu_power_policy",
         "c++",
         ["tests/tb710fu-power-policy.cpp"],

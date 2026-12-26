@@ -8,6 +8,19 @@ namespace iris {
 // Only hand it whole aligned blocks. Volatile keeps the compiler from
 // widening residual byte accesses or turning them back into memcpy.
 inline void copyLinear(uint8_t *dst, const uint8_t *src, uint64_t bytes) {
+    // Matching pitch can put both row starts at the same nonzero offset.
+    // Peel at most 15 bytes so large rows still use aligned bulk copies.
+    // Keep the prefix byte-wide for device memory and leave short rows alone.
+    if ((uintptr_t(src) & 15) && bytes >= 128 &&
+        !((uintptr_t(src) ^ uintptr_t(dst)) & 15)) {
+        const unsigned prefix = 16u - (uintptr_t(src) & 15u);
+        volatile uint8_t *q = dst;
+        const volatile uint8_t *p = src;
+        for (unsigned i = 0; i < prefix; ++i) q[i] = p[i];
+        src += prefix;
+        dst += prefix;
+        bytes -= prefix;
+    }
     if (!((uintptr_t(dst) | uintptr_t(src)) & 15)) {
         const uint64_t bulk = bytes & ~uint64_t(63);
         if (bulk) __builtin_memcpy(dst, src, bulk);
@@ -27,6 +40,27 @@ inline void copyLinear(uint8_t *dst, const uint8_t *src, uint64_t bytes) {
             src += 8;
             bytes -= 8;
         } while (bytes >= 8);
+    }
+    // The common 886- and 854-byte rows leave six bytes after the last
+    // aligned word. Use a word and halfword instead of six byte pairs.
+    // Each width has its own alignment check for cropped source/destination.
+    if (bytes >= 4 && !((uintptr_t(dst) | uintptr_t(src)) & 3)) {
+        using Dword = uint32_t __attribute__((may_alias));
+        do {
+            *reinterpret_cast<volatile Dword *>(dst) = *reinterpret_cast<const volatile Dword *>(src);
+            dst += 4;
+            src += 4;
+            bytes -= 4;
+        } while (bytes >= 4);
+    }
+    if (bytes >= 2 && !((uintptr_t(dst) | uintptr_t(src)) & 1)) {
+        using Half = uint16_t __attribute__((may_alias));
+        do {
+            *reinterpret_cast<volatile Half *>(dst) = *reinterpret_cast<const volatile Half *>(src);
+            dst += 2;
+            src += 2;
+            bytes -= 2;
+        } while (bytes >= 2);
     }
     volatile uint8_t *out = dst;
     const volatile uint8_t *in = src;
@@ -107,11 +141,17 @@ inline void expandDepth(uint8_t *dst, const uint8_t *src, uint64_t samples) {
     using Wide = uint64_t __attribute__((may_alias));
     using Slim = uint32_t __attribute__((may_alias));
     if (!(uintptr_t(dst) & 7) && !(uintptr_t(src) & 3)) {
+        // Insert zero bytes in two independent shift/mask steps, leaving
+        // the active eight bits in the high byte of each P010 component.
+        const auto spread = [](uint32_t x) -> uint64_t {
+            const uint64_t y = (uint64_t(x) | (uint64_t(x) << 16)) & 0x0000ffff0000ffffull;
+            return ((y | (y << 8)) & 0x00ff00ff00ff00ffull) << 8;
+        };
+#if defined(__clang__)
+#pragma clang loop unroll_count(32)
+#endif
         while (samples >= 4) {
-            const uint64_t x = *reinterpret_cast<const volatile Slim *>(src);
-            const uint64_t pair = (x & 0xffffu) | ((x & 0xffff0000u) << 16);
-            *reinterpret_cast<volatile Wide *>(dst) =
-                ((pair & 0x000000ff000000ffull) << 8) | ((pair & 0x0000ff000000ff00ull) << 16);
+            *reinterpret_cast<volatile Wide *>(dst) = spread(*reinterpret_cast<const volatile Slim *>(src));
             src += 4;
             dst += 8;
             samples -= 4;
@@ -123,6 +163,36 @@ inline void expandDepth(uint8_t *dst, const uint8_t *src, uint64_t samples) {
         q[2*x] = 0;
         q[2*x+1] = p[x];
     }
+}
+
+// P010 to NV12 uses the high byte of each little-endian component.
+// Avoid SIMD in XNU and unaligned accesses on device-backed surfaces.
+inline void reduceDepth(uint8_t *dst, const uint8_t *src, uint64_t samples) {
+    using Wide = uint64_t __attribute__((may_alias));
+    if (!(uintptr_t(dst) & 7) && !(uintptr_t(src) & 7)) {
+        const auto pack = [](uint64_t word) -> uint32_t {
+            const uint64_t hi = (word >> 8) & 0x00ff00ff00ff00ffull;
+            const uint64_t pair = (hi | (hi >> 8)) & 0x0000ffff0000ffffull;
+            return uint32_t(pair | (pair >> 16));
+        };
+#if defined(__clang__)
+#pragma clang loop unroll_count(8)
+#endif
+        while (samples >= 16) {
+            const volatile Wide *in = reinterpret_cast<const volatile Wide *>(src);
+            volatile Wide *out = reinterpret_cast<volatile Wide *>(dst);
+            const uint64_t a = pack(in[0]), b = pack(in[1]);
+            const uint64_t c = pack(in[2]), d = pack(in[3]);
+            out[0] = a | (b << 32);
+            out[1] = c | (d << 32);
+            src += 32;
+            dst += 16;
+            samples -= 16;
+        }
+    }
+    const volatile uint8_t *p = src;
+    volatile uint8_t *q = dst;
+    for (uint64_t x = 0; x < samples; ++x) q[x] = p[2*x+1];
 }
 
 // Linear NV12/P010, little-endian. Only copy active pixels. Never expose
@@ -176,7 +246,7 @@ inline bool copyPicture(uint32_t width, uint32_t height,
             } else if (src.p010 == dst.p010) {
                 copyLinear(q, p, active);
             } else if (src.p010) {
-                for (uint64_t x = 0; x < samples; ++x) q[x] = p[2*x+1];
+                reduceDepth(q, p, samples);
             } else {
                 expandDepth(q, p, samples);
             }
