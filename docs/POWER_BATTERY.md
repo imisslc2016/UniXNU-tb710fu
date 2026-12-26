@@ -17,6 +17,20 @@ The LaunchDaemon `/Library/LaunchDaemons/com.tb710fu.power-mode.plist` starts be
 
 ## 2. Battery & Charger Hardware Architecture
 
+Publish `AppleRawExternalConnected` alongside `ExternalConnected` whenever
+the controller has a known external supply state. A full battery or a weak
+USB port can have external power and no positive battery current. Use the
+same connection bit for both keys. Preserve the last published value if
+the supply state is unavailable.
+
+For a board check, sample `pmset -g batt` alongside `ioreg -r -c Tb710fuBattery -l`.
+Compare both connection properties and `CurrentCapacity` against the system
+percentage while it changes. Repeat with the cable detached and while
+charging. The connection bit neither selects a power profile nor measures
+charger input. The tested USB-connected discharge path tracked the gauge.
+An earlier charging session stalled at 47% in the system view. Recheck the
+rising percentage under the same charger before closing that case.
+
 TB710FU has no direct AP-side fuel-gauge or charger ADC node; battery and USB-C PD telemetry are served by the ADSP over PMIC GLINK (`PMIC_RTR_ADSP_APPS`, remote-pid 2, `qcom_battmgr` protocol):
 
 - **Property table (board-specific, from `qti_battery_charger.ko`)**: `status=0`, `present=2`, `capacity=4`, `volt_now=7`, `curr_now=9`, `chg_ctrl_lim=10`, `chg_ctrl_lim_max=11`, **`temp=12`**, `chg_counter=14`, `cycle_count=15`, `chg_full_design=16`, `chg_full=17`, `ttf_avg=19`, `tte_avg=20` (shifted by +1 vs SM8550 `sheng` from index 10 onward).

@@ -249,6 +249,11 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (s.external_known) {
             setExternalConnected(s.external);
             setExternalChargeCapable(s.external);
+            // On arm64 powerd reads the raw connection separately. An absent
+            // key looks like discharge and can pin the published percentage
+            // even while CurrentCapacity and the time-to-full keep updating.
+            // A connected full battery still has external power.
+            flag("AppleRawExternalConnected", s.external);
         }
         if (s.external_known && s.status_known) setIsCharging(s.charging);
         setAtCriticalLevel(s.critical);
