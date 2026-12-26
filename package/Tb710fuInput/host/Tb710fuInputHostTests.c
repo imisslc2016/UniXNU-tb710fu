@@ -17,6 +17,7 @@
 #include "Tb710fuHid.h"
 #include "Tb710fuInputConfig.h"
 #include "Tb710fuInputHardware.h"
+#include "Tb710fuPenHall.h"
 #include "Tb710fuKeys.h"
 #include "Tb710fuNvt.h"
 #include "Tb710fuNvtFirmware.h"
@@ -324,6 +325,7 @@ static void test_geni(void)
 /* ================================= NVT model ================================ */
 
 struct nvt_model {
+    unsigned pen_writes, ack_at;
     uint8_t memory[0x200000];
     uint32_t page;
     unsigned transfers;
@@ -346,6 +348,9 @@ static int nvt_model_xfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len)
         address = model->page + (uint32_t)(tx[0] & 0x7Fu);
         if (address + len - 1u > sizeof(model->memory)) return -1;
         memcpy(&model->memory[address], &tx[1], len - 1u);
+        if (len == 3 && tx[1] == TB710FU_NVT_HOST_CMD_PEN &&
+            ++model->pen_writes == model->ack_at)
+            model->memory[address] = 0;
         return 0;
     }
     address = model->page + (uint32_t)(tx[0] & 0x7Fu);
@@ -419,6 +424,120 @@ static void test_nvt(void)
 
     CHECK_EQ(tb710fu_nvt_chip_init(&chip, &bus, scratch, sizeof(scratch), rx, sizeof(rx)),
              TB710FU_NVT_OK);
+    model.ack_at = 3;
+    CHECK_EQ(tb710fu_nvt_set_pen_support(&chip, 1), TB710FU_NVT_OK);
+    CHECK_EQ(model.pen_writes, 3u);
+    CHECK_EQ(tb710fu_nvt_set_pen_support(&chip, 0), TB710FU_NVT_ERR_TIMEOUT);
+    CHECK_EQ(model.pen_writes, 8u);
+    {
+        struct tb710fu_nvt_pen_cmd cmd;
+        const uint32_t host_cmd = chip.event_buf + TB710FU_NVT_EVENT_HOST_CMD;
+        unsigned transfers;
+        tb710fu_nvt_pen_begin(&cmd, 1);
+        model.ack_at = model.pen_writes + 1u;
+        tb710fu_nvt_pen_step(&chip, &cmd, 100u);
+        CHECK(cmd.pending && cmd.waiting_ack);
+        CHECK_EQ(cmd.due_ns, 20000100u);
+        CHECK_EQ(tb710fu_nvt_pen_wait_ms(&cmd, 0, 100u, 50u), 20u);
+        CHECK_EQ(tb710fu_nvt_pen_wait_ms(&cmd, 0, 16000100u, 16u), 4u);
+        CHECK_EQ(tb710fu_nvt_pen_wait_ms(&cmd, 100u, cmd.due_ns, 2u), 0u);
+        CHECK_EQ(tb710fu_nvt_pen_wait_ms(&cmd, 0, cmd.due_ns + 1u, 50u), 0u);
+        CHECK_EQ(model.memory[host_cmd + 1u], 1u);
+        /* Interleaved reads may change the SPI page during the ACK wait. */
+        CHECK_EQ(tb710fu_nvt_read(&chip, 0x1fb104u, data, 1u), TB710FU_NVT_OK);
+        transfers = model.transfers;
+        tb710fu_nvt_pen_step(&chip, &cmd, cmd.due_ns - 1u);
+        CHECK_EQ(transfers, model.transfers);
+        tb710fu_nvt_pen_step(&chip, &cmd, cmd.due_ns);
+        CHECK(!cmd.pending && cmd.rc == TB710FU_NVT_OK && cmd.attempts == 1u);
+        CHECK_EQ(model.page, host_cmd & ~0x7fu);
+        /* A transport error on the ACK read must not accept stale zeroes. */
+        tb710fu_nvt_pen_begin(&cmd, 0);
+        model.ack_at = model.pen_writes + 1u;
+        tb710fu_nvt_pen_step(&chip, &cmd, 0);
+        CHECK_EQ(model.memory[host_cmd + 1u], 0u);
+        model.fail = 1;
+        tb710fu_nvt_pen_step(&chip, &cmd, cmd.due_ns);
+        CHECK(cmd.pending && !cmd.waiting_ack && cmd.rc == TB710FU_NVT_ERR_BUS);
+        model.fail = 0;
+        model.ack_at = model.pen_writes + 1u;
+        tb710fu_nvt_pen_step(&chip, &cmd, cmd.due_ns);
+        tb710fu_nvt_pen_step(&chip, &cmd, cmd.due_ns);
+        CHECK(!cmd.pending && cmd.rc == TB710FU_NVT_OK && cmd.attempts == 3u);
+        model.fail = 1;
+        tb710fu_nvt_pen_begin(&cmd, 1);
+        for (unsigned j = 0; j < TB710FU_NVT_PEN_ATTEMPTS; ++j)
+            tb710fu_nvt_pen_step(&chip, &cmd, cmd.due_ns);
+        CHECK(!cmd.pending && cmd.rc == TB710FU_NVT_ERR_BUS);
+        CHECK_EQ(cmd.attempts, TB710FU_NVT_PEN_ATTEMPTS);
+        model.fail = 0;
+        transfers = model.transfers;
+        tb710fu_nvt_pen_step(&chip, &cmd, cmd.due_ns);
+        CHECK_EQ(model.transfers, transfers);
+        CHECK_EQ(tb710fu_nvt_pen_wait_ms(&cmd, 0, 1u, 500u), 500u);
+        CHECK_EQ(tb710fu_nvt_pen_wait_ms(NULL, 1u, 1u, 500u), 40u);
+        CHECK_EQ(tb710fu_nvt_pen_wait_ms(&cmd, 1u, 1u, 2u), 2u);
+        CHECK_EQ(tb710fu_nvt_pen_wait_ms(&cmd, 1u, 35000001u, 20u), 5u);
+        CHECK_EQ(tb710fu_nvt_pen_wait_ms(&cmd, 1u, 40000000u, 20u), 1u);
+        CHECK_EQ(tb710fu_nvt_pen_wait_ms(&cmd, 1u, 40000001u, 20u), 0u);
+        CHECK_EQ(tb710fu_nvt_pen_wait_ms(&cmd, 2u, 1u, 20u), 0u);
+        cmd.pending = 1;
+        cmd.due_ns = 50000001u;
+        CHECK_EQ(tb710fu_nvt_pen_wait_ms(&cmd, 1u, 35000001u, 20u), 5u);
+    }
+    {
+        uint8_t buf[TB710FU_NVT_POINT_REPORT_BYTES] = {0};
+        uint8_t *p = buf + TB710FU_NVT_PEN_OFFSET;
+        struct tb710fu_nvt_pen pen;
+        const uint8_t sample[] = {1,0x12,0x34,0x23,0x45,1,0x23,0xf6,20,0,0,3,75,0};
+        memcpy(p, sample, sizeof(sample));
+        /* A page-five notification takes precedence over stale sample bytes. */
+        CHECK_EQ(tb710fu_nvt_pen_mode_event(buf, sizeof(buf)), -1);
+        buf[0] = (30u << 3) | 1u;
+        buf[1] = 5u;
+        CHECK_EQ(tb710fu_nvt_pen_mode_event(buf, 2u), -1);
+        for (unsigned event = 0; event < 4u; ++event) {
+            buf[2] = (uint8_t)event;
+            CHECK_EQ(tb710fu_nvt_pen_mode_event(buf, sizeof(buf)), (int)event);
+        }
+        buf[1] = 1u;
+        CHECK_EQ(tb710fu_nvt_pen_mode_event(buf, sizeof(buf)), -1);
+        buf[0] = buf[1] = buf[2] = 0;
+        CHECK_EQ(tb710fu_nvt_decode_pen(buf, sizeof(buf), &pen), 1);
+        CHECK_EQ(pen.x, 0x1234); CHECK_EQ(pen.y, 0x2345);
+        CHECK_EQ(pen.pressure, 291); CHECK_EQ(pen.tilt_x, -10);
+        CHECK_EQ(pen.btn1 + pen.btn2, 2);
+        CHECK_EQ(pen.battery, 75u);
+        for (unsigned level = 0; level <= 255u; ++level) {
+            p[12] = (uint8_t)level;
+            CHECK_EQ(tb710fu_nvt_decode_pen(buf, sizeof(buf), &pen), 1);
+            CHECK_EQ(pen.battery, level <= 100u ? level : 0u);
+        }
+        p[5] = p[6] = 0;
+        CHECK_EQ(tb710fu_nvt_decode_pen(buf, sizeof(buf), &pen), 0);
+        p[10] = 1;
+        CHECK_EQ(tb710fu_nvt_decode_pen(buf, sizeof(buf), &pen), 1);
+        for (unsigned buttons = 0; buttons < 4u; ++buttons) {
+            uint8_t hid[TB710FU_HID_PEN_BYTES];
+            p[11] = (uint8_t)(0xfcu | buttons);
+            CHECK_EQ(tb710fu_nvt_decode_pen(buf, sizeof(buf), &pen), 1);
+            CHECK_EQ(tb710fu_hid_pen_report(1, pen.pressure > 0, pen.btn1, pen.btn2,
+                                           pen.x, pen.y, pen.pressure, pen.tilt_x, pen.tilt_y,
+                                           hid, sizeof(hid)), sizeof(hid));
+            CHECK_EQ(hid[1], 0x10u | (buttons << 1));
+        }
+        p[1] = 0xff;
+        CHECK_EQ(tb710fu_nvt_decode_pen(buf, sizeof(buf), &pen), TB710FU_NVT_ERR_FRAME);
+        p[10] = 0;
+        CHECK_EQ(tb710fu_nvt_decode_pen(buf, sizeof(buf), &pen), TB710FU_NVT_ERR_FRAME);
+        p[0] = 0xf0;
+        CHECK_EQ(tb710fu_nvt_decode_pen(buf, sizeof(buf), &pen), TB710FU_NVT_ERR_FRAME);
+        p[0] = 0xf1;
+        CHECK_EQ(tb710fu_nvt_decode_pen(buf, sizeof(buf), &pen), TB710FU_NVT_ERR_FRAME);
+        p[0] = 0xff;
+        CHECK_EQ(tb710fu_nvt_decode_pen(buf, sizeof(buf), &pen), 0);
+        CHECK_EQ(tb710fu_nvt_decode_pen(buf, 78, &pen), TB710FU_NVT_ERR_PARAM);
+    }
     CHECK_EQ(tb710fu_nvt_chip_init(&chip, &bus, scratch, 2u, rx, sizeof(rx)),
              TB710FU_NVT_ERR_PARAM);
 
@@ -634,6 +753,291 @@ static void test_tracker(void)
 
 /* =================================== HID =================================== */
 
+struct pen_sink {
+    unsigned count, reject;
+    uint8_t accepted[8][TB710FU_HID_PEN_BYTES];
+    int synthetic[8];
+};
+
+static int accept_pen(void *ctx, const uint8_t *report, int synthetic)
+{
+    struct pen_sink *sink = ctx;
+    if (sink->reject) {
+        --sink->reject;
+        return 0;
+    }
+    if (sink->count >= 8u) return 0;
+    memcpy(sink->accepted[sink->count], report, TB710FU_HID_PEN_BYTES);
+    sink->synthetic[sink->count++] = synthetic;
+    return 1;
+}
+
+static void pen_sample(uint8_t *report, unsigned switches, uint16_t x)
+{
+    (void)tb710fu_hid_pen_report(1, switches & 1u, switches & 2u, switches & 4u,
+                                x, 420, switches & 1u ? 1357 : 0, -8, 5,
+                                report, TB710FU_HID_PEN_BYTES);
+}
+
+static void test_pen_raw_edges(void)
+{
+    uint8_t buf[TB710FU_NVT_PEN_OFFSET + TB710FU_NVT_PEN_LEN] = {0};
+    uint8_t *p = buf + TB710FU_NVT_PEN_OFFSET;
+    static const uint16_t ends[] = { 1,64,65,128,129,256,257,512,513,4095,4096,65535 };
+    struct tb710fu_nvt_pen pen;
+    uint64_t last = 0, t = 10;
+    p[0] = 1;
+    for (unsigned i = 0; i < sizeof(ends) / sizeof(ends[0]); ++i) {
+        p[5] = (uint8_t)(ends[i] >> 8);
+        p[6] = (uint8_t)ends[i];
+        CHECK_EQ(tb710fu_nvt_decode_pen(buf, sizeof(buf), &pen), 1);
+        CHECK_EQ(pen.raw_pressure, ends[i]);
+        CHECK_EQ(pen.pressure, ends[i] > 4095 ? 4095 : ends[i]);
+        CHECK_EQ(tb710fu_nvt_pen_bin(pen.raw_pressure), i / 2);
+        CHECK_EQ(tb710fu_nvt_pen_first(&last, ++t, pen.raw_pressure), i == 0);
+    }
+    CHECK(!tb710fu_nvt_pen_first(&last, t += TB710FU_NVT_PEN_TAIL_NS - 1, 12));
+    CHECK(tb710fu_nvt_pen_first(&last, t += TB710FU_NVT_PEN_TAIL_NS, 12));
+    CHECK(!tb710fu_nvt_pen_first(&last, ++t, 0));
+    CHECK(tb710fu_nvt_pen_first(&last, ++t, 12));
+    CHECK(tb710fu_nvt_pen_first(&last, t - 1, 12));
+}
+
+static void test_pen_switch_only(void)
+{
+    for (unsigned buttons = 0; buttons < 4; ++buttons) {
+        struct tb710fu_pen_delivery state = {0};
+        struct pen_sink sink = {0};
+        struct tb710fu_nvt_pen pen;
+        uint8_t r[TB710FU_HID_PEN_BYTES];
+        uint8_t buf[TB710FU_NVT_PEN_OFFSET + TB710FU_NVT_PEN_LEN] = {0};
+        uint8_t *p = buf + TB710FU_NVT_PEN_OFFSET;
+        p[0] = 1;
+        p[11] = (uint8_t)(0xfcu | buttons);
+        p[12] = 80;
+        CHECK_EQ(tb710fu_nvt_decode_pen(buf, sizeof(buf), &pen), 0);
+        CHECK_EQ(pen.format_id, 1);
+        CHECK_EQ(pen.btn1 | (pen.btn2 << 1), buttons);
+        CHECK_EQ(pen.battery, 0);
+        CHECK(tb710fu_hid_pen_switches(&state, pen.btn1, pen.btn2, accept_pen, &sink));
+        CHECK_EQ(sink.count, 0);
+        pen_sample(r, 7, 2560);
+        CHECK(tb710fu_hid_pen_deliver(&state, r, 0, accept_pen, &sink));
+        for (int repeat = 0; repeat < 2; ++repeat)
+            CHECK(tb710fu_hid_pen_switches(&state, pen.btn1, pen.btn2, accept_pen, &sink));
+        CHECK_EQ(sink.count, 2);
+        CHECK_EQ(sink.synthetic[1], 1);
+        CHECK_EQ(state.last[1], 0x10u | (buttons << 1));
+        CHECK_EQ(state.last[6] | state.last[7], 0);
+        CHECK_EQ(memcmp(state.last + 2, r + 2, 4), 0);
+        CHECK_EQ(memcmp(state.last + 8, r + 8, 2), 0);
+        /* Rejected tip-up followed immediately by a second tap. */
+        CHECK(tb710fu_hid_pen_deliver(&state, r, 0, accept_pen, &sink));
+        sink.reject = 1;
+        CHECK(!tb710fu_hid_pen_switches(&state, pen.btn1, pen.btn2, accept_pen, &sink));
+        CHECK(tb710fu_hid_pen_deliver(&state, r, 0, accept_pen, &sink));
+        CHECK_EQ(sink.count, 5);
+        CHECK_EQ(sink.accepted[3][1], 0x10u | (buttons << 1));
+        CHECK_EQ(sink.accepted[4][1], 0x37);
+        p[0] = 0xff;
+        CHECK_EQ(tb710fu_nvt_decode_pen(buf, sizeof(buf), &pen), 0);
+        CHECK_EQ(pen.format_id, 0xff);
+        CHECK_EQ(pen.btn1 | pen.btn2, 0);
+    }
+}
+
+static void test_pen_click(void)
+{
+    /* One button in the stylus collection immediately after five switch
+     * bits. Report 4 must retain the offsets of both axes, pressure and tilt. */
+    static const uint8_t primary[] = {
+        0x75, 1, 0x95, 5, 0x81, 2, 0x05, 9, 0x09, 1, 0x95, 1, 0x81, 2, 0x75, 2
+    };
+    CHECK(contains_bytes(tb710fu_hid_pen_descriptor, tb710fu_hid_pen_descriptor_bytes,
+                         primary, sizeof(primary)));
+    CHECK_EQ(tb710fu_hid_report_bits(tb710fu_hid_pen_descriptor, tb710fu_hid_pen_descriptor_bytes, 4),
+             (TB710FU_HID_PEN_BYTES - 1u) * 8u);
+
+    struct tb710fu_pen_delivery state = {0};
+    struct pen_sink sink = {0};
+    uint8_t report[TB710FU_HID_PEN_BYTES];
+    /* Hover, light contact, duplicate, increased pressure, drag, tip-up,
+     * side switches while hovering, then a lost pen with stale data. */
+    const uint16_t pressure[] = {0, 1, 1, 3111, 4095, 0, 0, 123};
+    for (unsigned i = 0; i < sizeof pressure / sizeof pressure[0]; ++i) {
+        CHECK_EQ(tb710fu_hid_pen_report(i != 7, pressure[i] > 0, i >= 6, i >= 6,
+                                        i < 4 ? 1400 : 1600, 770, pressure[i], 15, -20,
+                                        report, sizeof report), sizeof report);
+        CHECK_EQ(tb710fu_hid_pen_deliver(&state, report, 0, accept_pen, &sink), 1);
+    }
+    CHECK_EQ(sink.count, 7);
+    unsigned down = 0, up = 0, last = 0;
+    for (unsigned i = 0; i < sink.count; ++i) {
+        const uint8_t *r = sink.accepted[i];
+        const unsigned button = (r[1] >> 5) & 1u;
+        CHECK_EQ(r[0], 4);
+        CHECK_EQ(button, r[1] & 1u);
+        if (button != last) {
+            if (button) ++down; else ++up;
+            last = button;
+        }
+    }
+    CHECK_EQ(down, 1);
+    CHECK_EQ(up, 1);
+    CHECK_EQ(sink.accepted[1][6], 1);
+    CHECK_EQ(sink.accepted[2][6] | (sink.accepted[2][7] << 8), 3111);
+    CHECK_EQ(sink.accepted[3][2] | (sink.accepted[3][3] << 8), 1600);
+    CHECK_EQ(sink.accepted[3][6] | (sink.accepted[3][7] << 8), 4095);
+    CHECK_EQ(sink.accepted[3][8], 15);
+    CHECK_EQ((int8_t)sink.accepted[3][9], -20);
+    CHECK_EQ(sink.accepted[5][1], 0x16);
+    CHECK_EQ(sink.accepted[6][1], 0);
+    CHECK_EQ(sink.accepted[6][6] | sink.accepted[6][7], 0);
+}
+
+static void test_pen_magnets(void)
+{
+    struct tb710fu_pen_hall s = {0};
+    int age = 0;
+    uint64_t t = UINT64_C(1000000000);
+    CHECK_EQ(tb710fu_pen_hall_mask(0, t, &age), -1);
+    CHECK_EQ(age, -1);
+    for (unsigned i = 0; i < 4; ++i) {
+        CHECK_EQ(tb710fu_pen_hall_sample(&s, t, 0, 0, 0, 0), 0);
+        t += TB710FU_PEN_HALL_POLL_NS;
+    }
+    memset(&s, 0, sizeof s);
+    const unsigned states[] = {0, 1, 3, 2, 0};
+    for (unsigned i = 0; i < 5; ++i) {
+        const unsigned bits = states[i], a = 1 ^ (bits & 1u), b = 1 ^ (bits >> 1);
+        for (unsigned j = 0; j < 3; ++j) {
+            uint64_t word = tb710fu_pen_hall_sample(&s, t, 3, a, 3, b);
+            int want = j == 2 ? (int)bits : (i ? (int)states[i-1] : -1);
+            CHECK_EQ(tb710fu_pen_hall_mask(word, t, &age), want);
+            if (j == 2) CHECK_EQ(age, 0);
+            t += TB710FU_PEN_HALL_POLL_NS;
+        }
+    }
+    CHECK_EQ(tb710fu_pen_hall_mask(s.published, t + TB710FU_PEN_HALL_EXPIRY_NS, &age), -1);
+    CHECK_EQ(age, -1);
+    CHECK_EQ(tb710fu_pen_hall_sample(&s, t, 3, 0, 3, 0) & 3, 0);
+    CHECK_EQ(tb710fu_pen_hall_sample(&s, t+40000000, 3, 1, 3, 1) & 3, 0);
+    CHECK_EQ(tb710fu_pen_hall_sample(&s, t+80000000, 3, 1, 1u<<9, 1), 0);
+    CHECK_EQ(tb710fu_pen_hall_sample(&s, t+120000000, 1u<<2, 0, 3, 1), 0);
+    CHECK_EQ(tb710fu_pen_hall_sample(&s, t+160000000, 3, 1, 3, UINT32_MAX), 0);
+    CHECK_EQ(tb710fu_pen_hall_sample(&s, t+200000000, 3, 0, 3, 0), 0);
+    CHECK_EQ(tb710fu_pen_hall_sample(&s, t+300000000, 3, 0, 3, 0) & 3, 3);
+    CHECK_EQ(tb710fu_pen_hall_sample(&s, t, 3, 0, 3, 0), 0);
+    CHECK_EQ(tb710fu_pen_hall_sample(&s, t+600000000, 3, 0, 3, 0), 0);
+}
+
+static void test_pen_light_tap(void)
+{
+    /* A detection at t=1 followed by metadata must not hide a short tap
+     * in the first idle interval. Never lengthen a nearer deadline. */
+    CHECK_EQ(tb710fu_nvt_pen_acquire_ms(0, 2000001, 16), 16);
+    CHECK_EQ(tb710fu_nvt_pen_acquire_ms(1, 2000001, 16), 2);
+    CHECK_EQ(tb710fu_nvt_pen_acquire_ms(1, 16000000, 8), 2);
+    CHECK_EQ(tb710fu_nvt_pen_acquire_ms(1, 16000001, 16), 16);
+    CHECK_EQ(tb710fu_nvt_pen_acquire_ms(1, 2000001, 1), 1);
+    CHECK_EQ(tb710fu_nvt_pen_acquire_ms(2, 1, 16), 16);
+    struct tb710fu_pen_delivery st = {0};
+    struct pen_sink sink = {0};
+    uint8_t r[TB710FU_HID_PEN_BYTES];
+    /* A single pressure-1 sample between hovers must release at the tap. */
+    const unsigned first[] = {0, 1, 0, 0};
+    for (unsigned i = 0; i < 4; ++i) {
+        tb710fu_hid_pen_report(1, first[i] != 0, 0, 0, i < 2 ? 1140 : 1240,
+                               i < 2 ? 650 : 790, first[i], 0, 0, r, sizeof r);
+        CHECK(tb710fu_hid_pen_deliver(&st, r, 0, accept_pen, &sink));
+    }
+    CHECK_EQ(sink.count, 4);
+    CHECK_EQ(sink.accepted[1][1], 0x31);
+    CHECK_EQ(sink.accepted[1][6], 1);
+    CHECK_EQ(sink.accepted[2][1], 0x10);
+    CHECK_EQ(memcmp(sink.accepted[1] + 2, sink.accepted[2] + 2, 4), 0);
+    CHECK_EQ(memcmp(sink.accepted[3], r, sizeof r), 0);
+    memset(&sink, 0, sizeof sink);
+    const unsigned xs[] = {1000, 1012, 1020, 1021, 1022, 1150, 1150};
+    const unsigned ps[] = {1, 2, 3, 4, 1, 0, 0};
+    for (unsigned i = 0; i < 7; ++i) {
+        tb710fu_hid_pen_report(1, ps[i] != 0, 0, 0, xs[i], 900,
+                               ps[i], 0, 0, r, sizeof r);
+        CHECK(tb710fu_hid_pen_deliver(&st, r, 0, accept_pen, &sink));
+    }
+    CHECK_EQ(sink.count, 7);
+    for (unsigned i = 0; i < 7; ++i) {
+        const uint8_t *cur = sink.accepted[i];
+        CHECK_EQ(cur[2] | (cur[3] << 8), i < 3 ? 1000 : (i == 5 ? 1022 : xs[i]));
+        CHECK_EQ(cur[6], ps[i]);
+    }
+}
+
+static void test_pen_switches(void)
+{
+    uint8_t held[TB710FU_HID_PEN_BYTES], missed[TB710FU_HID_PEN_BYTES];
+    /* A rejected up followed by an identical re-press must produce two edges.
+     * A rejected motion or press alone must never create a click. */
+    for (unsigned before = 0; before < 8; ++before) {
+        for (unsigned during = 0; during < 8; ++during) {
+            struct tb710fu_pen_delivery state = {0};
+            struct pen_sink sink = {0};
+            pen_sample(held, before, 1234);
+            pen_sample(missed, during, 1235);
+            CHECK_EQ(tb710fu_hid_pen_deliver(&state, held, 0, accept_pen, &sink), 1);
+            sink.reject = 1;
+            CHECK_EQ(tb710fu_hid_pen_deliver(&state, missed, 0, accept_pen, &sink), 0);
+            CHECK_EQ(tb710fu_hid_pen_deliver(&state, held, 0, accept_pen, &sink), 1);
+            if (before & ~during) {
+                uint8_t expected[TB710FU_HID_PEN_BYTES];
+                pen_sample(expected, before & during, 1234);
+                CHECK_EQ(sink.count, 3);
+                CHECK_EQ(sink.synthetic[1], 1);
+                CHECK_EQ(memcmp(sink.accepted[1], expected, sizeof(expected)), 0);
+                CHECK_EQ(sink.synthetic[2], 0);
+                CHECK_EQ(memcmp(sink.accepted[2], held, sizeof(held)), 0);
+            } else {
+                CHECK_EQ(sink.count, 1);
+            }
+        }
+    }
+    /* Two failures remove different barrel switches while the tip stays down. */
+    struct tb710fu_pen_delivery state = {0};
+    struct pen_sink sink = {0};
+    pen_sample(held, 7, 4321);
+    CHECK_EQ(tb710fu_hid_pen_deliver(&state, held, 0, accept_pen, &sink), 1);
+    sink.reject = 2;
+    pen_sample(missed, 5, 4322);
+    CHECK_EQ(tb710fu_hid_pen_deliver(&state, missed, 0, accept_pen, &sink), 0);
+    pen_sample(missed, 3, 4323);
+    CHECK_EQ(tb710fu_hid_pen_deliver(&state, missed, 0, accept_pen, &sink), 0);
+    CHECK_EQ(tb710fu_hid_pen_deliver(&state, held, 0, accept_pen, &sink), 1);
+    CHECK_EQ(sink.count, 3);
+    CHECK_EQ(sink.accepted[1][1], 0x31); /* tip + range + primary */
+    /* A real hover can complete all outstanding releases in one write. */
+    sink.reject = 1;
+    pen_sample(missed, 0, 4324);
+    CHECK_EQ(tb710fu_hid_pen_deliver(&state, missed, 0, accept_pen, &sink), 0);
+    CHECK_EQ(tb710fu_hid_pen_deliver(&state, missed, 0, accept_pen, &sink), 1);
+    CHECK_EQ(sink.count, 4);
+    CHECK_EQ(sink.synthetic[3], 0);
+    CHECK_EQ(sink.accepted[3][1], 0x10);
+    /* The normal screen-off release and leave sequence takes precedence.
+     * Re-entering at the previous location must not replay a stale release. */
+    CHECK_EQ(tb710fu_hid_pen_deliver(&state, held, 0, accept_pen, &sink), 1);
+    sink.reject = 1;
+    CHECK_EQ(tb710fu_hid_pen_deliver(&state, missed, 0, accept_pen, &sink), 0);
+    (void)tb710fu_hid_pen_report(1, 0, 0, 0, 4321, 420, 0, 0, 0, missed, sizeof(missed));
+    CHECK_EQ(tb710fu_hid_pen_deliver(&state, missed, 1, accept_pen, &sink), 1);
+    missed[1] = 0;
+    CHECK_EQ(tb710fu_hid_pen_deliver(&state, missed, 1, accept_pen, &sink), 1);
+    CHECK_EQ(tb710fu_hid_pen_deliver(&state, held, 0, accept_pen, &sink), 1);
+    CHECK_EQ(sink.count, 8);
+    CHECK_EQ(sink.accepted[5][1], 0x10);
+    CHECK_EQ(sink.accepted[6][1], 0);
+    CHECK_EQ(sink.accepted[7][1], 0x37);
+}
+
 static void test_hid(void)
 {
     struct tb710fu_hid_contact contacts[TB710FU_HID_TOUCH_MAX_CONTACTS];
@@ -719,6 +1123,17 @@ static void test_hid(void)
     CHECK_EQ(report[1], 0x02u);
     CHECK_EQ(report[2], 3u);
     CHECK_EQ(report[TB710FU_HID_TOUCH_BYTES - 1u], 1u);
+    contacts[0].active = TB710FU_TOUCH_CANCELLED;
+    length = tb710fu_hid_touch_report(contacts, 1u, report, sizeof(report));
+    CHECK_EQ(length, TB710FU_HID_TOUCH_BYTES);
+    CHECK_EQ(report[1], 0u);
+    CHECK_EQ(report[2], 3u);
+    CHECK_EQ(report[3], 0xd2u);
+    CHECK_EQ(report[4], 4u);
+    CHECK_EQ(report[5], 0x37u);
+    CHECK_EQ(report[6], 2u);
+    CHECK_EQ(report[TB710FU_HID_TOUCH_BYTES - 1u], 1u);
+    contacts[0].active = 0;
 
     CHECK_EQ(tb710fu_hid_touch_report(contacts, 2u, report, TB710FU_HID_TOUCH_BYTES - 1u), 0u);
     CHECK_EQ(tb710fu_hid_touch_report(NULL, 1u, report, sizeof(report)), 0u);
@@ -1219,6 +1634,12 @@ int main(void)
     test_nvt();
     test_tracker();
     test_hid();
+    test_pen_raw_edges();
+    test_pen_switch_only();
+    test_pen_click();
+    test_pen_light_tap();
+    test_pen_magnets();
+    test_pen_switches();
     test_input_bootargs();
     test_spmi_and_keys();
     test_firmware();

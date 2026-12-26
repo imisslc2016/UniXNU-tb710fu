@@ -7,6 +7,7 @@
 #define TB710FU_INPUT_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -74,6 +75,10 @@ void tb710fu_no_sleep_set(int enabled);
 /* Active stylus (Lenovo Tab Pen Plus) enable (0/1). */
 int tb710fu_pen_get(void);
 void tb710fu_pen_set(int enabled);
+/* Cached state only. Does not read the bus or export coordinates or identifiers. */
+size_t tb710fu_torch_status(char *dst, size_t capacity);
+size_t tb710fu_pen_status(char *dst, size_t capacity);
+size_t tb710fu_touch_status(char *dst, size_t capacity);
 
 /* Original 3-pin Pogo keyboard/touchpad enable (0/1) and plug state. */
 int tb710fu_pogo_get(void);

@@ -124,7 +124,7 @@ def transform_armcpu(text):
          '    return;\n'
          '  }\n'
          '  const uint64_t tickTicks = board != nullptr && board->tick != nullptr && board->tick_s != 0 ? uint64_t (board->tick_s) * gCounterHz : 0;',
-         '  const uint64_t tickTicks = board && board->should_wake ? gCounterHz / 10u : 0;\n'
+         '  const uint64_t tickTicks = board && board->should_wake ? gCounterHz / 20u : 0;\n'
          '  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER && tickTicks == 0) {\n'
          '    st.unarmed = st.unarmed + 1;\n'
          '    st.last_reason = ArmcpuWakeNone;\n'

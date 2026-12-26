@@ -7,18 +7,10 @@
  * that the writers fill exactly that many bits. That is the property that
  * keeps the two halves from drifting apart, not a comment.
  *
- * Both devices carry exactly one input report, so neither descriptor needs a
- * Report ID: the report bytes below are the whole transaction.
- *
- * Digitizer layout (61 bytes):
- *   byte  0      Contact Count          (0..10)
- *   per finger, 6 bytes:
- *     byte 0     Contact Identifier     (8 bits)
- *     byte 1     Tip Switch, In Range   (2 bits) + 6 bits padding
- *     bytes 2-3  X, logical 0..3199     (16 bits)
- *     bytes 4-5  Y, logical 0..1999     (16 bits)
- * A finger slot whose identifier is absent is emitted with Tip Switch and
- * In Range cleared and coordinates left at the previous value.
+ * Touch Report ID 3 is followed by ten 6-byte slots and a contact count.
+ * Each slot carries Tip and TouchValid, an 8-bit ID, and two normalized
+ * 16-bit coordinates. A cancellation retains the ID and last position
+ * with both bits clear. An ordinary lift keeps TouchValid set.
  *
  * Key layout (1 byte): Power, Volume Increment, Volume
  * Decrement as three absolute bits plus five constant bits.
@@ -48,9 +40,10 @@
 #define TB710FU_HID_KEY_VOLUME_UP     (1u << 1)
 #define TB710FU_HID_KEY_VOLUME_DOWN   (1u << 2)
 
+#define TB710FU_TOUCH_CANCELLED (-1)
 struct tb710fu_hid_contact {
     uint8_t id;
-    int active;         /* 1 = tip down + touch valid (0x03), 0 = tip up + touch valid (0x02) */
+    int active;         /* 1 down, 0 up, -1 cancelled */
     uint16_t x;         /* normalized 0..32767 */
     uint16_t y;         /* normalized 0..32767 */
 };
@@ -79,11 +72,27 @@ unsigned tb710fu_hid_key_report(unsigned keys, uint8_t *report, size_t bytes);
 unsigned tb710fu_hid_pointer_report(int down, uint16_t x, uint16_t y,
                                     uint8_t *report, size_t bytes);
 
-/* Pack one active stylus report (Report ID 4 + 9-byte payload = 10 bytes). */
+/* Report ID 4 + 9-byte stylus payload. Tip (bit 0) and primary button
+ * (bit 5) share the same in-range contact. Hover has zero pressure. */
 unsigned tb710fu_hid_pen_report(int in_range, int tip, int barrel1, int barrel2,
                                 uint16_t x, uint16_t y, uint16_t pressure,
                                 int8_t tilt_x, int8_t tilt_y,
                                 uint8_t *report, size_t bytes);
+
+/* A rejected release must precede a later press of the same pen switch.
+ * The writer returns nonzero only for accepted HID reports. */
+#define TB710FU_PEN_LIGHT_PRESSURE 64u
+struct tb710fu_pen_delivery {
+    uint8_t last[TB710FU_HID_PEN_BYTES];
+    uint8_t pending_up;
+    uint8_t light_anchor;
+};
+typedef int (*tb710fu_pen_writer)(void *ctx, const uint8_t *report, int synthetic);
+int tb710fu_hid_pen_deliver(struct tb710fu_pen_delivery *state, const uint8_t *report,
+                            int synthetic, tb710fu_pen_writer write_pen, void *ctx);
+/* An NT36532 switch-only update cannot enter range or move the pointer. */
+int tb710fu_hid_pen_switches(struct tb710fu_pen_delivery *state, int barrel1, int barrel2,
+                             tb710fu_pen_writer write_pen, void *ctx);
 
 /* Pack one relative touchpad mouse report (buttons, dx, dy, wheel = 4 bytes). */
 unsigned tb710fu_hid_pogo_mouse_report(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel,

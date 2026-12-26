@@ -73,6 +73,23 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         ["-std=c++17"],
     ),
     (
+        "tb710fu_motion",
+        "c++",
+        ["tests/tb710fu_motion_test.cpp"],
+        [],
+        ["-std=c++17"],
+    ),
+    *[
+        (
+            f"tb710fu_input_{name.lower()}",
+            "c++",
+            [f"package/Tb710fuInput/host/Tb710fu{name}Tests.cpp"],
+            ["package/Tb710fuInput"],
+            ["-std=c++17"],
+        )
+        for name in ("Gesture", "Torch", "TouchRouting", "VirtualKeyboard")
+    ],
+    (
         "tb710fu_opd_login_rpc",
         "c++",
         ["tests/tb710fu_opd_login_rpc.cpp"],

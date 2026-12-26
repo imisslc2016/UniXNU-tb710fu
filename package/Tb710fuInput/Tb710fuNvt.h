@@ -165,6 +165,9 @@ int tb710fu_nvt_write_byte(struct tb710fu_nvt_chip *chip, uint32_t address, uint
 #define TB710FU_NVT_PEN_MAX_Y        20000u
 #define TB710FU_NVT_PEN_MAX_PRESSURE 4095u
 #define TB710FU_NVT_PEN_MAX_TILT     60
+#define TB710FU_NVT_PEN_ACK_MS       20u
+#define TB710FU_NVT_PEN_ATTEMPTS     5u
+#define TB710FU_NVT_PEN_TAIL_NS      40000000ull
 #define TB710FU_NVT_RESET_STATE_INIT 0xA0u
 #define TB710FU_NVT_RESET_STATE_MAX  0xAFu
 #define TB710FU_NVT_MAX_PARTITIONS   64u
@@ -251,12 +254,61 @@ struct tb710fu_nvt_pen {
     uint16_t x;
     uint16_t y;
     uint16_t pressure;
+    uint16_t raw_pressure;
     uint16_t distance;
     int8_t tilt_x;
     int8_t tilt_y;
 };
 
+/* Positive, coordinate-checked samples before HID clamping. No raw values
+ * or positions are kept. Missing/metadata reports must not call this. */
+#define TB710FU_NVT_PEN_BINS 6u
+static inline unsigned tb710fu_nvt_pen_bin(uint16_t pressure)
+{
+    return pressure <= 64u ? 0u : pressure <= 128u ? 1u : pressure <= 256u ? 2u :
+        pressure <= 512u ? 3u : pressure <= TB710FU_NVT_PEN_MAX_PRESSURE ? 4u : 5u;
+}
+static inline int tb710fu_nvt_pen_first(uint64_t *last_positive, uint64_t now_ns,
+                                       uint16_t pressure)
+{
+    const uint64_t last = *last_positive;
+    *last_positive = pressure ? now_ns : 0;
+    return pressure && (!last || now_ns < last || now_ns - last >= TB710FU_NVT_PEN_TAIL_NS);
+}
+
+/* One command belongs to the touch poller. Read the ACK on a later pass so
+ * the 20 ms firmware wait does not stop delivery of touch or pen reports. */
+struct tb710fu_nvt_pen_cmd {
+    uint64_t due_ns;
+    unsigned attempts;
+    int enable;
+    int waiting_ack;
+    int pending;
+    int rc;
+};
+
+void tb710fu_nvt_pen_begin(struct tb710fu_nvt_pen_cmd *cmd, int enable);
+void tb710fu_nvt_pen_step(struct tb710fu_nvt_chip *chip, struct tb710fu_nvt_pen_cmd *cmd,
+                          uint64_t now_ns);
 int tb710fu_nvt_set_pen_support(struct tb710fu_nvt_chip *chip, int enable);
+/* Cap a poller's sleep at the earliest command or tip-up deadline, including
+ * bus-error paths. Pass zero for last_ns when there is no active HID report. */
+unsigned tb710fu_nvt_pen_wait_ms(const struct tb710fu_nvt_pen_cmd *cmd, uint64_t last_ns,
+                                 uint64_t now_ns, unsigned requested_ms);
+/* NT36XXX function page 5. Returns the event byte or -1 for normal reports. */
+int tb710fu_nvt_pen_mode_event(const uint8_t *report, size_t bytes);
+/* The first page after DETECT/ENTER can still be metadata. Keep polling
+ * at the active rate for one lit idle interval without inventing contact.
+ * No report or IRQ other than a fresh mode transition extends this window. */
+static inline unsigned tb710fu_nvt_pen_acquire_ms(uint64_t detected_ns, uint64_t now_ns,
+                                                   unsigned normal_ms)
+{
+    if (detected_ns && now_ns >= detected_ns && now_ns - detected_ns < 16000000ull &&
+        normal_ms > 2u) return 2u;
+    return normal_ms;
+}
+/* 1 = in range, 0 = no position (FF leaves, 01 releases tip but retains
+ * switches for an already present pen), negative = skip metadata/bad frame. */
 int tb710fu_nvt_decode_pen(const uint8_t *report, size_t bytes, struct tb710fu_nvt_pen *out);
 
 #endif /* TB710FU_NVT_H */

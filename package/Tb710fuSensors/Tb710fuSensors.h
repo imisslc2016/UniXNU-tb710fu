@@ -15,14 +15,15 @@ void   tb710fu_sensors_start(void);
 // Returns latest ambient light in milli-lux (e.g. 125400 = 125.4 lux), or -1 if no valid sample yet.
 int32_t tb710fu_als_get_mlux(void);
 
-// Returns 0 and writes latest 3-axis accelerometer / gravity vector in milli-m/s^2, or -1 if unavailable.
+// Returns 0 for a fresh (<1s) accelerometer / gravity vector in milli-m/s^2, or -1 if unavailable.
 int tb710fu_accel_get_mms2(int32_t out[3]);
 int tb710fu_gravity_get_mms2(int32_t out[3]);
 
 // Returns 0 and writes latest 3-axis gyroscope angular velocity in milli-rad/s, or -1 if unavailable.
 int tb710fu_gyro_get_mrads(int32_t out[3]);
 
-// Returns tablet orientation in degrees (0, 90, 180, 270) from gravity/accel, or -1 if unavailable.
+// Degrees from gravity, then accel (+X=0, +Y=90, -X=180, -Y=270).
+// Returns -1 for a flat/oblique pose or when both streams are unavailable.
 int32_t tb710fu_orientation_get_deg(void);
 
 // Diagnostic status report for sysctl kern.tb710fu_als_status.

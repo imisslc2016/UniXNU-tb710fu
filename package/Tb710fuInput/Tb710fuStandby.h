@@ -3,7 +3,7 @@
 #define TB710FU_STANDBY_H
 
 // The key that put us to sleep may still be held. Wait for release, then
-// require two consecutive pressed samples at 20 ms intervals. A failed
+// require two consecutive pressed samples at 50 ms intervals. A failed
 // observer transaction cannot be interpreted as a release or a press.
 struct Tb710fuWakeFilter {
     bool released;

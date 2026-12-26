@@ -19,6 +19,7 @@
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 
@@ -40,6 +41,7 @@ int  tb710fu_adsp_has_fatal(void) __attribute__((weak_import));
 IOLock *tb710fu_apps_smmu_lock(void) __attribute__((weak_import));
 }
 #include "SmmuStream.h"
+#include "Tb710fuMotionPolicy.h"
 
 namespace {
 
@@ -73,12 +75,22 @@ static const QcomPdDomain kDomains[] = {
 };
 
 struct QrtrPkt {
+    uint64_t arrivalMs;
+    uint32_t epoch;
     uint32_t len;
     uint8_t  data[1200];
 };
 constexpr unsigned kQrtrRingSlots = 64u;
 constexpr uint32_t kAccelRate20HzBits = 0x41a00000u; // 20.0f Hz
 constexpr uint32_t kGravRate10HzBits  = 0x41200000u; // 10.0f Hz
+
+// sscWorker is the sole writer. The sequence keeps concurrent sysctl reads
+// from combining axes from different frames or using an invalidated timestamp.
+struct MotionSample {
+    uint64_t stampMs = 0;
+    uint32_t sequence = 0;
+    int32_t axes[3]{};
+};
 
 struct SensorsState {
     uint32_t started = 0;
@@ -103,6 +115,9 @@ struct SensorsState {
     QcomQrtr qrtr{};
     volatile uint32_t qrtrEvents = 0;
     volatile uint32_t qrtrLinkUp = 0;
+    volatile uint32_t qrtrEpoch = 0;
+    uint32_t activeEpoch = 0;
+    uint64_t qrtrArrivalMs = 0;
     volatile uint32_t qrtrRingHead = 0;
     volatile uint32_t qrtrRingTail = 0;
     uint32_t qrtrDropped = 0;
@@ -120,6 +135,7 @@ struct SensorsState {
     SscSuid  alsSuid{};
     bool     subSent = false;
     bool     subAcked = false;
+    bool     alsSampled = false;
     uint64_t lastReqMs = 0;
     // Accelerometer ("accel", 20 Hz streaming)
     bool     accelSuidSent = false;
@@ -128,8 +144,7 @@ struct SensorsState {
     bool     accelSubSent = false;
     uint64_t accelLastReqMs = 0;
     uint32_t accelEvents = 0;
-    volatile int32_t accelMms2[3] = {0, 0, 0};
-    volatile uint32_t accelValid = 0;
+    MotionSample accelSample;
     // Gravity ("gravity", 10 Hz streaming)
     bool     gravSuidSent = false;
     bool     gravSuidFound = false;
@@ -137,8 +152,7 @@ struct SensorsState {
     bool     gravSubSent = false;
     uint64_t gravLastReqMs = 0;
     uint32_t gravEvents = 0;
-    volatile int32_t gravMms2[3] = {0, 0, 0};
-    volatile uint32_t gravValid = 0;
+    MotionSample gravSample;
     // Gyroscope ("gyro", 20 Hz streaming, milli-rad/s; opt-in via tb710fu-gyro=1)
     bool     gyroEnabled = false;
     bool     gyroSuidSent = false;
@@ -147,11 +161,8 @@ struct SensorsState {
     bool     gyroSubSent = false;
     uint64_t gyroLastReqMs = 0;
     uint32_t gyroEvents = 0;
-    volatile int32_t gyroMrads[3] = {0, 0, 0};
-    volatile uint32_t gyroValid = 0;
+    MotionSample gyroSample;
     bool     screenPaused = false;
-    // Orientation (0, 90, 180, 270; -1 unavailable)
-    volatile int32_t orientationDeg = -1;
     // HID bridge sync
     bool     alsHidSeeded = false;
     uint32_t alsHidPushes = 0;
@@ -174,6 +185,14 @@ static uint64_t nowMs()
 {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
+
+// Include system sleep in sample age, without changing FastRPC deadlines.
+static uint64_t sscNowMs()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
     return ns / 1000000ULL;
 }
 
@@ -244,19 +263,62 @@ static bool floatBitsToMilli(uint32_t bits, int32_t *outMilli)
     return true;
 }
 
-static void updateOrientationFromVector(int32_t x, int32_t y)
+static void publishMotion(MotionSample &sample, uint64_t stampMs, int32_t x, int32_t y, int32_t z)
 {
-    const int32_t ax = x < 0 ? -x : x;
-    const int32_t ay = y < 0 ? -y : y;
-    int32_t deg = __atomic_load_n(&gSens.orientationDeg, __ATOMIC_RELAXED);
-    if (ax > 6500 && ay < 4500) {
-        deg = (x > 0) ? 90 : 270;
-    } else if (ay > 6500 && ax < 4500) {
-        deg = (y > 0) ? 0 : 180;
-    } else if (deg < 0) {
-        deg = 0;
+    __atomic_add_fetch(&sample.sequence, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&sample.axes[0], x, __ATOMIC_RELAXED);
+    __atomic_store_n(&sample.axes[1], y, __ATOMIC_RELAXED);
+    __atomic_store_n(&sample.axes[2], z, __ATOMIC_RELAXED);
+    __atomic_store_n(&sample.stampMs, stampMs, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&sample.sequence, 1u, __ATOMIC_RELEASE);
+}
+
+static uint64_t lastMotionMs(const MotionSample &sample)
+{
+    return __atomic_load_n(&sample.stampMs, __ATOMIC_RELAXED);
+}
+
+static int readMotion(const MotionSample &sample, int32_t out[3])
+{
+    if (!out || !__atomic_load_n(&gSens.qrtrLinkUp, __ATOMIC_ACQUIRE)) return -1;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        const uint32_t seq = __atomic_load_n(&sample.sequence, __ATOMIC_ACQUIRE);
+        if (seq & 1u) continue;
+        const uint64_t ms = lastMotionMs(sample);
+        const int32_t x = __atomic_load_n(&sample.axes[0], __ATOMIC_RELAXED);
+        const int32_t y = __atomic_load_n(&sample.axes[1], __ATOMIC_RELAXED);
+        const int32_t z = __atomic_load_n(&sample.axes[2], __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (seq != __atomic_load_n(&sample.sequence, __ATOMIC_RELAXED)) continue;
+        if (!tbMotionFresh(sscNowMs(), ms) ||
+            __atomic_load_n(&gSens.activeEpoch, __ATOMIC_ACQUIRE) !=
+            __atomic_load_n(&gSens.qrtrEpoch, __ATOMIC_ACQUIRE)) return -1;
+        out[0] = x;
+        out[1] = y;
+        out[2] = z;
+        return 0;
     }
-    __atomic_store_n(&gSens.orientationDeg, deg, __ATOMIC_RELEASE);
+    return -1;
+}
+
+static void resetSubscriptions()
+{
+    gSens.subSent = gSens.subAcked = gSens.alsSampled = false;
+    gSens.accelSubSent = gSens.gravSubSent = gSens.gyroSubSent = false;
+    publishMotion(gSens.accelSample, 0, 0, 0, 0);
+    publishMotion(gSens.gravSample, 0, 0, 0, 0);
+    publishMotion(gSens.gyroSample, 0, 0, 0, 0);
+}
+
+static void resetSscService()
+{
+    resetSubscriptions();
+    gSens.snsUp = false;
+    gSens.snsNode = gSens.snsPort = 0;
+    gSens.suidSent = gSens.suidFound = false;
+    gSens.accelSuidSent = gSens.accelSuidFound = false;
+    gSens.gravSuidSent = gSens.gravSuidFound = false;
+    gSens.gyroSuidSent = gSens.gyroSuidFound = false;
 }
 
 static int16_t mms2ToMilliG(int32_t mms2)
@@ -467,6 +529,9 @@ static void rpcWorker(void *, wait_result_t)
 // ---------------------------------------------------------------------------
 static void qrtrLinkState(void *, int up)
 {
+    // Preserve a down/up transition even if both notifications precede the
+    // next worker pass. Queued frames belong to the link that received them.
+    if (!up) __atomic_add_fetch(&gSens.qrtrEpoch, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&gSens.qrtrLinkUp, up ? 1u : 0u, __ATOMIC_RELEASE);
     wakeVar(&gSens.qrtrEvents, kEvQrtrUp);
 }
@@ -481,6 +546,8 @@ static void qrtrLinkReceive(void *, const uint8_t *data, uint32_t length)
         return;
     }
     QrtrPkt &slot = gSens.qrtrRing[head % kQrtrRingSlots];
+    slot.epoch = __atomic_load_n(&gSens.qrtrEpoch, __ATOMIC_ACQUIRE);
+    slot.arrivalMs = sscNowMs();
     memcpy(slot.data, data, length);
     slot.len = length;
     __atomic_store_n(&gSens.qrtrRingHead, head + 1u, __ATOMIC_RELEASE);
@@ -518,13 +585,13 @@ static void sendSscRequest(const SscSuid *suid, uint32_t msgId, const uint8_t *p
     if (!qmiLen) return;
     if (qcom_qrtr_send_data(&gSens.qrtr, kQrtrSscPort, gSens.snsNode, gSens.snsPort, qmiBuf, qmiLen) == 0) {
         gSens.qmiTx++;
-        gSens.lastReqMs = nowMs();
     }
 }
 
-static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
+static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t node, uint32_t from,
                          const uint8_t *data, uint32_t length)
 {
+    if (!gSens.snsUp || node != gSens.snsNode || from != gSens.snsPort) return;
     SscQmi m{};
     if (ssc_qmi_parse(data, length, &m) != 0) return;
     if (m.type == SSC_QMI_RESPONSE && m.message == SSC_QMI_REQ) {
@@ -550,24 +617,38 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                 SscSuidEvent se{};
                 if (ssc_parse_suid_event(ev.payload, ev.length, &se) == 0 && se.count > 0) {
                     if (strcmp(se.data_type, "ambient_light") == 0) {
+                        if (gSens.suidFound && !ssc_suid_equal(&gSens.alsSuid, &se.suid[0]))
+                            gSens.subSent = gSens.subAcked = gSens.alsSampled = false;
                         gSens.alsSuid = se.suid[0];
                         gSens.suidFound = true;
                         printf("TB710FU Sensors: found ambient_light SUID %016llx:%016llx (count=%u)\n",
                                (unsigned long long)gSens.alsSuid.high,
                                (unsigned long long)gSens.alsSuid.low, se.count);
                     } else if (strcmp(se.data_type, "accel") == 0) {
+                        if (gSens.accelSuidFound && !ssc_suid_equal(&gSens.accelSuid, &se.suid[0])) {
+                            gSens.accelSubSent = false;
+                            publishMotion(gSens.accelSample, 0, 0, 0, 0);
+                        }
                         gSens.accelSuid = se.suid[0];
                         gSens.accelSuidFound = true;
                         printf("TB710FU Sensors: found accel SUID %016llx:%016llx (count=%u)\n",
                                (unsigned long long)gSens.accelSuid.high,
                                (unsigned long long)gSens.accelSuid.low, se.count);
                     } else if (strcmp(se.data_type, "gravity") == 0) {
+                        if (gSens.gravSuidFound && !ssc_suid_equal(&gSens.gravSuid, &se.suid[0])) {
+                            gSens.gravSubSent = false;
+                            publishMotion(gSens.gravSample, 0, 0, 0, 0);
+                        }
                         gSens.gravSuid = se.suid[0];
                         gSens.gravSuidFound = true;
                         printf("TB710FU Sensors: found gravity SUID %016llx:%016llx (count=%u)\n",
                                (unsigned long long)gSens.gravSuid.high,
                                (unsigned long long)gSens.gravSuid.low, se.count);
                     } else if (strcmp(se.data_type, "gyro") == 0) {
+                        if (gSens.gyroSuidFound && !ssc_suid_equal(&gSens.gyroSuid, &se.suid[0])) {
+                            gSens.gyroSubSent = false;
+                            publishMotion(gSens.gyroSample, 0, 0, 0, 0);
+                        }
                         gSens.gyroSuid = se.suid[0];
                         gSens.gyroSuidFound = true;
                         printf("TB710FU Sensors: found gyro SUID %016llx:%016llx (count=%u)\n",
@@ -575,7 +656,7 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                                (unsigned long long)gSens.gyroSuid.low, se.count);
                     }
                 }
-            } else if (gSens.suidFound && ssc_suid_equal(&evs.suid, &gSens.alsSuid) &&
+            } else if (gSens.subSent && gSens.suidFound && ssc_suid_equal(&evs.suid, &gSens.alsSuid) &&
                        ev.msg_id == SSC_MSG_SENSOR_EVENT) {
                 SscSensorEvent se{};
                 if (ssc_parse_sensor_event(ev.payload, ev.length, &se) == 0 && se.count >= 1) {
@@ -584,6 +665,7 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                     uint32_t mlux = 0;
                     if (floatBitsToMilliLux(se.data[0], &mlux)) {
                         gSens.alsEvents++;
+                        gSens.alsSampled = true;
                         __atomic_store_n(&gSens.alsLastMlux, (int32_t)mlux, __ATOMIC_RELEASE);
                         tb710fu_backlight_auto_lux(mlux);
                         if (tb710fu_hid_als_ready()) {
@@ -593,7 +675,7 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                         }
                     }
                 }
-            } else if (gSens.accelSuidFound && ssc_suid_equal(&evs.suid, &gSens.accelSuid) &&
+            } else if (gSens.accelSubSent && gSens.accelSuidFound && ssc_suid_equal(&evs.suid, &gSens.accelSuid) &&
                        ev.msg_id == SSC_MSG_SENSOR_EVENT) {
                 SscSensorEvent se{};
                 int32_t x = 0, y = 0, z = 0;
@@ -601,19 +683,13 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                     floatBitsToMilli(se.data[0], &x) && floatBitsToMilli(se.data[1], &y) &&
                     floatBitsToMilli(se.data[2], &z)) {
                     gSens.accelEvents++;
-                    __atomic_store_n(&gSens.accelMms2[0], x, __ATOMIC_RELEASE);
-                    __atomic_store_n(&gSens.accelMms2[1], y, __ATOMIC_RELEASE);
-                    __atomic_store_n(&gSens.accelMms2[2], z, __ATOMIC_RELEASE);
-                    __atomic_store_n(&gSens.accelValid, 1u, __ATOMIC_RELEASE);
-                    if (!__atomic_load_n(&gSens.gravValid, __ATOMIC_ACQUIRE)) {
-                        updateOrientationFromVector(x, y);
-                    }
+                    publishMotion(gSens.accelSample, gSens.qrtrArrivalMs, x, y, z);
                     if (tb710fu_hid_accel_ready()) {
                         tb710fu_hid_accel_report(mms2ToMilliG(x), mms2ToMilliG(y), mms2ToMilliG(z));
                         gSens.accelHidPushes++;
                     }
                 }
-            } else if (gSens.gravSuidFound && ssc_suid_equal(&evs.suid, &gSens.gravSuid) &&
+            } else if (gSens.gravSubSent && gSens.gravSuidFound && ssc_suid_equal(&evs.suid, &gSens.gravSuid) &&
                        ev.msg_id == SSC_MSG_SENSOR_EVENT) {
                 SscSensorEvent se{};
                 int32_t x = 0, y = 0, z = 0;
@@ -621,13 +697,9 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                     floatBitsToMilli(se.data[0], &x) && floatBitsToMilli(se.data[1], &y) &&
                     floatBitsToMilli(se.data[2], &z)) {
                     gSens.gravEvents++;
-                    __atomic_store_n(&gSens.gravMms2[0], x, __ATOMIC_RELEASE);
-                    __atomic_store_n(&gSens.gravMms2[1], y, __ATOMIC_RELEASE);
-                    __atomic_store_n(&gSens.gravMms2[2], z, __ATOMIC_RELEASE);
-                    __atomic_store_n(&gSens.gravValid, 1u, __ATOMIC_RELEASE);
-                    updateOrientationFromVector(x, y);
+                    publishMotion(gSens.gravSample, gSens.qrtrArrivalMs, x, y, z);
                 }
-            } else if (gSens.gyroSuidFound && ssc_suid_equal(&evs.suid, &gSens.gyroSuid) &&
+            } else if (gSens.gyroSubSent && gSens.gyroSuidFound && ssc_suid_equal(&evs.suid, &gSens.gyroSuid) &&
                        ev.msg_id == SSC_MSG_SENSOR_EVENT) {
                 SscSensorEvent se{};
                 int32_t x = 0, y = 0, z = 0;
@@ -635,10 +707,7 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                     floatBitsToMilli(se.data[0], &x) && floatBitsToMilli(se.data[1], &y) &&
                     floatBitsToMilli(se.data[2], &z)) {
                     gSens.gyroEvents++;
-                    __atomic_store_n(&gSens.gyroMrads[0], x, __ATOMIC_RELEASE);
-                    __atomic_store_n(&gSens.gyroMrads[1], y, __ATOMIC_RELEASE);
-                    __atomic_store_n(&gSens.gyroMrads[2], z, __ATOMIC_RELEASE);
-                    __atomic_store_n(&gSens.gyroValid, 1u, __ATOMIC_RELEASE);
+                    publishMotion(gSens.gyroSample, gSens.qrtrArrivalMs, x, y, z);
                 }
             }
         }
@@ -648,16 +717,14 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
 static void sscWorker(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "tb710fu-als-ssc");
-    qcom_qrtr_init(&gSens.qrtr, kQrtrLocalNode, qrtrSendPacket, nullptr);
-    (void)qcom_qrtr_add_service(&gSens.qrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE,
-                                kQrtrLocatorPort, onServlocReceive, nullptr);
-    (void)qcom_qrtr_add_client(&gSens.qrtr, kQrtrSscPort, onSscReceive, nullptr);
-
+    uint32_t epoch = 0;
     bool qrtrStarted = false;
     bool ramping = false;
 
     for (;;) {
         if (tb710fu_adsp_has_fatal && tb710fu_adsp_has_fatal()) {
+            if (qrtrStarted) resetSscService();
+            qrtrStarted = false;
             IOSleep(1000);
             continue;
         }
@@ -665,26 +732,25 @@ static void sscWorker(void *, wait_result_t)
         (void)waitVar(&gSens.qrtrEvents, panelOff ? 1000u : (ramping ? 100u : 250u));
 
         const bool linkUp = __atomic_load_n(&gSens.qrtrLinkUp, __ATOMIC_ACQUIRE) != 0;
-        if (linkUp && !qrtrStarted) {
-            qcom_qrtr_start(&gSens.qrtr);
-            qrtrStarted = true;
-        } else if (!linkUp && qrtrStarted) {
+        const uint32_t currentEpoch = __atomic_load_n(&gSens.qrtrEpoch, __ATOMIC_ACQUIRE);
+        if (qrtrStarted && (!linkUp || currentEpoch != epoch)) {
+            resetSscService();
             qrtrStarted = false;
-            gSens.snsUp = false;
-            gSens.suidSent = false;
-            gSens.suidFound = false;
-            gSens.subSent = false;
-            gSens.subAcked = false;
-            gSens.accelSuidSent = false;
-            gSens.accelSuidFound = false;
-            gSens.accelSubSent = false;
-            gSens.gravSuidSent = false;
-            gSens.gravSuidFound = false;
-            gSens.gravSubSent = false;
-            gSens.gyroSuidSent = false;
-            gSens.gyroSuidFound = false;
-            gSens.gyroSubSent = false;
         }
+        if (!linkUp) {
+            ramping = tb710fu_backlight_auto_tick();
+            continue;
+        }
+        if (!qrtrStarted) {
+            epoch = currentEpoch;
+            __atomic_store_n(&gSens.activeEpoch, epoch, __ATOMIC_RELEASE);
+            qcom_qrtr_init(&gSens.qrtr, kQrtrLocalNode, qrtrSendPacket, nullptr);
+            (void)qcom_qrtr_add_service(&gSens.qrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE,
+                                        kQrtrLocatorPort, onServlocReceive, nullptr);
+            (void)qcom_qrtr_add_client(&gSens.qrtr, kQrtrSscPort, onSscReceive, nullptr);
+            qrtrStarted = true;
+        }
+        if (!gSens.qrtr.hello_sent) qcom_qrtr_start(&gSens.qrtr);
 
         // Drain incoming QRTR packets
         while (gSens.qrtrRing) {
@@ -692,9 +758,14 @@ static void sscWorker(void *, wait_result_t)
             const uint32_t head = __atomic_load_n(&gSens.qrtrRingHead, __ATOMIC_ACQUIRE);
             if (tail == head) break;
             const QrtrPkt &slot = gSens.qrtrRing[tail % kQrtrRingSlots];
-            (void)qcom_qrtr_receive(&gSens.qrtr, slot.data, slot.len);
+            if (__atomic_load_n(&gSens.qrtrEpoch, __ATOMIC_ACQUIRE) != epoch) break;
+            if (slot.epoch == epoch) {
+                gSens.qrtrArrivalMs = slot.arrivalMs;
+                (void)qcom_qrtr_receive(&gSens.qrtr, slot.data, slot.len);
+            }
             __atomic_store_n(&gSens.qrtrRingTail, tail + 1u, __ATOMIC_RELEASE);
         }
+        if (__atomic_load_n(&gSens.qrtrEpoch, __ATOMIC_ACQUIRE) != epoch) continue;
         (void)qcom_qrtr_poll(&gSens.qrtr);
 
         // Track QMI service 400 (SNS_CLIENT_SVC)
@@ -703,27 +774,17 @@ static void sscWorker(void *, wait_result_t)
             const uint32_t node = gSens.qrtr.remote[idx].node;
             const uint32_t port = gSens.qrtr.remote[idx].port;
             if (!gSens.snsUp || gSens.snsNode != node || gSens.snsPort != port) {
+                resetSscService();
                 gSens.snsUp = true;
                 gSens.snsNode = node;
                 gSens.snsPort = port;
-                gSens.suidSent = false;
-                gSens.suidFound = false;
-                gSens.subSent = false;
-                gSens.subAcked = false;
-                gSens.accelSuidSent = false;
-                gSens.accelSuidFound = false;
-                gSens.accelSubSent = false;
-                gSens.gravSuidSent = false;
-                gSens.gravSuidFound = false;
-                gSens.gravSubSent = false;
-                gSens.gyroSuidSent = false;
-                gSens.gyroSuidFound = false;
-                gSens.gyroSubSent = false;
                 printf("TB710FU Sensors: SNS_CLIENT_SVC (0x190) announced at %u:%u\n", node, port);
             }
+        } else if (gSens.snsUp) {
+            resetSscService();
         }
 
-        const uint64_t now = nowMs();
+        const uint64_t now = sscNowMs();
         const bool screenOffNow = tb710fu_backlight_is_off();
         if (gSens.snsUp) {
             if (screenOffNow && !gSens.screenPaused) {
@@ -733,10 +794,7 @@ static void sscWorker(void *, wait_result_t)
                 if (gSens.accelSuidFound && gSens.accelSubSent) sendSscRequest(&gSens.accelSuid, SSC_MSG_DISABLE_REQ, nullptr, 0);
                 if (gSens.gravSuidFound && gSens.gravSubSent) sendSscRequest(&gSens.gravSuid, SSC_MSG_DISABLE_REQ, nullptr, 0);
                 if (gSens.gyroSuidFound && gSens.gyroSubSent) sendSscRequest(&gSens.gyroSuid, SSC_MSG_DISABLE_REQ, nullptr, 0);
-                gSens.subSent = false;
-                gSens.accelSubSent = false;
-                gSens.gravSubSent = false;
-                gSens.gyroSubSent = false;
+                resetSubscriptions();
                 gSens.screenPaused = true;
             } else if (!screenOffNow && gSens.screenPaused) {
                 gSens.screenPaused = false;
@@ -754,11 +812,13 @@ static void sscWorker(void *, wait_result_t)
                 if (n) {
                     sendSscRequest(&ssc_suid_lookup, SSC_MSG_SUID_REQ, suidReq, n);
                     gSens.suidSent = true;
+                    gSens.lastReqMs = now;
                 }
             } else if (gSens.suidFound &&
-                       (!gSens.subSent || (gSens.alsEvents == 0u && now - gSens.lastReqMs >= 3000u))) {
+                       (!gSens.subSent || (!gSens.alsSampled && now - gSens.lastReqMs >= 3000u))) {
                 sendSscRequest(&gSens.alsSuid, SSC_MSG_ON_CHANGE_CONFIG, nullptr, 0);
                 gSens.subSent = true;
+                gSens.lastReqMs = now;
             }
 
             // 2. Physical 3-axis Accelerometer ("accel", 20 Hz)
@@ -771,7 +831,8 @@ static void sscWorker(void *, wait_result_t)
                     gSens.accelLastReqMs = now;
                 }
             } else if (gSens.accelSuidFound &&
-                       (!gSens.accelSubSent || (gSens.accelEvents == 0u && now - gSens.accelLastReqMs >= 3000u))) {
+                       tbMotionRetryDue(gSens.accelSubSent, now, gSens.accelLastReqMs,
+                                        lastMotionMs(gSens.accelSample))) {
                 uint8_t cfg[16];
                 const uint32_t n = ssc_build_sensor_config(cfg, sizeof(cfg), kAccelRate20HzBits);
                 if (n) {
@@ -791,7 +852,8 @@ static void sscWorker(void *, wait_result_t)
                     gSens.gravLastReqMs = now;
                 }
             } else if (gSens.gravSuidFound &&
-                       (!gSens.gravSubSent || (gSens.gravEvents == 0u && now - gSens.gravLastReqMs >= 3000u))) {
+                       tbMotionRetryDue(gSens.gravSubSent, now, gSens.gravLastReqMs,
+                                        lastMotionMs(gSens.gravSample))) {
                 uint8_t cfg[16];
                 const uint32_t n = ssc_build_sensor_config(cfg, sizeof(cfg), kGravRate10HzBits);
                 if (n) {
@@ -812,7 +874,8 @@ static void sscWorker(void *, wait_result_t)
                         gSens.gyroLastReqMs = now;
                     }
                 } else if (gSens.gyroSuidFound &&
-                           (!gSens.gyroSubSent || (gSens.gyroEvents == 0u && now - gSens.gyroLastReqMs >= 3000u))) {
+                           tbMotionRetryDue(gSens.gyroSubSent, now, gSens.gyroLastReqMs,
+                                            lastMotionMs(gSens.gyroSample))) {
                     uint8_t cfg[16];
                     const uint32_t n = ssc_build_sensor_config(cfg, sizeof(cfg), kAccelRate20HzBits);
                     if (n) {
@@ -904,34 +967,25 @@ extern "C" int32_t tb710fu_als_get_mlux(void)
 
 extern "C" int tb710fu_accel_get_mms2(int32_t out[3])
 {
-    if (!out || !__atomic_load_n(&gSens.accelValid, __ATOMIC_ACQUIRE)) return -1;
-    out[0] = __atomic_load_n(&gSens.accelMms2[0], __ATOMIC_ACQUIRE);
-    out[1] = __atomic_load_n(&gSens.accelMms2[1], __ATOMIC_ACQUIRE);
-    out[2] = __atomic_load_n(&gSens.accelMms2[2], __ATOMIC_ACQUIRE);
-    return 0;
+    return readMotion(gSens.accelSample, out);
 }
 
 extern "C" int tb710fu_gravity_get_mms2(int32_t out[3])
 {
-    if (!out || !__atomic_load_n(&gSens.gravValid, __ATOMIC_ACQUIRE)) return -1;
-    out[0] = __atomic_load_n(&gSens.gravMms2[0], __ATOMIC_ACQUIRE);
-    out[1] = __atomic_load_n(&gSens.gravMms2[1], __ATOMIC_ACQUIRE);
-    out[2] = __atomic_load_n(&gSens.gravMms2[2], __ATOMIC_ACQUIRE);
-    return 0;
+    return readMotion(gSens.gravSample, out);
 }
 
 extern "C" int tb710fu_gyro_get_mrads(int32_t out[3])
 {
-    if (!out || !__atomic_load_n(&gSens.gyroValid, __ATOMIC_ACQUIRE)) return -1;
-    out[0] = __atomic_load_n(&gSens.gyroMrads[0], __ATOMIC_ACQUIRE);
-    out[1] = __atomic_load_n(&gSens.gyroMrads[1], __ATOMIC_ACQUIRE);
-    out[2] = __atomic_load_n(&gSens.gyroMrads[2], __ATOMIC_ACQUIRE);
-    return 0;
+    return readMotion(gSens.gyroSample, out);
 }
 
 extern "C" int32_t tb710fu_orientation_get_deg(void)
 {
-    return __atomic_load_n(&gSens.orientationDeg, __ATOMIC_ACQUIRE);
+    int32_t v[3];
+    if (tb710fu_gravity_get_mms2(v) && tb710fu_accel_get_mms2(v)) return -1;
+    const int turn = tbQuarterTurn(v[0], v[1], v[2]);
+    return turn < 0 ? -1 : turn * 90;
 }
 
 extern "C" size_t tb710fu_sensors_report(char *dst, size_t cap)
@@ -973,7 +1027,7 @@ extern "C" size_t tb710fu_sensors_report(char *dst, size_t cap)
         unsigned(gSens.accelSuidFound), unsigned(gSens.accelSubSent), gSens.accelEvents,
         acc[0], acc[1], acc[2], unsigned(tb710fu_hid_accel_ready()), gSens.accelHidPushes,
         unsigned(gSens.gravSuidFound), unsigned(gSens.gravSubSent), gSens.gravEvents,
-        grav[0], grav[1], grav[2], int(__atomic_load_n(&gSens.orientationDeg, __ATOMIC_ACQUIRE)),
+        grav[0], grav[1], grav[2], int(tb710fu_orientation_get_deg()),
         unsigned(gSens.gyroSuidFound), unsigned(gSens.gyroSubSent), gSens.gyroEvents,
         gyro[0], gyro[1], gyro[2]);
     return n > 0 ? (size_t(n) < cap ? size_t(n) : cap - 1) : 0;

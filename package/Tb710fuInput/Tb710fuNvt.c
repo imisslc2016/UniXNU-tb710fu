@@ -869,26 +869,84 @@ int tb710fu_nvt_core_process(struct tb710fu_nvt_core *core, const uint8_t *frame
     return candidates > max ? max : candidates;
 }
 
+void tb710fu_nvt_pen_begin(struct tb710fu_nvt_pen_cmd *cmd, int enable)
+{
+    if (!cmd) return;
+    memset(cmd, 0, sizeof(*cmd));
+    cmd->enable = enable != 0;
+    cmd->pending = 1;
+}
+
+/* TB710FU NT36XXX_SPI/nt36xxx_ext_proc.c, nvt_ext_cmd_store and
+ * nvt_support_pen_set. Re-select the page on every operation because the
+ * report reader shares this bus. A failed transfer never counts as an ACK. */
+void tb710fu_nvt_pen_step(struct tb710fu_nvt_chip *chip, struct tb710fu_nvt_pen_cmd *cmd,
+                          uint64_t now_ns)
+{
+    if (!cmd || !cmd->pending || now_ns < cmd->due_ns) return;
+    if (!chip || !chip->bus) {
+        cmd->rc = TB710FU_NVT_ERR_PARAM;
+        cmd->pending = 0;
+        return;
+    }
+    const uint32_t address = chip->event_buf + TB710FU_NVT_EVENT_HOST_CMD;
+    if (cmd->waiting_ack) {
+        uint8_t ack = 0xffu;
+        cmd->waiting_ack = 0;
+        cmd->rc = tb710fu_nvt_read(chip, address, &ack, 1u);
+        if (cmd->rc == TB710FU_NVT_OK && ack != 0u) cmd->rc = TB710FU_NVT_ERR_TIMEOUT;
+        if (cmd->rc == TB710FU_NVT_OK || cmd->rc == TB710FU_NVT_ERR_PARAM ||
+            cmd->attempts >= TB710FU_NVT_PEN_ATTEMPTS) {
+            cmd->pending = 0;
+            return;
+        }
+    }
+    const uint8_t payload[] = {TB710FU_NVT_HOST_CMD_PEN, (uint8_t)cmd->enable};
+    ++cmd->attempts;
+    cmd->rc = tb710fu_nvt_write(chip, address, payload, sizeof(payload));
+    cmd->waiting_ack = cmd->rc == TB710FU_NVT_OK;
+    if (cmd->rc == TB710FU_NVT_ERR_PARAM ||
+        (!cmd->waiting_ack && cmd->attempts >= TB710FU_NVT_PEN_ATTEMPTS)) {
+        cmd->pending = 0;
+        return;
+    }
+    cmd->due_ns = now_ns + TB710FU_NVT_PEN_ACK_MS * 1000000ull;
+}
+
 int tb710fu_nvt_set_pen_support(struct tb710fu_nvt_chip *chip, int enable)
 {
-    uint8_t cmd[2];
-    uint8_t ack = 0xFFu;
-    int retry;
-    int rc;
-
-    if (!chip || !chip->bus) return TB710FU_NVT_ERR_PARAM;
-    cmd[0] = TB710FU_NVT_HOST_CMD_PEN;
-    cmd[1] = enable ? 0x01u : 0x00u;
-    rc = tb710fu_nvt_write(chip, chip->event_buf + TB710FU_NVT_EVENT_HOST_CMD, cmd, sizeof(cmd));
-    if (rc != TB710FU_NVT_OK) return rc;
-
-    for (retry = 0; retry < 5; ++retry) {
-        if (chip->bus->delay_ms) chip->bus->delay_ms(chip->bus->ctx, 20u);
-        rc = tb710fu_nvt_read(chip, chip->event_buf + TB710FU_NVT_EVENT_HOST_CMD, &ack, 1u);
-        if (rc != TB710FU_NVT_OK) return rc;
-        if (ack == 0x00u) return TB710FU_NVT_OK;
+    struct tb710fu_nvt_pen_cmd cmd;
+    tb710fu_nvt_pen_begin(&cmd, enable);
+    while (cmd.pending) {
+        tb710fu_nvt_pen_step(chip, &cmd, cmd.due_ns);
+        if (cmd.pending && chip->bus->delay_ms)
+            chip->bus->delay_ms(chip->bus->ctx, TB710FU_NVT_PEN_ACK_MS);
     }
-    return TB710FU_NVT_ERR_TIMEOUT;
+    return cmd.rc;
+}
+
+unsigned tb710fu_nvt_pen_wait_ms(const struct tb710fu_nvt_pen_cmd *cmd, uint64_t last_ns,
+                                 uint64_t now_ns, unsigned requested_ms)
+{
+    uint64_t remaining = (uint64_t)requested_ms * 1000000ull;
+    if (last_ns) {
+        if (now_ns < last_ns || now_ns - last_ns >= TB710FU_NVT_PEN_TAIL_NS) return 0;
+        const uint64_t tail = TB710FU_NVT_PEN_TAIL_NS - (now_ns - last_ns);
+        if (tail < remaining) remaining = tail;
+    }
+    if (cmd && cmd->pending) {
+        if (cmd->due_ns <= now_ns) return 0;
+        if (cmd->due_ns - now_ns < remaining) remaining = cmd->due_ns - now_ns;
+    }
+    return (unsigned)((remaining + 999999ull) / 1000000ull);
+}
+
+int tb710fu_nvt_pen_mode_event(const uint8_t *report, size_t bytes)
+{
+    /* Same-board nvt_check_stylus_state. Our SPI reader strips byte 0.
+     * A command page can contain stale contact data after the event bytes. */
+    if (!report || bytes < 3u || (report[0] >> 3) != 30u || report[1] != 5u) return -1;
+    return report[2];
 }
 
 int tb710fu_nvt_decode_pen(const uint8_t *report, size_t bytes, struct tb710fu_nvt_pen *out)
@@ -903,8 +961,9 @@ int tb710fu_nvt_decode_pen(const uint8_t *report, size_t bytes, struct tb710fu_n
     p = report + TB710FU_NVT_PEN_OFFSET;
     memset(out, 0, sizeof(*out));
     out->format_id = p[0];
-    if (p[0] != 0x01u)
-        return 0;
+    if (p[0] == 0xffu) return 0;
+    /* 0xf0/0xf1 carry metadata. Never synthesize a tip-up for them. */
+    if (p[0] != 0x01u) return TB710FU_NVT_ERR_FRAME;
 
     x = (uint16_t)(((uint16_t)p[1] << 8) | p[2]);
     y = (uint16_t)(((uint16_t)p[3] << 8) | p[4]);
@@ -912,8 +971,14 @@ int tb710fu_nvt_decode_pen(const uint8_t *report, size_t bytes, struct tb710fu_n
     tx = (int8_t)p[7];
     ty = (int8_t)p[8];
 
-    if (x > TB710FU_NVT_PEN_MAX_X) x = TB710FU_NVT_PEN_MAX_X;
-    if (y > TB710FU_NVT_PEN_MAX_Y) y = TB710FU_NVT_PEN_MAX_Y;
+    if (x > TB710FU_NVT_PEN_MAX_X || y > TB710FU_NVT_PEN_MAX_Y)
+        return TB710FU_NVT_ERR_FRAME;
+    /* Format 01 with zero pressure AND distance still carries both barrel
+     * switches. It cannot acquire a pen or validate the battery on its own. */
+    out->btn1 = p[11] & 0x01u;
+    out->btn2 = (p[11] >> 1) & 0x01u;
+    out->raw_pressure = pressure;
+    if (pressure == 0 && p[9] == 0 && p[10] == 0) return 0;
     if (pressure > TB710FU_NVT_PEN_MAX_PRESSURE) pressure = TB710FU_NVT_PEN_MAX_PRESSURE;
     if (tx > TB710FU_NVT_PEN_MAX_TILT) tx = TB710FU_NVT_PEN_MAX_TILT;
     if (tx < -TB710FU_NVT_PEN_MAX_TILT) tx = -TB710FU_NVT_PEN_MAX_TILT;
@@ -926,8 +991,8 @@ int tb710fu_nvt_decode_pen(const uint8_t *report, size_t bytes, struct tb710fu_n
     out->tilt_x = tx;
     out->tilt_y = ty;
     out->distance = (uint16_t)(((uint16_t)p[9] << 8) | p[10]);
-    out->btn1 = p[11] & 0x01u;
-    out->btn2 = (p[11] >> 1) & 0x01u;
-    out->battery = p[12];
+    /* Same-board point_data[78]. Zero can be an unpopulated field. Neither
+     * it nor an out-of-range value proves the pen is empty or charging. */
+    out->battery = p[12] >= 1u && p[12] <= 100u ? p[12] : 0u;
     return 1;
 }

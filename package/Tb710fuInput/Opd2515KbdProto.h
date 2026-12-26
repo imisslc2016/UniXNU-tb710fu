@@ -23,8 +23,8 @@ constexpr uint32_t kKbdWatchdogTimeoutMs = 3000u; // Auto-release stuck keys & c
 
 constexpr uint16_t kSensorWidth          = 3200u;
 constexpr uint16_t kSensorHeight         = 2000u;
-constexpr uint16_t kSensorMaxX           = kSensorWidth - 1u;  // 1679
-constexpr uint16_t kSensorMaxY           = kSensorHeight - 1u; // 2519
+constexpr uint16_t kSensorMaxX           = kSensorWidth - 1u;  // 3199
+constexpr uint16_t kSensorMaxY           = kSensorHeight - 1u; // 1999
 constexpr uint16_t kMaxConsumerUsage     = 0x03FFu;
 
 // Feature Report ID 7 HID descriptor item appended inside kDevControl (UsagePage 0xFF00 / Usage 0x01).
@@ -479,13 +479,10 @@ inline bool kbdWatchdogCheckTimeout(
 }
 
 // ============================================================================
-// Phase K3.1: Trackpad 2D Physical Sensor Direct-Touch Split Router
-// ============================================================================
-// Splits incoming GT9966 contacts (up to 5) in kModeTrackpad so fingers landing
-// inside directRect [x0, y0, x1, y1] are routed to kDevTouch (native direct touch)
-// for their entire touch lifetime, while fingers landing outside stay routed to
-// kDevTrackpad (relative pointer + multi-finger gestures).
-constexpr uint32_t kMaxTouchSlots = 5u;
+// Route all NT36532 contacts before limiting gesture recognition to
+// five points. A key keeps its owner across moves and panel animation.
+constexpr uint32_t kMaxTouchSlots = 10u;
+constexpr uint32_t kSensorIdSlots = 10u; // NT36532 contact IDs 1..10
 
 enum TouchSlotOwner : uint8_t {
     kSlotOwnerNone        = 0u,
@@ -494,7 +491,7 @@ enum TouchSlotOwner : uint8_t {
 };
 
 struct KbdTouchSplitState {
-    uint8_t owner[kMaxTouchSlots];
+    uint8_t owner[kSensorIdSlots];
     uint8_t prevDirectCount;
     uint8_t prevTrackpadCount;
     uint32_t directRoutedFrames;
@@ -545,10 +542,10 @@ inline KbdTouchSplitResult splitTrackpadTouchesForDirectRects(
     const bool rect1On = isDirectRectEnabled(rectPrimary);
     const bool rect2On = isDirectRectEnabled(rectSecondary);
 
-    bool seen[kMaxTouchSlots] = {};
+    bool seen[kSensorIdSlots] = {};
     for (uint32_t i = 0; i < count; ++i) {
         const int32_t rawId = ids ? ids[i] : static_cast<int32_t>(i);
-        const uint32_t slot = static_cast<uint32_t>(rawId < 0 ? 0 : rawId) % kMaxTouchSlots;
+        const uint32_t slot = static_cast<uint32_t>(rawId < 0 ? 0 : rawId) % kSensorIdSlots;
         const int32_t x = xs ? xs[i] : 0;
         const int32_t y = ys ? ys[i] : 0;
         const int32_t w = ws ? ws[i] : 0;
@@ -579,7 +576,7 @@ inline KbdTouchSplitResult splitTrackpadTouchesForDirectRects(
         }
     }
 
-    for (uint32_t s = 0; s < kMaxTouchSlots; ++s) {
+    for (uint32_t s = 0; s < kSensorIdSlots; ++s) {
         if (!seen[s]) st.owner[s] = kSlotOwnerNone;
     }
 

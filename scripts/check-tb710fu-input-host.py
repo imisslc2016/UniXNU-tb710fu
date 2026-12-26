@@ -41,7 +41,7 @@ SOURCES = [PACKAGE / name for name in (
     'Tb710fuKeys.c',
 )]
 HEADERS = [PACKAGE / name for name in (
-    'Tb710fuInputHardware.h', 'Tb710fuInputConfig.h', 'Tb710fuInputHidSlots.h',
+    'Tb710fuInputHardware.h', 'Tb710fuPenHall.h', 'Tb710fuInputConfig.h', 'Tb710fuInputHidSlots.h',
     'Tb710fuMem.h', 'Tb710fuGeni.h', 'Tb710fuBacklightCore.h', 'Tb710fuNvt.h', 'Tb710fuNvtFirmware.h',
     'Tb710fuTracker.h', 'Tb710fuHid.h', 'Tb710fuSpmi.h', 'Tb710fuKeys.h',
 )]

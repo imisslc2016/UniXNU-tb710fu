@@ -18,6 +18,7 @@
 #define HID_PAGE_DIGITIZER      0x0Du
 #define HID_PAGE_DESKTOP        0x01u
 #define HID_PAGE_CONSUMER       0x0Cu
+#define HID_PAGE_BUTTON         0x09u
 
 #define DIGITIZER_TOUCH_SCREEN  0x04u
 #define DIGITIZER_FINGER        0x22u
@@ -35,6 +36,9 @@
 
 #define INPUT_DATA_VAR_ABS      0x02u
 #define INPUT_CONST_VAR_ABS     0x03u
+
+#define PEN_TIP                 (1u << 0)
+#define PEN_PRIMARY             (1u << 5)
 
 /* Native macOS 27.3 ten-finger Touch Screen collection (matches UniXNU
  * NativeHidInput.cpp): Tip Switch (0x42), Touch Valid / Confidence (0x47),
@@ -148,9 +152,9 @@ const uint8_t tb710fu_hid_pointer_descriptor[] = {
 
 const uint8_t tb710fu_hid_pen_descriptor[] = {
     /* Active Stylus Digitizer (0x0D/0x02 Pen -> 0x20 Stylus), Report ID 4, 9-byte payload:
-     * byte 0: Tip(0x42), Barrel(0x44), SecBarrel(0x5A), Invert(0x3C), InRange(0x32), 3 pad
-     * bytes 1-2: X (0..32000, physical 0..2735 in 0.1mm)
-     * bytes 3-4: Y (0..20000, physical 0..1710 in 0.1mm)
+     * byte 0: Tip, Barrel, SecBarrel, Invert, InRange, Button 1, 2 pad
+     * bytes 1-2: X (0..32000, physical 0..2400 in 0.1mm)
+     * bytes 3-4: Y (0..20000, physical 0..1500 in 0.1mm)
      * bytes 5-6: Tip Pressure (0x30, 0..4095)
      * byte 7: X Tilt (0x3D, -60..60 deg)
      * byte 8: Y Tilt (0x3E, -60..60 deg) */
@@ -170,8 +174,14 @@ const uint8_t tb710fu_hid_pen_descriptor[] = {
     HID_REPORT_SIZE, 1u,
     HID_REPORT_COUNT, 5u,
     HID_INPUT, INPUT_DATA_VAR_ABS,
-    HID_REPORT_SIZE, 3u,
+    /* Keep the desktop primary button and the digitizer contact in the
+     * same stylus sample. A separate mouse report would have its own
+     * position, click ordering and release lifetime. */
+    HID_USAGE_PAGE, HID_PAGE_BUTTON,
+    HID_USAGE, 0x01u,                            /* Primary button */
     HID_REPORT_COUNT, 1u,
+    HID_INPUT, INPUT_DATA_VAR_ABS,
+    HID_REPORT_SIZE, 2u,
     HID_INPUT, INPUT_CONST_VAR_ABS,
     HID_USAGE_PAGE, HID_PAGE_DESKTOP,
     0x55u, 0x0Eu,                                /* Unit Exponent (-2: 0.1 mm) */
@@ -180,13 +190,13 @@ const uint8_t tb710fu_hid_pen_descriptor[] = {
     HID_LOGICAL_MIN, 0x00u,
     0x26u, 0x00u, 0x7Du,                         /* Logical Maximum 32000 */
     0x35u, 0x00u,                                /* Physical Minimum 0 */
-    0x46u, 0xAFu, 0x0Au,                         /* Physical Maximum 2735 (273.5 mm) */
+    0x46u, 0x60u, 0x09u,                         /* Physical Maximum 2400 (240.0 mm) */
     HID_REPORT_SIZE, 16u,
     HID_REPORT_COUNT, 1u,
     HID_INPUT, INPUT_DATA_VAR_ABS,
     HID_USAGE, DESKTOP_Y,
     0x26u, 0x20u, 0x4Eu,                         /* Logical Maximum 20000 */
-    0x46u, 0xAEu, 0x06u,                         /* Physical Maximum 1710 (171.0 mm) */
+    0x46u, 0xDCu, 0x05u,                         /* Physical Maximum 1500 (150.0 mm) */
     HID_INPUT, INPUT_DATA_VAR_ABS,
     HID_USAGE_PAGE, HID_PAGE_DIGITIZER,
     0x55u, 0x00u,                                /* Unit Exponent (0) */
@@ -315,7 +325,8 @@ unsigned tb710fu_hid_touch_report(const struct tb710fu_hid_contact *contacts, un
         }
         x = contact->x > TB710FU_HID_TOUCH_NORM_MAX ? TB710FU_HID_TOUCH_NORM_MAX : contact->x;
         y = contact->y > TB710FU_HID_TOUCH_NORM_MAX ? TB710FU_HID_TOUCH_NORM_MAX : contact->y;
-        flags = contact->active ? 0x03u : 0x02u; /* bit0=TipSwitch, bit1=TouchValid */
+        flags = contact->active == TB710FU_TOUCH_CANCELLED ? 0u :
+                (contact->active ? 0x03u : 0x02u); /* bit0=TipSwitch, bit1=TouchValid */
         put_bits(&writer, flags, 2u);
         put_bits(&writer, 0u, 6u);
         put_bits(&writer, contact->id, 8u);
@@ -364,10 +375,13 @@ unsigned tb710fu_hid_pen_report(int in_range, int tip, int barrel1, int barrel2,
     if (tilt_y > 60) tilt_y = 60;
     if (tilt_y < -60) tilt_y = -60;
 
-    if (tip) flags |= (1u << 0);
-    if (barrel1) flags |= (1u << 1);
-    if (barrel2) flags |= (1u << 2);
-    if (in_range) flags |= (1u << 4);
+    if (in_range) {
+        flags |= (1u << 4);
+        if (tip) flags |= PEN_TIP | PEN_PRIMARY;
+        if (barrel1) flags |= (1u << 1);
+        if (barrel2) flags |= (1u << 2);
+    }
+    if (!(flags & PEN_TIP)) pressure = 0;
 
     report[0] = TB710FU_HID_PEN_REPORT_ID;
     report[1] = flags;
@@ -380,6 +394,81 @@ unsigned tb710fu_hid_pen_report(int in_range, int tip, int barrel1, int barrel2,
     report[8] = (uint8_t)tilt_x;
     report[9] = (uint8_t)tilt_y;
     return TB710FU_HID_PEN_BYTES;
+}
+
+int tb710fu_hid_pen_deliver(struct tb710fu_pen_delivery *state, const uint8_t *report,
+                            int synthetic, tb710fu_pen_writer write_pen, void *ctx)
+{
+    uint8_t stable[TB710FU_HID_PEN_BYTES];
+    uint8_t anchor = 0;
+    int was_down, down;
+    unsigned pressure;
+    if (!state || !report || !write_pen || report[0] != TB710FU_HID_PEN_REPORT_ID) return 0;
+    /* If this sample still shows the switch up, the sample itself can
+     * complete the release. Otherwise deliver the missing edge before
+     * deduplication, at the last accepted location. Never replay a press. */
+    if (state->pending_up & report[1]) {
+        uint8_t release[TB710FU_HID_PEN_BYTES];
+        memcpy(release, state->last, sizeof(release));
+        release[1] &= (uint8_t)~state->pending_up;
+        /* pending_up tracks only the three physical switches. Button 1
+         * follows the tip even when a rejected edge needs recovery. */
+        if (!(release[1] & PEN_TIP)) {
+            release[1] = (uint8_t)(release[1] & ~PEN_PRIMARY);
+            release[6] = release[7] = 0u;
+        }
+        if (!write_pen(ctx, release, 1)) goto rejected;
+        memcpy(state->last, release, sizeof(release));
+        if (!(release[1] & PEN_TIP)) state->light_anchor = 0;
+        state->pending_up = 0u;
+    }
+    /* At 2x, 20 raw units correspond to one logical display point.
+     * Reject sub-point jitter only at the start of a feather-light tap.
+     * Preserve every pressure/tilt sample. Once a stroke starts, do not
+     * re-anchor it even if pressure drops near the end. */
+    was_down = (state->last[1] & PEN_TIP) != 0;
+    down = (report[1] & PEN_TIP) != 0;
+    pressure = report[6] | ((unsigned)report[7] << 8);
+    if (down && pressure && pressure <= TB710FU_PEN_LIGHT_PRESSURE) {
+        if (!was_down) {
+            anchor = 1;
+        } else if (state->light_anchor) {
+            int dx = (report[2] | (report[3] << 8)) - (state->last[2] | (state->last[3] << 8));
+            int dy = (report[4] | (report[5] << 8)) - (state->last[4] | (state->last[5] << 8));
+            anchor = dx >= -20 && dx <= 20 && dy >= -20 && dy <= 20 && dx*dx + dy*dy <= 400;
+        }
+    }
+    /* A returning hover may be several points away. Complete the button-up
+     * at the last accepted contact. The next hover reports fresh coordinates. */
+    if (was_down && (!down || anchor)) {
+        memcpy(stable, report, sizeof(stable));
+        memcpy(stable + 2, state->last + 2, 4);
+        report = stable;
+    }
+    if (!memcmp(state->last, report, sizeof(state->last))) return 1;
+    if (!write_pen(ctx, report, synthetic)) goto rejected;
+    memcpy(state->last, report, sizeof(state->last));
+    state->light_anchor = anchor;
+    state->pending_up = 0u;
+    return 1;
+
+rejected:
+    state->pending_up |= (uint8_t)(state->last[1] & ~report[1] & 7u);
+    return 0;
+}
+
+int tb710fu_hid_pen_switches(struct tb710fu_pen_delivery *state, int barrel1, int barrel2,
+                             tb710fu_pen_writer write_pen, void *ctx)
+{
+    uint8_t report[TB710FU_HID_PEN_BYTES];
+    if (!state || !write_pen) return 0;
+    if (!(state->last[1] & 0x10u)) return 1;
+    /* Retain the accepted position and tilt. A zero-filled tail must not
+     * move a drag to the origin. Use the normal rejected-release recovery. */
+    memcpy(report, state->last, sizeof(report));
+    report[1] = (uint8_t)(0x10u | (barrel1 ? 2u : 0u) | (barrel2 ? 4u : 0u));
+    report[6] = report[7] = 0;
+    return tb710fu_hid_pen_deliver(state, report, 1, write_pen, ctx);
 }
 
 unsigned tb710fu_hid_pogo_mouse_report(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel,
