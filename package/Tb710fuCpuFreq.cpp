@@ -1050,9 +1050,9 @@ void governorThread(void *, wait_result_t) {
             if (b > busy[d]) busy[d] = b;
         }
 
-        const bool hotDomain = load.update(busy);
+        const bool hotMemory = load.update(busy);
         uint64_t maxPBusy = 0;
-        const bool peerReady = peerEnabled && hotDomain && !highFps && !screenOff &&
+        const bool peerReady = peerEnabled && load.peerReady() && !highFps && !screenOff &&
                                mode != TbPower::Saver && tb710fu_a750_cpu_peer_ready(t, peerMaxAge);
         const int cpuTemp = readCpuTsensDeciC();
         const auto &thermalPol = TbPower::thermalPolicy(mode);
@@ -1068,7 +1068,7 @@ void governorThread(void *, wait_result_t) {
         unsigned newlyReady = 0;
         IOLockLock(gLock);
         for (unsigned d = 0; d < kDomains; ++d) {
-            gCurBusyPm[d] = static_cast<uint32_t>(busy[d]);
+            __atomic_store_n(&gCurBusyPm[d], static_cast<uint32_t>(busy[d]), __ATOMIC_RELAXED);
             Window &w = gDomain[d];
             if (!w.va || (!ready[d] && !(rd32(w.va, kRegEnable) & 1))) continue;
             Levels &l = gLevels[d];
@@ -1168,17 +1168,12 @@ void governorThread(void *, wait_result_t) {
                 ++changes[d];
             }
         }
-        // Sustained-load classification, evaluated once per window for L3 + DDR.
-        // `sustained` means "the window is genuinely loaded". A single core
-        // briefly spiking to 100 % is NOT enough: either the aggregate of the
-        // per-domain peaks says the machine is busy, or one domain must stay hot
-        // for six windows. Background threads that migrate between
-        // cores fail both tests, which is exactly the measured case.
-        // `framing` bypasses this entirely — see the call sites below.
+        // Two busy P-cluster samples can raise the L3 and DDR vote even
+        // when a thread migrates. The CPU peer uses separate history.
         uint64_t sumBusy = 0;
         for (unsigned d = 0; d < kDomains; ++d) sumBusy += busy[d];
         const uint32_t avgBusy = static_cast<uint32_t>(sumBusy / kDomains);
-        sustained = avgBusy >= kSustainedAvgPm || (hotDomain && mode != TbPower::Saver);
+        sustained = avgBusy >= kSustainedAvgPm || (hotMemory && mode != TbPower::Saver);
 
         // maxPBusy deliberately excludes d0 (it only aggregates the performance
         // domains, see the `d > 0` guard on its update), so a quiet big cluster
@@ -1476,10 +1471,10 @@ extern "C" void tb710fu_cpufreq_report(void) {
     printf("TB710FU cpufreq: mode=%u stage=%u frame=%ums/%u%% tcap=%u(%u%%) cpuT=%d.%dC d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) d3=%uMHz(%u%%) L3=%uMHz ddr=%u(lvl=%u ok=%u fail=%u) dom=%u,%u,%u,%u,%u,%u peer_rise=%u/%u/%u\n",
            gMode, gStage, gFrameMs, gFramePct, tcap, taperPm / 10u,
            cpuTemp / 10, (cpuTemp >= 0 ? cpuTemp : -cpuTemp) % 10,
-           gDomain[0].votedKHz / 1000u, gCurBusyPm[0] / 10u,
-           gDomain[1].votedKHz / 1000u, gCurBusyPm[1] / 10u,
-           gDomain[2].votedKHz / 1000u, gCurBusyPm[2] / 10u,
-           gDomain[3].votedKHz / 1000u, gCurBusyPm[3] / 10u,
+           gDomain[0].votedKHz / 1000u, __atomic_load_n(&gCurBusyPm[0], __ATOMIC_RELAXED) / 10u,
+           gDomain[1].votedKHz / 1000u, __atomic_load_n(&gCurBusyPm[1], __ATOMIC_RELAXED) / 10u,
+           gDomain[2].votedKHz / 1000u, __atomic_load_n(&gCurBusyPm[2], __ATOMIC_RELAXED) / 10u,
+           gDomain[3].votedKHz / 1000u, __atomic_load_n(&gCurBusyPm[3], __ATOMIC_RELAXED) / 10u,
            gL3.votedKHz / 1000u,
            gDdr.ready ? 1u : 0u, gDdr.curLevel, gDdr.votesOk, gDdr.votesFail,
            gCpuDomain[0], gCpuDomain[1], gCpuDomain[2],

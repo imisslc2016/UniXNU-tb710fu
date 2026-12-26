@@ -58,7 +58,7 @@ constexpr ThermalPolicy thermalPolicies[] = {
     // Saver (1): cooler envelope for lower skin temp & battery preservation
     {780, 860, 810, 935, 4u, 3u, 820, 870},
     // Performance (2): sustained high-FPS gaming envelope with smoother 87..93 C taper
-    {870, 930, 895, 940, 8u, 6u, 900, 940},
+    {870, 930, 895, 935, 8u, 6u, 900, 940},
 };
 
 constexpr const ThermalPolicy &thermalPolicy(int mode) {
@@ -108,7 +108,7 @@ struct GpuTiming {
     uint64_t idlePollNs, downshiftNs, idleNs;
 };
 
-// Extended holds and the 366 MHz idle vote are opt-in while the panel is lit.
+// Performance extends active holds but keeps the low idle vote.
 constexpr GpuTiming gpuTiming(int mode, bool screenOn, bool extended, bool cooling) {
     constexpr uint64_t ms = 1000000ull;
     if (mode == Performance && screenOn && extended && !cooling) {
@@ -167,24 +167,30 @@ struct SubmitWindow {
     }
 };
 
-// Count consecutive busy samples across any performance domain (d1..d3) so a
-// genuine 1T compute workload that briefly migrates between X4 and A720 still
-// unlocks full L3 / DDR bandwidth, while 1-3 tick background spikes stay capped.
+// The memory controller follows a busy thread across performance domains.
+// Raising a second CPU cluster costs more. Require a sustained load in the
+// same domain before arming the independent peer policy.
 struct SustainedLoad {
     unsigned ticks[4];
     unsigned anyPTicks;
+
     bool update(const uint64_t busy[4]) {
-        bool hot = false;
-        uint64_t maxP = 0;
+        bool any = false;
         for (unsigned d = 1; d < 4; ++d) {
-            if (busy[d] > maxP) maxP = busy[d];
-            if (busy[d] < 800) ticks[d] = 0;
-            else if (ticks[d] < 2) ++ticks[d];
-            hot |= ticks[d] == 2;
+            if (busy[d] < 800) {
+                ticks[d] = 0;
+            } else {
+                any = true;
+                if (ticks[d] < 6) ++ticks[d];
+            }
         }
-        if (maxP < 800) anyPTicks = 0;
+        if (!any) anyPTicks = 0;
         else if (anyPTicks < 2) ++anyPTicks;
-        return hot || anyPTicks == 2;
+        return anyPTicks == 2;
+    }
+
+    bool peerReady() const {
+        return ticks[1] == 6 || ticks[2] == 6 || ticks[3] == 6;
     }
 };
 } // namespace TbPower

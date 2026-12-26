@@ -12,7 +12,8 @@ int main() {
         assert(normal.cpuFloorKHz[i] <= high.cpuFloorKHz[i]);
     }
     assert(low.interactionMs < normal.interactionMs && normal.interactionMs < high.interactionMs);
-    assert(low.idleGpuMs > normal.idleGpuMs && normal.idleGpuMs > high.idleGpuMs);
+    assert(low.idleGpuMs == 40 && normal.idleGpuMs == 16 && high.idleGpuMs == 24);
+    assert(high.idleCpuMs == 24);
     assert(low.gpuFloor < normal.gpuFloor && normal.gpuFloor < high.gpuFloor);
     assert(low.l3FloorKHz < normal.l3FloorKHz && normal.l3FloorKHz < high.l3FloorKHz);
     const auto automatic = gpuTiming(Balanced, true, true, false);
@@ -41,12 +42,12 @@ int main() {
     assert(tSaver.cpuHotTemp < tBal.cpuHotTemp && tBal.cpuHotTemp < tPerf.cpuHotTemp);
     assert(tSaver.gpuHardCoolTemp == 935 && tBal.gpuHardCoolTemp == 935 && tPerf.gpuHardCoolTemp == 935);
     assert(&thermalPolicy(99) == &tBal);
-    assert(saving.idleFloor == 1 && automatic.idleFloor == 1 && fast.idleFloor == 3);
+    assert(saving.idleFloor == 1 && automatic.idleFloor == 1 && fast.idleFloor == 1);
     assert(saving.touchNs < automatic.touchNs && automatic.touchNs < fast.touchNs);
     assert(saving.highRateNs < automatic.highRateNs && automatic.highRateNs < fast.highRateNs);
     assert(saving.idleNs <= automatic.idleNs && automatic.idleNs < fast.idleNs);
     // Turning off the panel, losing BCL or entering thermal cooldown must
-    // restore the baseline floor and short decay even in Performance mode.
+    // restore the shorter decay even in Performance mode.
     for (unsigned mask = 0; mask < 8; ++mask) {
         const bool panel = mask & 1, bcl = mask & 2, cooling = mask & 4;
         if (panel && bcl && !cooling) continue;
@@ -58,13 +59,18 @@ int main() {
     uint64_t busy[4] = {1000, 0, 0, 0};
     for (unsigned i = 0; i < 36; ++i) {
         busy[1 + i % 3] = 1000;
-        assert(!load.update(busy));
+        assert(load.update(busy) == (i >= 1));
+        assert(!load.peerReady());
         busy[1 + i % 3] = 0;
     }
+    assert(!load.update(busy)); // A520 alone clears both histories.
     busy[2] = 800;
-    for (unsigned i = 1; i <= 12; ++i) assert(load.update(busy) == (i >= 6));
+    for (unsigned i = 1; i <= 12; ++i) {
+        assert(load.update(busy) == (i >= 2));
+        assert(load.peerReady() == (i >= 6));
+    }
     busy[2] = 799;
-    assert(!load.update(busy));
+    assert(!load.update(busy) && !load.peerReady());
 
     // A520 activity alone and alternating performance domains cannot arm a
     // peer. d3 stays saturated for six samples as d1 leaves a long quiet spell.
@@ -72,11 +78,13 @@ int main() {
     busy[2] = 0;
     for (unsigned i = 0; i < 16; ++i) {
         busy[3] = i >= 11 ? 1000 : 0;
-        assert(!load.update(busy));
+        assert(load.update(busy) == (i >= 12));
+        assert(!load.peerReady());
         assert(!d1.update(Balanced, 1, 249, false, true, false));
     }
     busy[1] = 300;
-    assert(d1.update(Balanced, 1, busy[1], load.update(busy), true, false) == normal.cpuFloorKHz[1]);
+    assert(load.update(busy) && load.peerReady());
+    assert(d1.update(Balanced, 1, busy[1], load.peerReady(), true, false) == normal.cpuFloorKHz[1]);
     assert(!d1.update(Balanced, 1, 300, true, true, false));
     for (unsigned i = 0; i < 15; ++i) assert(!d1.update(Balanced, 1, 0, true, true, false));
     assert(!d1.update(Balanced, 1, 300, true, true, false));
