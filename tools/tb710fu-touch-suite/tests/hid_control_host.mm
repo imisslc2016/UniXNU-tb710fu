@@ -337,8 +337,60 @@ static void testInterruptedRotation(void) {
     [bridge setValue:@NO forKey:@"bridgeRunning"];
 }
 
+@interface TimerControl : TestControl
+@end
+@implementation TimerControl
+- (void)commitConfigChange {}
+- (void)syncDisplayStateToUnlockDaemon {}
+- (void)seedGestureActionSequence {}
+- (void)reconnectIOKitIfNeeded {}
+@end
+
+static void testSleepTimers() {
+    TimerControl *bridge = [TimerControl new];
+    [bridge setValue:@YES forKey:@"bridgeRunning"];
+    [bridge setAutoRotateEnableValue:YES];
+    [bridge setRotationLockedValue:NO];
+    [bridge reconcileDeviceTimers];
+    auto fast = [&]() -> NSTimer * { return [bridge valueForKey:@"orientationTimer"]; };
+    auto slow = [&]() -> NSTimer * { return [bridge valueForKey:@"pollTimer"]; };
+    NSTimer *imu = fast(), *prefs = slow();
+    assert(imu.valid && prefs.valid);
+    [bridge setValue:@2 forKey:@"manualTurn"];
+    NSNotification *sleep = [NSNotification notificationWithName:NSWorkspaceScreensDidSleepNotification object:nil];
+    NSNotification *wake = [NSNotification notificationWithName:NSWorkspaceScreensDidWakeNotification object:nil];
+    [bridge onDirectTouchSleep:sleep];
+    assert(!imu.valid && !prefs.valid && !fast() && !slow());
+    assert([[bridge valueForKey:@"manualTurn"] intValue] == 2);
+    [bridge updateOrientationTimer]; // stale preference callback
+    assert(!fast());
+    consoleSession = false;
+    [bridge onDirectTouchWake:wake];
+    NSTimer *retry = slow();
+    assert(retry.valid && !fast() && ![bridge desktopInputReadyForPoll]);
+    [bridge onDirectTouchSleep:sleep];
+    assert(!retry.valid && !fast() && !slow());
+    [bridge onDirectTouchWake:wake];
+    consoleSession = true;
+    assert([bridge desktopInputReadyForPoll]);
+    imu = fast(); prefs = slow();
+    assert(imu.valid && prefs.valid);
+    [bridge onDirectTouchWake:wake];
+    assert(imu == fast() && prefs == slow());
+    [bridge setRotationLockedValue:YES];
+    assert(!imu.valid && !fast() && prefs == slow());
+    [bridge onDirectTouchSleep:sleep];
+    [bridge onDirectTouchWake:wake];
+    assert(slow().valid && !fast());
+    [bridge setValue:@NO forKey:@"bridgeRunning"];
+    [bridge reconcileDeviceTimers];
+    assert(!slow() && !fast());
+    puts("PASS sleep timers: suspended, early-wake poll only, duplicate wake, manual turn and rotation lock");
+}
+
 int main() {
     @autoreleasepool {
+        testSleepTimers();
         TestControl *bridge = [[TestControl alloc] init];
         [bridge setValue:@YES forKey:@"bridgeRunning"];
         testInterruptedRotation();

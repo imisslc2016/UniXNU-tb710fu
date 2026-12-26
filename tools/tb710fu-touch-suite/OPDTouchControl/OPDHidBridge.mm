@@ -427,8 +427,21 @@ static void onExtKbdRemoved(void * _Nullable ctx, IOReturn res, void * _Nullable
     _displayScaleMilli = readCurrentEffectiveScaleMilli(panel);
     [self notifyStateChanged];
 
-    __weak __typeof__(self) weakSelf = self;
+    [self reconcileDeviceTimers];
+}
+
+// A dark panel needs no orientation or preference callbacks. If a wake
+// arrived before the console changed, keep only the existing slow poll
+// until it can resume desktop input. A later sleep cancels that retry.
+- (void)reconcileDeviceTimers {
     [self updateOrientationTimer];
+    if (!_bridgeRunning || (_keyboardAsleep && !_awaitingConsoleWake)) {
+        [_pollTimer invalidate];
+        _pollTimer = nil;
+        return;
+    }
+    if (_pollTimer) return;
+    __weak __typeof__(self) weakSelf = self;
     _pollTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer * _Nonnull t) {
         (void)t;
         OPDTouchBridge *s = weakSelf;
@@ -744,13 +757,17 @@ static void onExtKbdRemoved(void * _Nullable ctx, IOReturn res, void * _Nullable
     // Even a duplicate sleep cancels a wake that arrived too early.
     _awaitingConsoleWake = NO;
     [self cancelPendingRotation];
-    if (_keyboardAsleep) return;
+    if (_keyboardAsleep) {
+        [self reconcileDeviceTimers];
+        return;
+    }
     ++_rectRecoverySeq;
     if (_hidConnected) {
         [self clearAllKeys];
         [self clearDirectTouchRect];
     }
     _keyboardAsleep = YES;
+    [self reconcileDeviceTimers];
     _tapContact = {};
     if (self.onTouchScreenCancel) self.onTouchScreenCancel();
     if (self.onKeyboardInputInterrupted) self.onKeyboardInputInterrupted();
@@ -767,6 +784,7 @@ static void onExtKbdRemoved(void * _Nullable ctx, IOReturn res, void * _Nullable
     // an ordinary screen-off session as an unlock.
     if (!isSessionOnConsole()) {
         _awaitingConsoleWake = _keyboardAsleep;
+        [self reconcileDeviceTimers];
         return;
     }
     [self resumeDesktopInput];
@@ -776,6 +794,7 @@ static void onExtKbdRemoved(void * _Nullable ctx, IOReturn res, void * _Nullable
     const BOOL resume = _keyboardAsleep;
     _awaitingConsoleWake = NO;
     _keyboardAsleep = NO;
+    [self reconcileDeviceTimers];
     if (resume) [self seedGestureActionSequence];
     // A control device can rematch during sleep. Reset once, in wire order,
     // before enabling the panel again. A second wake must not drop new keys.
@@ -1225,10 +1244,11 @@ static void onTouchScreenReport(void * _Nullable ctx, IOReturn result, void * _N
 }
 
 - (void)updateOrientationTimer {
-    if (geteuid() < 500 || !_cfg.autoRotateEnable || _cfg.rotationLocked) {
+    const bool enabled = geteuid() >= 500 && _cfg.autoRotateEnable && !_cfg.rotationLocked;
+    if (!_bridgeRunning || _keyboardAsleep || !enabled) {
         [_orientationTimer invalidate];
         _orientationTimer = nil;
-        _manualTurn = -1;
+        if (!enabled) _manualTurn = -1;
         _stableSamples = 0;
         return;
     }
