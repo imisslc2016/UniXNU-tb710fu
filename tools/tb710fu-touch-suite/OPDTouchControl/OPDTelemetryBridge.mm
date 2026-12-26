@@ -59,6 +59,7 @@ static const char *const kTsensNames[49] = {
     OPDCoreTelemetrySample *_latestSample;
     NSArray<OPDSubsysEntry *> *_latestSubsystems;
 
+    host_t _cpuHost;
     processor_info_array_t _prevCpuInfo;
     mach_msg_type_number_t _prevCpuInfoCnt;
     natural_t _prevCpuCount;
@@ -80,6 +81,13 @@ static const char *const kTsensNames[49] = {
 @synthesize latestSample = _latestSample;
 @synthesize latestSubsystems = _latestSubsystems;
 
+// mach_host_self returns a new send reference even when the name is
+// unchanged. Own at most one while sampling and none while stopped.
+- (void)releaseCpuHost {
+    if (MACH_PORT_VALID(_cpuHost)) mach_port_deallocate(mach_task_self(), _cpuHost);
+    _cpuHost = MACH_PORT_NULL;
+}
+
 - (instancetype)init {
     self = [super init];
     if (self) {
@@ -97,6 +105,7 @@ static const char *const kTsensNames[49] = {
 }
 
 - (void)dealloc {
+    [self releaseCpuHost];
     if (_awake) IOPMAssertionRelease(_awake);
     [_timer invalidate];
     _timer = nil;
@@ -113,6 +122,7 @@ static const char *const kTsensNames[49] = {
 
 - (void)onSleepOrResign:(NSNotification *)note {
     (void)note;
+    [self releaseCpuHost];
     if (_requestedInterval > 0) {
         _pausedForSleep = YES;
         [_timer invalidate];
@@ -150,6 +160,7 @@ static const char *const kTsensNames[49] = {
 }
 
 - (void)stopPolling {
+    [self releaseCpuHost];
     _requestedInterval = 0;
     _pausedForSleep = NO;
     [_timer invalidate];
@@ -160,8 +171,12 @@ static const char *const kTsensNames[49] = {
     natural_t numCpus = 0;
     processor_info_array_t cpuInfo = NULL;
     mach_msg_type_number_t numCpuInfo = 0;
-    kern_return_t kr = host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &numCpus, &cpuInfo, &numCpuInfo);
+    if (!MACH_PORT_VALID(_cpuHost)) _cpuHost = mach_host_self();
+    kern_return_t kr = MACH_PORT_VALID(_cpuHost)
+        ? host_processor_info(_cpuHost, PROCESSOR_CPU_LOAD_INFO, &numCpus, &cpuInfo, &numCpuInfo)
+        : KERN_INVALID_NAME;
     if (kr != KERN_SUCCESS || !cpuInfo) {
+        [self releaseCpuHost];
         if (outTotal) *outTotal = 0.0;
         return @[];
     }

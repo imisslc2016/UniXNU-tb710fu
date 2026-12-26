@@ -63,6 +63,10 @@ xcrun clang -Wall -Wextra -Werror -std=c11 "$root/tests/display_policy.c" -o "$t
 "$tests/display_policy"
 xcrun clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror -framework Foundation "$root/tests/tb710fu_telemetry.mm" -o "$tests/tb710fu_telemetry"
 "$tests/tb710fu_telemetry"
+xcrun clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror -I"$repo/package/Tb710fuInput" \
+    -framework IOKit -framework Cocoa -framework QuartzCore "$root/tests/telemetry_sampler.mm" \
+    "$ui/OPDTelemetryBridge.mm" -o "$tests/sampler"
+"$tests/sampler"
 "${swift[@]}" "$ui/OPDInteractionCore.swift" "$root/tests/interaction_core_swift_test.swift" -o "$tests/interaction"
 "$tests/interaction"
 "${swift[@]}" "$kbd/OPDKeyboardEngine.swift" "$root/tests/kbd_engine_swift_test.swift" -o "$tests/keyboard"
