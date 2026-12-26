@@ -9,6 +9,8 @@ static NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, id> *> *d
 static NSMutableArray<NSString *> *writes;
 static NSMutableArray<NSString *> *notifications;
 static NSMutableArray<NSString *> *synchronizedDomains;
+static unsigned singleReads, batchReads;
+static bool failBatch;
 
 static NSMutableDictionary<NSString *, id> *prefs(CFStringRef domain) {
     NSString *name = (__bridge NSString *)domain;
@@ -17,7 +19,23 @@ static NSMutableDictionary<NSString *, id> *prefs(CFStringRef domain) {
 }
 
 static CFPropertyListRef fakeCopyPref(CFStringRef key, CFStringRef domain, CFStringRef, CFStringRef) {
+    ++singleReads;
     return CFBridgingRetain(prefs(domain)[(__bridge NSString *)key]);
+}
+static CFDictionaryRef fakeCopyBatch(CFArrayRef keys, CFStringRef domain, CFStringRef user, CFStringRef host) {
+    assert(keys && user == kCFPreferencesCurrentUser && host == kCFPreferencesAnyHost);
+    ++batchReads;
+    if (failBatch) return nullptr;
+    NSArray *names = (__bridge NSArray *)keys;
+    assert(names.count == [NSSet setWithArray:names].count);
+    assert(names.count == (domain == kCFPreferencesAnyApplication ? 4u :
+        CFEqual(domain, CFSTR("com.apple.AppleMultitouchTrackpad")) ? 15u : 8u));
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (NSString *name in names) {
+        id value = prefs(domain)[name];
+        if (value) out[name] = value;
+    }
+    return (CFDictionaryRef)CFBridgingRetain(out);
 }
 static void fakeSetPref(CFStringRef key, CFPropertyListRef value, CFStringRef domain,
                         CFStringRef, CFStringRef) {
@@ -30,6 +48,7 @@ static Boolean fakeSyncPref(CFStringRef domain, CFStringRef, CFStringRef) {
 }
 
 #define CFPreferencesCopyValue fakeCopyPref
+#define CFPreferencesCopyMultiple fakeCopyBatch
 #define CFPreferencesSetValue fakeSetPref
 #define CFPreferencesSynchronize fakeSyncPref
 #import "../OPDTouchControl/OPDHidBridge.mm"
@@ -124,7 +143,15 @@ int main() {
         mt[vert] = @7;
         mt[@"Clicking"] = @0;
         mt[@"Dragging"] = @0;
+        [synchronizedDomains removeAllObjects];
+        singleReads = batchReads = 0;
         [b loadMacOSTrackpadPreferencesIntoCfg];
+        assert(batchReads == 3 && singleReads == 0 && synchronizedDomains.count == 3);
+        assert([NSSet setWithArray:synchronizedDomains].count == 3);
+        failBatch = true;
+        assert(![b loadMacOSTrackpadPreferencesIntoCfg]);
+        assert(batchReads == 6 && singleReads == 27 && synchronizedDomains.count == 6);
+        failBatch = false;
         assert(b.tapToClick && b.tapDrag);
         resetLog();
         [b setTapToClickValue:NO]; // old panel cannot disable the only left click
@@ -204,6 +231,12 @@ int main() {
         [b refreshNow];
         [b onMacOSTrackpadPrefChanged:[NSNotification notificationWithName:@"test" object:nil]];
         assert(b.pushes == before + 1);
+        singleReads = batchReads = 0;
+        for (unsigned i = 0; i < 30; ++i) {
+            [b onMacOSTrackpadPrefChanged:[NSNotification notificationWithName:@"test" object:nil]];
+        }
+        assert(b.pushes == before + 1 && !writes.count && !notifications.count);
+        assert(batchReads == 90 && singleReads == 0);
         puts("PASS: Report 3 cancellation, Report 7 rollover, isolated trackpad and app-only changes");
     }
 }

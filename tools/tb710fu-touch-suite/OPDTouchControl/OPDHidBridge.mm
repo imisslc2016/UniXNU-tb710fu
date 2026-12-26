@@ -1520,8 +1520,24 @@ static void onTouchScreenReport(void * _Nullable ctx, IOReturn result, void * _N
 // -----------------------------------------------------------------------------
 // Bidirectional Sync with macOS System Settings -> Trackpad Preferences
 // -----------------------------------------------------------------------------
-static BOOL readCFBoolPref(CFStringRef key, CFStringRef domain, BOOL fallback) {
-    CFPropertyListRef v = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+// Restrict the poll to the keys the gesture bridge understands. A null
+// batch can occur when a preferences service is unavailable. Keep the
+// original per-key read in that case. Do not retry keys absent from a
+// successful snapshot: a missing key intentionally selects a default.
+static NSDictionary *copyPreferenceValues(CFStringRef domain, NSArray<NSString *> *keys) {
+    CFDictionaryRef values = CFPreferencesCopyMultiple((__bridge CFArrayRef)keys, domain,
+        kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (values) return CFBridgingRelease(values);
+    NSMutableDictionary *fallback = [NSMutableDictionary dictionaryWithCapacity:keys.count];
+    for (NSString *key in keys) {
+        id value = CFBridgingRelease(CFPreferencesCopyValue((__bridge CFStringRef)key, domain,
+            kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
+        if (value) fallback[key] = value;
+    }
+    return fallback;
+}
+
+static BOOL readCFBoolPref(CFPropertyListRef v, BOOL fallback) {
     if (!v) return fallback;
     BOOL res = fallback;
     if (CFGetTypeID(v) == CFBooleanGetTypeID()) res = CFBooleanGetValue((CFBooleanRef)v) ? YES : NO;
@@ -1529,27 +1545,30 @@ static BOOL readCFBoolPref(CFStringRef key, CFStringRef domain, BOOL fallback) {
         int iv = 0;
         if (CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &iv)) res = (iv != 0);
     }
-    CFRelease(v);
     return res;
 }
 
-static int readCFIntPref(CFStringRef key, CFStringRef domain, int fallback) {
-    CFPropertyListRef v = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+static int readCFIntPref(CFPropertyListRef v, int fallback) {
     if (!v) return fallback;
     int res = fallback;
     if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &res);
     else if (CFGetTypeID(v) == CFBooleanGetTypeID()) res = CFBooleanGetValue((CFBooleanRef)v) ? 1 : 0;
-    CFRelease(v);
     return res;
 }
 
-static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallback) {
-    CFPropertyListRef v = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+static double readCFDoublePref(CFPropertyListRef v, double fallback) {
     if (!v) return fallback;
     double res = fallback;
     if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberDoubleType, &res);
-    CFRelease(v);
     return res;
+}
+
+// A deliberate write must read the current four/five-finger layout.
+static int readCurrentIntPref(CFStringRef key, CFStringRef domain, int fallback) {
+    CFPropertyListRef v = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    const int result = readCFIntPref(v, fallback);
+    if (v) CFRelease(v);
+    return result;
 }
 
 - (BOOL)loadMacOSTrackpadPreferencesIntoCfg {
@@ -1557,50 +1576,70 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     CFPreferencesSynchronize((__bridge CFStringRef)kDomainMultitouch, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSynchronize((__bridge CFStringRef)kDomainApp, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
 
-    opd2515_touch::GestureConfig next = _cfg;
-    next.naturalScroll = readCFBoolPref(CFSTR("com.apple.swipescrolldirection"), kCFPreferencesAnyApplication, YES);
+    static NSArray<NSString *> *const globalKeys = @[
+        @"com.apple.swipescrolldirection", @"com.apple.trackpad.scaling",
+        @"com.apple.trackpad.scrolling", @"AppleEnableSwipeNavigateWithScrolls"
+    ];
+    static NSArray<NSString *> *const mtKeys = @[
+        @"TrackpadRightClick", @"DragLock", @"TrackpadMomentumScroll",
+        @"TrackpadThreeFingerVertSwipeGesture", @"TrackpadThreeFingerHorizSwipeGesture",
+        @"TrackpadThreeFingerDrag", @"TrackpadThreeFingerTapGesture", @"TrackpadPinch",
+        @"TrackpadCornerSecondaryClick", @"TrackpadFourFingerVertSwipeGesture",
+        @"TrackpadFourFingerHorizSwipeGesture", @"TrackpadTwoFingerFromRightEdgeSwipeGesture",
+        @"TrackpadFiveFingerPinchGesture", @"TrackpadFourFingerPinchGesture",
+        @"TrackpadTwoFingerDoubleTapGesture"
+    ];
+    static NSArray<NSString *> *const appKeys = @[
+        @"VirtualTrackpadTapDrag", @"FourFingerDoubleTapToggle", @"FourFingerToggleSingleTap",
+        @"EdgePalmRejection", @"AutoRotateEnable", @"RotationLocked", @"DynamicVolumeKeys",
+        @"RotationAnimation"
+    ];
+    NSDictionary *global = copyPreferenceValues(kCFPreferencesAnyApplication, globalKeys);
+    NSDictionary *mt = copyPreferenceValues((__bridge CFStringRef)kDomainMultitouch, mtKeys);
+    NSDictionary *app = copyPreferenceValues((__bridge CFStringRef)kDomainApp, appKeys);
 
-    double scaling = readCFDoublePref(CFSTR("com.apple.trackpad.scaling"), kCFPreferencesAnyApplication, 0.875);
+    opd2515_touch::GestureConfig next = _cfg;
+    next.naturalScroll = readCFBoolPref((__bridge CFPropertyListRef)global[@"com.apple.swipescrolldirection"], YES);
+
+    double scaling = readCFDoublePref((__bridge CFPropertyListRef)global[@"com.apple.trackpad.scaling"], 0.875);
     next.gainNum = opd2515_touch::macosTrackingScaleToGainQ4(scaling);
     next.gainDen = 16;
 
-    double scrollSpd = readCFDoublePref(CFSTR("com.apple.trackpad.scrolling"), kCFPreferencesAnyApplication, 0.45);
+    double scrollSpd = readCFDoublePref((__bridge CFPropertyListRef)global[@"com.apple.trackpad.scrolling"], 0.45);
     next.scrollStepPx = opd2515_touch::macosScrollScaleToStepPx(scrollSpd);
 
-    CFStringRef mt = (__bridge CFStringRef)kDomainMultitouch;
-    CFStringRef app = (__bridge CFStringRef)kDomainApp;
     // Physical trackpad defaults can disable both Clicking and Dragging.
     // The virtual trackpad has only touch input and needs its own policy.
     next.enableTapToClick          = true;
-    next.enableTwoFingerRightClick = readCFBoolPref(CFSTR("TrackpadRightClick"), mt, YES);
-    next.enableTapDrag             = readCFBoolPref(CFSTR("VirtualTrackpadTapDrag"), app, YES);
-    next.enableDragLock            = readCFBoolPref(CFSTR("DragLock"), mt, NO);
-    next.enableInertiaScroll       = readCFBoolPref(CFSTR("TrackpadMomentumScroll"), mt, YES);
-    next.enableThreeFingerVert     = (readCFIntPref(CFSTR("TrackpadThreeFingerVertSwipeGesture"), mt, 2) != 0);
-    next.enableThreeFingerHoriz    = (readCFIntPref(CFSTR("TrackpadThreeFingerHorizSwipeGesture"), mt, 2) != 0);
-    next.enableThreeFingerDrag     = readCFBoolPref(CFSTR("TrackpadThreeFingerDrag"), mt, NO);
-    next.enableThreeFingerLookup   = (readCFIntPref(CFSTR("TrackpadThreeFingerTapGesture"), mt, 2) != 0);
-    next.enableTwoFingerPinch      = readCFBoolPref(CFSTR("TrackpadPinch"), mt, YES);
-    int corner                     = readCFIntPref(CFSTR("TrackpadCornerSecondaryClick"), mt, 0);
+    next.enableTwoFingerRightClick = readCFBoolPref((__bridge CFPropertyListRef)mt[@"TrackpadRightClick"], YES);
+    next.enableTapDrag             = readCFBoolPref((__bridge CFPropertyListRef)app[@"VirtualTrackpadTapDrag"], YES);
+    next.enableDragLock            = readCFBoolPref((__bridge CFPropertyListRef)mt[@"DragLock"], NO);
+    next.enableInertiaScroll       = readCFBoolPref((__bridge CFPropertyListRef)mt[@"TrackpadMomentumScroll"], YES);
+    next.enableThreeFingerVert     = (readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadThreeFingerVertSwipeGesture"], 2) != 0);
+    next.enableThreeFingerHoriz    = (readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadThreeFingerHorizSwipeGesture"], 2) != 0);
+    next.enableThreeFingerDrag     = readCFBoolPref((__bridge CFPropertyListRef)mt[@"TrackpadThreeFingerDrag"], NO);
+    next.enableThreeFingerLookup   = (readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadThreeFingerTapGesture"], 2) != 0);
+    next.enableTwoFingerPinch      = readCFBoolPref((__bridge CFPropertyListRef)mt[@"TrackpadPinch"], YES);
+    int corner                     = readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadCornerSecondaryClick"], 0);
     next.cornerSecondaryClick      = (corner >= 0 && corner <= 2) ? (uint8_t)corner : 0u;
-    next.enableSwipeNav            = readCFBoolPref(CFSTR("AppleEnableSwipeNavigateWithScrolls"), kCFPreferencesAnyApplication, YES);
-    next.enableFourFingerVert      = (readCFIntPref(CFSTR("TrackpadFourFingerVertSwipeGesture"), mt, 2) != 0);
-    next.enableFourFingerHoriz     = (readCFIntPref(CFSTR("TrackpadFourFingerHorizSwipeGesture"), mt, 2) != 0);
-    next.enableRightEdgeNotif      = (readCFIntPref(CFSTR("TrackpadTwoFingerFromRightEdgeSwipeGesture"), mt, 3) != 0);
+    next.enableSwipeNav            = readCFBoolPref((__bridge CFPropertyListRef)global[@"AppleEnableSwipeNavigateWithScrolls"], YES);
+    next.enableFourFingerVert      = (readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadFourFingerVertSwipeGesture"], 2) != 0);
+    next.enableFourFingerHoriz     = (readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadFourFingerHorizSwipeGesture"], 2) != 0);
+    next.enableRightEdgeNotif      = (readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadTwoFingerFromRightEdgeSwipeGesture"], 3) != 0);
     // Report 6 has a single pinch flag. Only combine keys that are actually
     // present. One explicit zero must win over a missing sibling's default.
-    const int pinch5 = readCFIntPref(CFSTR("TrackpadFiveFingerPinchGesture"), mt, -1);
-    const int pinch4 = readCFIntPref(CFSTR("TrackpadFourFingerPinchGesture"), mt, -1);
+    const int pinch5 = readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadFiveFingerPinchGesture"], -1);
+    const int pinch4 = readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadFourFingerPinchGesture"], -1);
     next.enableShowDesktopPinch    = (pinch4 < 0 && pinch5 < 0) || pinch4 > 0 || pinch5 > 0;
-    next.enableSmartZoom           = (readCFIntPref(CFSTR("TrackpadTwoFingerDoubleTapGesture"), mt, 1) != 0);
+    next.enableSmartZoom           = (readCFIntPref((__bridge CFPropertyListRef)mt[@"TrackpadTwoFingerDoubleTapGesture"], 1) != 0);
 
-    next.enableFourFingerToggle    = readCFBoolPref(CFSTR("FourFingerDoubleTapToggle"), app, YES);
-    next.fourFingerSingleTapToggle = readCFBoolPref(CFSTR("FourFingerToggleSingleTap"), app, NO);
-    next.enableEdgeFilter          = readCFBoolPref(CFSTR("EdgePalmRejection"), app, YES);
-    next.autoRotateEnable          = readCFBoolPref(CFSTR("AutoRotateEnable"), app, YES);
-    next.rotationLocked            = readCFBoolPref(CFSTR("RotationLocked"), app, NO);
-    next.dynamicVolumeKeys         = readCFBoolPref(CFSTR("DynamicVolumeKeys"), app, YES);
-    _rotationAnimation             = readCFBoolPref(CFSTR("RotationAnimation"), app, YES);
+    next.enableFourFingerToggle    = readCFBoolPref((__bridge CFPropertyListRef)app[@"FourFingerDoubleTapToggle"], YES);
+    next.fourFingerSingleTapToggle = readCFBoolPref((__bridge CFPropertyListRef)app[@"FourFingerToggleSingleTap"], NO);
+    next.enableEdgeFilter          = readCFBoolPref((__bridge CFPropertyListRef)app[@"EdgePalmRejection"], YES);
+    next.autoRotateEnable          = readCFBoolPref((__bridge CFPropertyListRef)app[@"AutoRotateEnable"], YES);
+    next.rotationLocked            = readCFBoolPref((__bridge CFPropertyListRef)app[@"RotationLocked"], NO);
+    next.dynamicVolumeKeys         = readCFBoolPref((__bridge CFPropertyListRef)app[@"DynamicVolumeKeys"], YES);
+    _rotationAnimation             = readCFBoolPref((__bridge CFPropertyListRef)app[@"RotationAnimation"], YES);
     next.enableThreeFinger         = (next.enableThreeFingerVert || next.enableThreeFingerHoriz);
 
     BOOL changed = memcmp(&next, &_cfg, sizeof(next)) != 0 || _rotationAnimation != _savedPrefAnimation;
@@ -1672,8 +1711,8 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
         // neither key exists, use the four-finger key for the first edit.
         CFStringRef key4 = CFSTR("TrackpadFourFingerPinchGesture");
         CFStringRef key5 = CFSTR("TrackpadFiveFingerPinchGesture");
-        const int v4 = readCFIntPref(key4, mt, -1);
-        const int v5 = readCFIntPref(key5, mt, -1);
+        const int v4 = readCurrentIntPref(key4, mt, -1);
+        const int v5 = readCurrentIntPref(key5, mt, -1);
         if (v4 >= 0 || v5 < 0) gesture(key4, v4 < 0 || v4 > 0, _cfg.enableShowDesktopPinch, 2);
         if (v5 >= 0) gesture(key5, v5 > 0, _cfg.enableShowDesktopPinch, 2);
     }
