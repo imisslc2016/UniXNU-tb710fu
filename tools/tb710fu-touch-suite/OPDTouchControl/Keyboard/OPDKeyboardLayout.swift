@@ -7,12 +7,42 @@
 //   - Landscape Comfort (default): removes redundant right Cmd and 4 arrow keys.
 //   - Landscape Pro (desk/terminal): retains Tab, CapsLock, Ctrl/Opt/Cmd, and arrow cluster.
 //   - Floating Mini: compact 4-row layout with prominent bottom Grabber capsule.
-//   - Split Thumb: symmetric 40.5% / 19% / 40.5% dual wings.
+//   - Split Thumb: symmetric 40.5% wings capped at 405 pt for thumb reach.
 //
 // STRICT VISUAL RULE: ZERO Emoji characters anywhere. Every icon is a native SF Symbol.
 
 import CoreGraphics
 import Foundation
+
+enum OPDInputContextKind: Int, Equatable, Sendable {
+    case normal = 0
+    case url = 1
+    case email = 2
+    case search = 3
+    case password = 4
+    case terminal = 5
+    case messaging = 6
+
+    var returnKeyLabel: String {
+        switch self {
+        case .url:       return "前往"
+        case .search:    return "搜索"
+        case .messaging: return "发送"
+        case .password, .email: return "完成"
+        case .terminal, .normal: return "换行"
+        }
+    }
+
+    var returnKeySymbol: String {
+        switch self {
+        case .url:       return "arrow.right"
+        case .search:    return "magnifyingglass"
+        case .messaging: return "paperplane.fill"
+        case .password, .email: return "checkmark"
+        case .terminal, .normal: return "return"
+        }
+    }
+}
 
 enum OPDKeyboardLayer: Int {
     case letters = 0
@@ -251,6 +281,25 @@ struct OPDTopBarItem: Identifiable, Equatable {
 }
 
 enum OPDKeyboardLayoutBuilder {
+    // The HID zones, key rows, shortcut bar and expanded candidates must
+    // agree on the same two rectangles, including on wide desktops.
+    static func splitWings(in frame: CGRect) -> (left: CGRect, right: CGRect) {
+        let width = round(min(1000, frame.width) * 0.405)
+        return (CGRect(x: frame.minX, y: frame.minY, width: width, height: frame.height),
+                CGRect(x: frame.maxX - width, y: frame.minY, width: width, height: frame.height))
+    }
+
+    // A hidden panel still has a frame during prewarming and slide-out.
+    // Only an actually visible capsule can own touches in that state.
+    static func directTouchFrames(panel: CGRect, visible: Bool, split: Bool,
+                                  capsule: CGRect?, screen: CGRect) -> (primary: CGRect, secondary: CGRect)? {
+        guard let target = visible ? panel : capsule, !target.isEmpty,
+              screen.intersects(target) else { return nil }
+        guard visible && split else { return (target, .zero) }
+        let wings = splitWings(in: target)
+        return (wings.left, wings.right)
+    }
+
     /// Context-pruned top bar items (rendered independently by OPDTopBarView).
     static func topBarItems(
         context: OPDInputContextKind,
@@ -367,21 +416,6 @@ enum OPDKeyboardLayoutBuilder {
         }
     }
 
-    private static func normalizeSplitRow(left: [OPDKeySpec], right: [OPDKeySpec], gapID: String) -> [OPDKeySpec] {
-        let targetWing: CGFloat = 40.5
-        let gapWeight: CGFloat = 19.0
-        let leftSum = max(0.01, left.reduce(0) { $0 + $1.weight })
-        let rightSum = max(0.01, right.reduce(0) { $0 + $1.weight })
-        let scaledLeft = left.map { k in
-            OPDKeySpec(id: k.id, role: k.role, style: k.style, weight: k.weight * (targetWing / leftSum), sfSymbol: k.sfSymbol, secondaryHint: k.secondaryHint)
-        }
-        let scaledRight = right.map { k in
-            OPDKeySpec(id: k.id, role: k.role, style: k.style, weight: k.weight * (targetWing / rightSum), sfSymbol: k.sfSymbol, secondaryHint: k.secondaryHint)
-        }
-        let gap = OPDKeySpec(id: gapID, role: .spacer, style: .standard, weight: gapWeight)
-        return scaledLeft + [gap] + scaledRight
-    }
-
     /// Build the 4 main keyboard rows (below the independent OPDTopBarView).
     static func mainRows(
         layer: OPDKeyboardLayer,
@@ -417,7 +451,10 @@ enum OPDKeyboardLayoutBuilder {
                 left = Array(filtered.prefix(splitIdx))
                 right = Array(filtered.suffix(filtered.count - splitIdx))
             }
-            return normalizeSplitRow(left: left, right: right, gapID: "split_gap_\(rIdx)")
+            // Keep the boundary as a marker. The halves are laid out
+            // independently, so inter-key gaps cannot invade the middle.
+            let gap = OPDKeySpec(id: "split_gap_\(rIdx)", role: .spacer, style: .standard, weight: 0)
+            return left + [gap] + right
         }
     }
 

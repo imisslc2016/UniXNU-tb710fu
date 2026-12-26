@@ -46,6 +46,25 @@ public func opdAppKitToQuartzRect(_ appKitRect: CGRect, primaryScreenMaxY: CGFlo
     )
 }
 
+/// Touch coordinates arrive top-down relative to the panel. AppKit positions
+/// are global and can be negative when an external display is the main one.
+public func opdTouchPosition(x: Double, y: Double, screen: CGRect) -> CGPoint {
+    CGPoint(x: screen.minX + x * screen.width, y: screen.maxY - y * screen.height)
+}
+
+/// Preserve windows on an external monitor when the tablet rotates or when
+/// the keyboard moves. Both rectangles must use the same AppKit coordinates.
+public func opdShouldAdaptWindowOnBuiltinRotation(
+    windowFrameAppKit: CGRect, builtinScreenFrame: CGRect
+) -> Bool {
+    guard !windowFrameAppKit.isEmpty, !builtinScreenFrame.isEmpty else { return false }
+    let visible = windowFrameAppKit.intersection(builtinScreenFrame)
+    guard !visible.isEmpty else { return false }
+    let ratio = visible.width * visible.height / (windowFrameAppKit.width * windowFrameAppKit.height)
+    if ratio != 0.5 { return ratio > 0.5 }
+    return builtinScreenFrame.contains(CGPoint(x: windowFrameAppKit.midX, y: windowFrameAppKit.midY))
+}
+
 // MARK: - Active Window Rotation Adaptation
 
 public func opdIsAdaptableWindow(
@@ -246,4 +265,196 @@ public func opdPointMatchesFocusedInput(
         return true
     }
     return focusedFrame.insetBy(dx: -tolerance, dy: -tolerance).contains(clickPoint)
+}
+
+// Hall measures proximity. The tablet's PenService uses the touch-panel
+// level for Bluetooth pen models and a different low flag for capacitive pens.
+struct TBPenStatus: Equatable {
+    let hasHall: Bool
+    let mask: Int?
+    let strokes: String?
+    let enabled: Bool
+    let inRange: Bool
+    let penType: Int
+    let samples: UInt32?
+    let ageMs: Int
+    let nvtLevel: Int?
+
+    var supportsPercent: Bool { [1, 2, 3, 5, 6].contains(penType) }
+
+    init(_ line: String = "") {
+        var fields: [Substring: Substring] = [:]
+        for token in line.split(whereSeparator: { $0.isWhitespace }) {
+            let pair = token.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            if pair.count == 2 { fields[pair[0]] = pair[1] }
+        }
+        enabled = fields["enabled"] == "1"
+        inRange = fields["in_range"] == "1"
+        penType = Int(fields["pen_type"] ?? "-1") ?? -2
+        samples = UInt32(fields["samples"] ?? "")
+        ageMs = Int(fields["age_ms"] ?? "") ?? -1
+        if enabled, inRange, fields["battery_source"] == "nvt", (0..<40).contains(ageMs),
+           let value = Int(fields["battery"] ?? ""), (1...100).contains(value) {
+            nvtLevel = value
+        } else {
+            nvtLevel = nil
+        }
+        hasHall = fields["hall_mask"] != nil
+        if let age = Int(fields["hall_age_ms"] ?? ""), (0...500).contains(age),
+           let value = Int(fields["hall_mask"] ?? ""), (0...3).contains(value) {
+            mask = value
+        } else {
+            mask = nil
+        }
+        if let down = UInt32(fields["tip_down"] ?? ""),
+           let up = UInt32(fields["tip_up"] ?? ""),
+           let light = UInt32(fields["light_down"] ?? "") {
+            strokes = "落笔 \(down) · 抬笔 \(up) · 首帧低压 \(light)"
+        } else {
+            strokes = nil
+        }
+    }
+
+    var position: String {
+        switch mask {
+        case 0: return "未吸附"
+        // OOS7 HALL_DOCKED is true when either active-low sensor is near.
+        // A single asserted channel is normal. It says nothing about charging.
+        case 1, 2, 3: return "已吸附"
+        default: return "磁吸状态未知"
+        }
+    }
+}
+
+struct TBPenNVT {
+    struct Reading {
+        let level: Int
+        let type: Int
+        let at: ContinuousClock.Instant
+        var historical = false
+        var source: String { type == -1 ? "触控估计" : "笔上报" }
+    }
+
+    private var previous = TBPenStatus()
+    private var confirmed: Reading?
+    private var candidate: Reading?
+    private var docked = false
+
+    // A new in-range session may belong to another pen of the same model.
+    // Retain the last level across the short gap from leaving the surface
+    // until docking. Never use this cache for a charging indication.
+    mutating func observe(_ status: TBPenStatus, at now: ContinuousClock.Instant) {
+        defer {
+            previous = status
+            if let mask = status.mask { docked = mask > 0 }
+        }
+        guard status.enabled, status.penType == -1 || status.supportsPercent else {
+            confirmed = nil
+            candidate = nil
+            return
+        }
+        let detached = docked && status.mask == 0
+        let restarted = (status.samples ?? UInt32.max) < (previous.samples ?? 0)
+        if detached || restarted || (status.inRange && !previous.inRange) ||
+            (status.penType != -1 && status.penType != previous.penType) {
+            confirmed = nil
+            candidate = nil
+        }
+        if let old = confirmed, now < old.at || now >= old.at + .seconds(120) { confirmed = nil }
+        guard status.inRange else {
+            candidate = nil
+            return
+        }
+        guard let level = status.nvtLevel else {
+            confirmed = nil
+            candidate = nil
+            return
+        }
+        if status.samples != nil, status.samples == previous.samples,
+           status.penType == previous.penType, level == previous.nvtLevel { return }
+        let next = Reading(level: level, type: status.penType, at: now - .milliseconds(status.ageMs))
+        if status.supportsPercent {
+            candidate = nil
+            confirmed = next
+            return
+        }
+        // Older builds may not identify the pen. A flag of 1 could mean
+        // low battery on a capacitive pen. Re-reading one packet is not evidence.
+        guard level >= 2, status.samples != nil else {
+            candidate = nil
+            confirmed = nil
+            return
+        }
+        if let prior = candidate, prior.level == level,
+           next.at >= prior.at, next.at < prior.at + .seconds(3) {
+            confirmed = next
+        } else {
+            confirmed = nil
+        }
+        candidate = next
+    }
+
+    func current(at now: ContinuousClock.Instant) -> Reading? {
+        guard var value = confirmed, value.at <= now, now < value.at + .seconds(120) else { return nil }
+        if previous.inRange && now < value.at + .seconds(2) { return value }
+        guard (previous.mask ?? 0) > 0 else { return nil }
+        value.historical = true
+        return value
+    }
+}
+
+struct TBPenPower {
+    let level: Int?
+    let charging: Bool?
+    let source: String?
+    let historical: Bool
+
+    init(enabled: Bool, connected: Bool, level: Int?, charging: Bool?, mask: Int?,
+         nvt: TBPenNVT.Reading? = nil) {
+        let valid = enabled && connected
+        let ble: Int? = valid ? level.flatMap { (0...100).contains($0) ? $0 : nil } : nil
+        self.level = ble ?? nvt?.level
+        source = ble != nil ? "蓝牙" : nvt?.source
+        historical = ble == nil && nvt?.historical == true
+        self.charging = valid && (mask ?? 0) > 0 ? charging : nil
+    }
+
+    var detail: String? {
+        guard let level, let source else { return nil }
+        return (historical ? "上次 " : "") + "\(level)% · \(source)"
+    }
+
+    var summary: String {
+        let value = level.map { "\($0)%" } ?? "电量未知"
+        return charging == true ? "\(value) · 正在充电" : value
+    }
+}
+
+struct TBPenNotice {
+    private var previous: Int?
+    private var wasCharging = false
+    private var awaitingLevelUntil: ContinuousClock.Instant?
+
+    // Establish a silent baseline on launch, wake, re-enable and after a stale
+    // sample. The kernel has already debounced both sides of the attachment.
+    mutating func update(mask: Int?, charging: Bool?, hasLevel: Bool = false,
+                         now: ContinuousClock.Instant = ContinuousClock.now) -> String? {
+        defer {
+            self.previous = mask
+            if charging != nil || (mask ?? 0) == 0 { wasCharging = charging == true }
+        }
+        guard let previous, let mask else {
+            awaitingLevelUntil = nil
+            return nil
+        }
+        if (previous == 0) != (mask == 0) {
+            awaitingLevelUntil = hasLevel ? nil : now + .seconds(8)
+            if mask == 0 { return "已取下手写笔" }
+            return charging == true ? "手写笔正在充电" : "手写笔已吸附"
+        }
+        let late = hasLevel && awaitingLevelUntil.map { now < $0 } == true
+        if hasLevel { awaitingLevelUntil = nil }
+        if mask > 0 && charging == true && !wasCharging { return "手写笔正在充电" }
+        return late ? "手写笔电量" : nil
+    }
 }

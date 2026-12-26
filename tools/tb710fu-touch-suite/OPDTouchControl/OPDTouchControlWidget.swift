@@ -12,7 +12,7 @@ private let kLegacyModeFile = "/tmp/opd2515_touch_mode.txt"
 private let kNotifControlAction = Notification.Name("org.unixnu.opdtouch.ControlAction")
 
 private struct OPDControlStateSnapshot: Codable {
-    var touchMode: String = "touch" // "touch" | "trackpad" | "mouse"
+    var touchMode: String = "touch" // "touch" | "trackpad" | "mouse" | "both"
     var keyboardVisible: Bool = false
     var rotationLocked: Bool = false
     var rotationDeg: Int = 0
@@ -32,9 +32,8 @@ private func readControlState() -> OPDControlStateSnapshot {
         if !trimmed.isEmpty {
             fallback.touchMode = trimmed
         }
-    } else if let ud = UserDefaults(suiteName: "org.unixnu.OPDTouchControl"),
-              ud.bool(forKey: "IsTrackpadMode") {
-        fallback.touchMode = "trackpad"
+    } else if let ud = UserDefaults(suiteName: "org.unixnu.OPDTouchControl") {
+        fallback.touchMode = ud.string(forKey: "CurrentMode") ?? (ud.bool(forKey: "IsTrackpadMode") ? "trackpad" : "touch")
     }
     return fallback
 }
@@ -55,7 +54,7 @@ private func postAction(action: String, value: String) {
 @available(macOS 26.0, *)
 struct ToggleOPDTrackpadIntent: SetValueIntent {
     static var title: LocalizedStringResource = "切换触控模式"
-    static var description = IntentDescription("在 TB710FU 上切换原生直触模式与虚拟触控板模式。")
+    static var description = IntentDescription("开启后切到虚拟触控板，关闭后切到原生直触。")
 
     @Parameter(title: "虚拟触控板")
     var value: Bool
@@ -69,8 +68,8 @@ struct ToggleOPDTrackpadIntent: SetValueIntent {
 
 @available(macOS 26.0, *)
 struct OPDTouchModeProvider: ControlValueProvider {
-    var previewValue: Bool { false }
-    func currentValue() async throws -> Bool { readControlState().touchMode == "trackpad" }
+    var previewValue: String { "touch" }
+    func currentValue() async throws -> String { readControlState().touchMode }
 }
 
 @available(macOS 26.0, *)
@@ -78,18 +77,18 @@ struct OPDTouchModeControlWidget: ControlWidget {
     static let kind: String = "org.unixnu.OPDTouchControl.ModeToggle"
 
     var body: some ControlWidgetConfiguration {
-        StaticControlConfiguration(kind: Self.kind, provider: OPDTouchModeProvider()) { isTrackpad in
-            ControlWidgetToggle("触控模式", isOn: isTrackpad, action: ToggleOPDTrackpadIntent()) { isOn in
+        StaticControlConfiguration(kind: Self.kind, provider: OPDTouchModeProvider()) { mode in
+            ControlWidgetToggle("触控模式", isOn: mode == "trackpad", action: ToggleOPDTrackpadIntent()) { isOn in
                 Label(
-                    isOn ? "触控板" : "直触",
+                    isOn ? "触控板" : (mode == "both" ? "双报" : mode == "mouse" ? "绝对鼠标" : "直触"),
                     systemImage: isOn
                         ? "rectangle.and.hand.point.up.left.filled"
-                        : "hand.point.up.left.fill"
+                        : (mode == "both" ? "square.on.square" : mode == "mouse" ? "cursorarrow" : "hand.point.up.left.fill")
                 )
             }
         }
         .displayName("OPD 触控模式")
-        .description("一键切换原生直触模式与虚拟触控板模式")
+        .description("开启后切到虚拟触控板，关闭后切到原生直触。")
     }
 }
 
@@ -349,8 +348,8 @@ struct PenControl: ControlWidget {
 
 @available(macOS 26.0, *)
 struct KeepAwakeIntent: SetValueIntent {
-    static var title: LocalizedStringResource = "电池防休眠"
-    @Parameter(title: "电池防休眠") var value: Bool
+    static var title: LocalizedStringResource = "熄屏保持联网"
+    @Parameter(title: "熄屏保持联网") var value: Bool
     func perform() async throws -> some IntentResult {
         postAction(action: "keepAwake", value: value ? "1" : "0")
         return .result()
@@ -366,11 +365,11 @@ struct KeepAwakeControl: ControlWidget {
 
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "org.unixnu.OPDTouchControl.KeepAwake", provider: Provider()) { enabled in
-            ControlWidgetToggle("电池防休眠", isOn: enabled, action: KeepAwakeIntent()) { _ in
-                Label("电池防休眠", systemImage: "moon.zzz")
+            ControlWidgetToggle("熄屏保持联网", isOn: enabled, action: KeepAwakeIntent()) { _ in
+                Label("熄屏保持联网", systemImage: "moon.zzz")
             }
         }
-        .displayName("电池防休眠")
+        .displayName("熄屏保持联网")
     }
 }
 

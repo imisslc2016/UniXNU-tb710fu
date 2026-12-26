@@ -84,16 +84,90 @@ final class OPDMultiTouchKeyView: NSView {
     weak var delegate: OPDKeyboardViewDelegate?
     weak var bridge: OPDTouchBridge?
 
-    // Telemetry counter for automated tests: verify candidate updates cause 0 keyplane rebuilds!
+    // Telemetry counters for automated Gate C tests:
+    //   - keyplaneRebuildCount: candidate updates & keypresses MUST cause 0 keyplane rebuilds!
+    //   - fullViewDrawCount: wantsUpdateLayer=true -> 0 full-view NSView draw(_:) backing-store uploads!
+    //   - highlightLayerUpdateCount: lightweight CALayer press highlight updates
     private(set) var keyplaneRebuildCount: Int = 0
+    private(set) var fullViewDrawCount: Int = 0
+    private(set) var highlightLayerUpdateCount: Int = 0
 
-    // Pre-rendered static Retina keyplane bitmap cache
+    // Pure GPU sublayer hierarchy (zero full-view CABackingStore upload per keypress!)
+    // Implicit actions disabled permanently on sublayers so rapid taps coalesce cleanly
+    // into the RunLoop's single vsync-aligned CA commit (zero synchronous per-tap commits!).
+    private static let noImplicitActions: [String: CAAction] = [
+        "position": NSNull(),
+        "bounds": NSNull(),
+        "contents": NSNull(),
+        "contentsScale": NSNull(),
+        "hidden": NSNull(),
+        "opacity": NSNull(),
+        "path": NSNull(),
+    ]
+    private static let nativeBgraBitmapInfo: UInt32 =
+        CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+
+    private let keyplaneLayer: CALayer = {
+        let l = CALayer()
+        l.actions = noImplicitActions
+        l.contentsGravity = .resize
+        return l
+    }()
+    private let highlightLayers: [CALayer] = (0..<6).map { _ in
+        let l = CALayer()
+        l.actions = noImplicitActions
+        l.isHidden = true
+        l.contentsGravity = .resize
+        return l
+    }
+    private let cursorHudLayer: CALayer = {
+        let l = CALayer()
+        l.actions = noImplicitActions
+        l.isHidden = true
+        l.contentsGravity = .resize
+        return l
+    }()
+    private let quickPathLayer: CAShapeLayer = {
+        let l = CAShapeLayer()
+        l.actions = noImplicitActions
+        l.isHidden = true
+        l.fillColor = nil
+        l.strokeColor = CGColor(srgbRed: 0.04, green: 0.48, blue: 0.96, alpha: 0.65)
+        l.lineWidth = 6.0
+        l.lineCap = .round
+        l.lineJoin = .round
+        return l
+    }()
+    private var activeHighlightCount: Int = 0
+    private var pressedKeyImageCache: [String: CGImage] = [:]
+    private var cursorHudImageCache: [String: CGImage] = [:]
+    private(set) var cursorHudCacheMissCount: Int = 0
+    private(set) var quickPathLayerUpdateCount: Int = 0
+
+    // Pre-rendered static Retina keyplane bitmap cache (keeps dimmed + normal variants warm)
+    private var keyplaneImageCache: [String: CGImage] = [:]
     private var cachedKeyplaneImage: CGImage?
     private var cachedKeyplaneSig: String = ""
 
     private func invalidateKeyplaneCache() {
+        keyplaneImageCache.removeAll(keepingCapacity: true)
         cachedKeyplaneImage = nil
         cachedKeyplaneSig = ""
+        pressedKeyImageCache.removeAll(keepingCapacity: true)
+        cursorHudImageCache.removeAll(keepingCapacity: true)
+    }
+
+    private func ensureSublayersAttached() {
+        guard let root = layer else { return }
+        if keyplaneLayer.superlayer !== root {
+            keyplaneLayer.contentsGravity = .resize
+            root.addSublayer(keyplaneLayer)
+            for hl in highlightLayers {
+                root.addSublayer(hl)
+            }
+            root.addSublayer(cursorHudLayer)
+            root.addSublayer(quickPathLayer)
+        }
     }
 
     private func currentKeyplaneCacheSignature(shiftEngaged: Bool, cmdEngaged: Bool) -> String {
@@ -109,6 +183,11 @@ final class OPDMultiTouchKeyView: NSView {
         if sig == cachedKeyplaneSig, let img = cachedKeyplaneImage {
             return img
         }
+        if let hit = keyplaneImageCache[sig] {
+            cachedKeyplaneImage = hit
+            cachedKeyplaneSig = sig
+            return hit
+        }
         keyplaneRebuildCount &+= 1
         let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
         let pxW = max(1, Int(round(bounds.width * scale)))
@@ -121,7 +200,7 @@ final class OPDMultiTouchKeyView: NSView {
                 bitsPerComponent: 8,
                 bytesPerRow: 0,
                 space: cs,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                bitmapInfo: Self.nativeBgraBitmapInfo
               ) else { return nil }
 
         ctx.scaleBy(x: scale, y: scale)
@@ -141,6 +220,12 @@ final class OPDMultiTouchKeyView: NSView {
         NSGraphicsContext.restoreGraphicsState()
 
         let img = ctx.makeImage()
+        if let img {
+            if keyplaneImageCache.count >= 4 {
+                keyplaneImageCache.removeAll(keepingCapacity: true)
+            }
+            keyplaneImageCache[sig] = img
+        }
         cachedKeyplaneImage = img
         cachedKeyplaneSig = sig
         return img
@@ -170,6 +255,21 @@ final class OPDMultiTouchKeyView: NSView {
     }
     var isCompactFloating: Bool = false { didSet { if oldValue != isCompactFloating { rebuildLayout() } } }
     var isSplitLayout: Bool = false { didSet { if oldValue != isSplitLayout { rebuildLayout() } } }
+    var rightWingCovered = false {
+        didSet { if oldValue != rightWingCovered { updateWingMask() } }
+    }
+
+    private func updateWingMask() {
+        guard isSplitLayout else { layer?.mask = nil; return }
+        let wings = OPDKeyboardLayoutBuilder.splitWings(in: bounds)
+        let path = CGMutablePath()
+        path.addRect(wings.left)
+        if !rightWingCovered { path.addRect(wings.right) }
+        let mask = CAShapeLayer()
+        mask.frame = bounds
+        mask.path = path
+        layer?.mask = mask
+    }
     var isPortrait: Bool = true { didSet { if oldValue != isPortrait { rebuildLayout() } } }
     var landscapeStyle: OPDLandscapeLayoutStyle = .comfort { didSet { if oldValue != landscapeStyle { rebuildLayout() } } }
     var inputContextKind: OPDInputContextKind = .normal {
@@ -201,9 +301,16 @@ final class OPDMultiTouchKeyView: NSView {
             }
         }
     }
+    var inputSourceID: String = "" {
+        didSet {
+            if oldValue != inputSourceID { resetForSourceChange() }
+        }
+    }
+
     var isChineseActive: Bool = false {
         didSet {
             if oldValue != isChineseActive {
+                resetForSourceChange()
                 syncEngineFlags()
                 if isChineseActive {
                     // Never carry an English auto-cap one-shot Shift into Chinese pinyin composing
@@ -264,8 +371,43 @@ final class OPDMultiTouchKeyView: NSView {
         init(mouseToken: NSObject) {
             self.key = AnyHashable(mouseToken)
         }
+
+#if OPD_KEYBOARD_RENDER_TEST
+        init(syntheticID: Int) {
+            self.key = AnyHashable("synth:\(syntheticID)")
+        }
+#endif
     }
 
+#if OPD_KEYBOARD_RENDER_TEST
+    var isQuickPathTrailVisible: Bool { !quickPathLayer.isHidden && quickPathLayer.path != nil }
+    var quickPathTrailGeometryFlipped: Bool { quickPathLayer.isGeometryFlipped }
+    var quickPathTrailBoundingBox: CGRect { quickPathLayer.path?.boundingBoxOfPath ?? .zero }
+    var isCursorHudVisible: Bool { !cursorHudLayer.isHidden && cursorHudLayer.contents != nil }
+    var activeChordSlideTargetID: String? { contacts.values.compactMap { $0.chordSlideTargetID }.first }
+    var lastCursorStepsEmitted: Int { cursorStepsEmitted }
+    var hasActiveHeartbeat: Bool { watchdogHeartbeatTimer?.isValid == true }
+
+    func injectSyntheticTouchDown(id: Int, point: NSPoint, source: String = "synth") {
+        handleContactDown(id: TouchContactID(syntheticID: id), at: point, source: source)
+    }
+
+    func injectSyntheticTouchMove(id: Int, point: NSPoint) {
+        handleContactMove(id: TouchContactID(syntheticID: id), to: point)
+    }
+
+    func injectSyntheticTouchUp(id: Int, cancelled: Bool = false, point: NSPoint? = nil) {
+        let tid = TouchContactID(syntheticID: id)
+        routeContactEnd(id: tid, at: point ?? contacts[tid]?.currentPoint, cancelled: cancelled)
+    }
+
+    func injectSyntheticTouchCancellation(ids: [Int]) {
+        let cancelled = ids.map { TouchContactID(syntheticID: $0) }
+        discardDeferredStrokes(cancelled)
+        for tid in cancelled { routeContactEnd(id: tid, at: nil, cancelled: true) }
+    }
+
+#endif
     private(set) var cells: [OPDKeyCell] = []
     private var cellByID: [String: OPDKeyCell] = [:]
     private var engineKeyRects: [OPDEngineKeyRect] = []
@@ -280,6 +422,7 @@ final class OPDMultiTouchKeyView: NSView {
         var currentPoint: NSPoint
         let downTime: CFTimeInterval
         var heldHidUsage: UInt8
+        var pendingHidPress = false
         var heldModBit: UInt8
         var usedModifierAsChord: Bool
         var chordSlideTargetID: String?
@@ -298,6 +441,10 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private var contacts: [TouchContactID: ActiveContact] = [:]
+    // A seventh contact, or one left down across an input source change,
+    // cannot become a new press just because a slot frees or AppKit sends .moved.
+    private var ignoredUntilLift: Set<TouchContactID> = []
+    private var inputGeneration: UInt64 = 0
     private var nextNumericTouchID: Int = 1
     private let mouseContactToken = NSObject()
     private var lastDirectTouchTime: CFTimeInterval = 0
@@ -341,6 +488,7 @@ final class OPDMultiTouchKeyView: NSView {
         let mods: UInt8
         let usage: UInt8
         let isCursorStep: Bool
+        let holdToken: Int?
         let completion: (() -> Void)?
     }
     private var quickTapQueue: [QueuedTap] = []
@@ -350,6 +498,7 @@ final class OPDMultiTouchKeyView: NSView {
     private var symbolCache: [String: NSImage] = [:]
 
     override var isFlipped: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var acceptsFirstResponder: Bool { false }
 
@@ -358,6 +507,7 @@ final class OPDMultiTouchKeyView: NSView {
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
         layer?.backgroundColor = NSColor.clear.cgColor
+        ensureSublayersAttached()
         allowedTouchTypes = [.direct]
         wantsRestingTouches = false
         addGestureRecognizer(OPDDirectTouchGestureRecognizer(keyView: self))
@@ -402,9 +552,13 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
+    func resumeAudio() { soundEngine.resume() }
+    func suspendAudio() { soundEngine.suspend() }
+
     /// Strictly serialized replacement: sends `charsToDelete` Backspaces first, waits for the
     /// final Backspace to release + 12 ms settle, THEN emits `replacement` (zero ordering race!).
     func replaceTrailingPartialWord(charsToDelete: Int, with replacement: String) {
+        guard !inputSuspended else { return }
         let n = max(0, charsToDelete)
         stateMachine.replaceTrailingContext(deleteCount: n, replacement: replacement + " ")
         let payload = replacement + " "
@@ -413,11 +567,12 @@ final class OPDMultiTouchKeyView: NSView {
             delegate?.keyboardViewDidUpdateTypedContext(stateMachine.typedBuffer)
             return
         }
+        let generation = inputGeneration
         for i in 0..<n {
             let isLast = (i == n - 1)
             enqueueQuickTap(mods: 0, usage: OPDHidKey.backspace, completion: isLast ? { [weak self] in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.inputGeneration == generation else { return }
                     self.delegate?.keyboardViewDidTypeUnicodeText(payload)
                     self.delegate?.keyboardViewDidUpdateTypedContext(self.stateMachine.typedBuffer)
                 }
@@ -439,18 +594,38 @@ final class OPDMultiTouchKeyView: NSView {
 
     var currentTypedContext: String { stateMachine.typedBuffer }
 
+    // A missing AppKit release during sleep or HID removal must not turn
+    // the next 1.5 s heartbeat into a fresh key press on another device.
+    var inputSuspended = false {
+        didSet {
+            if inputSuspended && !oldValue { resetAllInputState(sendClear: false) }
+        }
+    }
+
     var hasActiveDirectContacts: Bool {
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
-        return contacts.keys.contains { $0 != mouseID } || isDraggingGrabber
+        return contacts.keys.contains { $0 != mouseID } || !ignoredUntilLift.isEmpty || isDraggingGrabber
+    }
+
+    private func resetForSourceChange() {
+        // A deferred pulse, variant, selection or replacement must not leak
+        // into a different IME, including two sources of the same language.
+        resetAllInputState(sendClear: false)
+        stateMachine.clearContext()
     }
 
     func resetAllInputState(sendClear: Bool) {
-        for (_, c) in contacts {
+        inputGeneration &+= 1
+        let mouseID = TouchContactID(mouseToken: mouseContactToken)
+        for (id, c) in contacts {
+            if id != mouseID { ignoredUntilLift.insert(id) }
             c.longPressWork?.cancel()
             c.repeatTimer?.invalidate()
         }
+        if let id = cursorSelectFingerID, id != mouseID { ignoredUntilLift.insert(id) }
         contacts.removeAll()
         stateMachine.reset()
+        stateMachine.shiftEngaged = false
         visualHoldUntil.removeAll()
         visualHoldFrames.removeAll()
         visualHoldCleanupWork?.cancel()
@@ -476,10 +651,10 @@ final class OPDMultiTouchKeyView: NSView {
         delegate?.keyboardViewDidHideVariants()
         modifierTracker.clearAll()
         hidComposer.clearAll()
-        lastSentReport = .empty
-        if sendClear {
-            bridge?.clearAllKeys()
+        if sendClear || lastSentReport != .empty {
+            _ = bridge?.clearAllKeys()
         }
+        lastSentReport = .empty
         invalidateKeyplaneCache()
         needsDisplay = true
     }
@@ -497,6 +672,7 @@ final class OPDMultiTouchKeyView: NSView {
     func rebuildLayout() {
         cells.removeAll(keepingCapacity: true)
         cellByID.removeAll(keepingCapacity: true)
+        updateWingMask()
         let b = bounds
         guard b.width > 40, b.height > 40 else { return }
 
@@ -524,7 +700,13 @@ final class OPDMultiTouchKeyView: NSView {
 
         var y = padTop
         for row in rows {
-            layoutRow(row, y: y, height: rowH, padX: padX, gap: keyGap, width: b.width)
+            if isSplitLayout, !isCompactFloating, let split = row.firstIndex(where: { $0.role == .spacer }) {
+                let wings = OPDKeyboardLayoutBuilder.splitWings(in: b)
+                layoutRow(Array(row.prefix(split)), y: y, height: rowH, padX: padX, gap: keyGap, area: wings.left)
+                layoutRow(Array(row.dropFirst(split + 1)), y: y, height: rowH, padX: padX, gap: keyGap, area: wings.right)
+            } else {
+                layoutRow(row, y: y, height: rowH, padX: padX, gap: keyGap, area: b)
+            }
             y += rowH + rowGap
         }
 
@@ -556,15 +738,15 @@ final class OPDMultiTouchKeyView: NSView {
         needsDisplay = true
     }
 
-    private func layoutRow(_ specs: [OPDKeySpec], y: CGFloat, height: CGFloat, padX: CGFloat, gap: CGFloat, width: CGFloat) {
+    private func layoutRow(_ specs: [OPDKeySpec], y: CGFloat, height: CGFloat, padX: CGFloat, gap: CGFloat, area: CGRect) {
         guard !specs.isEmpty else { return }
         let totalWeight = specs.reduce(CGFloat(0)) { $0 + $1.weight }
-        let availW = width - padX * 2 - gap * CGFloat(specs.count - 1)
-        var x = padX
+        let availW = area.width - padX * 2 - gap * CGFloat(specs.count - 1)
+        var x = area.minX + padX
         for (idx, sp) in specs.enumerated() {
             let w: CGFloat
             if idx == specs.count - 1 {
-                w = max(width - padX - x, 14)
+                w = max(area.maxX - padX - x, 14)
             } else {
                 w = round(availW * (sp.weight / totalWeight))
             }
@@ -576,6 +758,10 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private func cellAt(_ pt: NSPoint) -> OPDKeyCell? {
+        if isSplitLayout {
+            let wings = OPDKeyboardLayoutBuilder.splitWings(in: bounds)
+            guard wings.left.contains(pt) || (!rightWingCovered && wings.right.contains(pt)) else { return nil }
+        }
         if let hit = OPDDynamicHitTester.hitTest(
             point: pt,
             keys: engineKeyRects,
@@ -589,18 +775,60 @@ final class OPDMultiTouchKeyView: NSView {
 
     // MARK: - Direct Touch & Mouse Routing
 
+    // AppKit can coalesce the last move into the release. Only a confirmed
+    // lift on the original key can submit Return.
+    private func routeContactEnd(id: TouchContactID, at point: NSPoint?, cancelled: Bool = false) {
+        if case .enter = contacts[id]?.spec.role {
+            guard let point else { return handleContactUp(id: id, cancelled: true) }
+            contacts[id]?.currentPoint = point
+        }
+        handleContactUp(id: id, cancelled: cancelled)
+    }
+
+    private func discardDeferredStrokes(_ ids: [TouchContactID]) {
+        for id in ids {
+            if let token = contacts[id]?.numericID {
+                stateMachine.discardDeferredStroke(touchID: token)
+            }
+        }
+    }
+
     func handleDirectTouchEvent(_ event: NSEvent, phase: NSTouch.Phase) {
         let now = CACurrentMediaTime()
         lastDirectTouchTime = now
         lastDirectGRTime = now
 
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
+        if phase == .cancelled {
+            let cancelled = event.touches(matching: .cancelled, in: self)
+            if cancelled.isEmpty {
+                // AppKit can cancel the recognizer without furnishing per-ID
+                // cancellation events. Discard pending text and release held keys.
+                resetAllInputState(sendClear: false)
+                for id in ignoredUntilLift { recentlyEndedDirectIDs[id] = now }
+                ignoredUntilLift.removeAll(keepingCapacity: true)
+                return
+            }
+            discardDeferredStrokes(cancelled.map { TouchContactID(touch: $0) })
+        }
         if phase == .began {
             let liveTouching = Set(event.touches(matching: .touching, in: self).map { TouchContactID(touch: $0) })
+            let ended = event.touches(matching: .ended, in: self)
             let staleIDs = contacts.keys.filter { $0 != mouseID && !liveTouching.contains($0) }
-            for sid in staleIDs {
-                handleContactUp(id: sid, cancelled: false)
+            if !staleIDs.isEmpty {
+                let lifted = Set(ended.map { TouchContactID(touch: $0) })
+                discardDeferredStrokes(staleIDs.filter { !lifted.contains($0) })
             }
+            for sid in staleIDs {
+                // Only a confirmed lift may commit a pending key.
+                let lift = ended.first { TouchContactID(touch: $0) == sid }
+                routeContactEnd(id: sid, at: lift?.location(in: self), cancelled: lift == nil)
+                recentlyEndedDirectIDs[sid] = now
+            }
+            for id in ignoredUntilLift where !liveTouching.contains(id) {
+                recentlyEndedDirectIDs[id] = now
+            }
+            ignoredUntilLift.formIntersection(liveTouching)
         }
 
         if !recentlyEndedDirectIDs.isEmpty {
@@ -609,7 +837,7 @@ final class OPDMultiTouchKeyView: NSView {
 
         // Catch any live touching finger whose .began AppKit omitted while dispatching another
         // finger's event (e.g. rapid 25 ms 2-thumb rollover from space -> next letter).
-        if !isDraggingGrabber {
+        if !isDraggingGrabber && phase != .cancelled {
             for lt in event.touches(matching: .touching, in: self) {
                 guard lt.phase != .began && lt.phase != .ended && lt.phase != .cancelled else { continue }
                 let ltid = TouchContactID(touch: lt)
@@ -627,14 +855,12 @@ final class OPDMultiTouchKeyView: NSView {
             let tid = TouchContactID(touch: t)
             switch phase {
             case .began:
+                ignoredUntilLift.remove(tid)
                 recentlyEndedDirectIDs.removeValue(forKey: tid)
-                if (isCompactFloating && grabberRect.contains(pt)) || (contacts.isEmpty && cellAt(pt) == nil) {
+                if isCompactFloating && grabberRect.contains(pt) {
                     isDraggingGrabber = true
                     grabberLastScreenPt = screenPoint(forLocal: pt)
                     continue
-                }
-                if contacts[tid] != nil {
-                    handleContactUp(id: tid, cancelled: false)
                 }
                 handleContactDown(id: tid, at: pt, source: "directGR")
             case .moved:
@@ -661,7 +887,7 @@ final class OPDMultiTouchKeyView: NSView {
                     handleContactDown(id: tid, at: pt, source: "directGR-end-began")
                 }
                 recentlyEndedDirectIDs[tid] = now
-                handleContactUp(id: tid, cancelled: phase == .cancelled)
+                routeContactEnd(id: tid, at: pt, cancelled: phase == .cancelled)
             default:
                 break
             }
@@ -673,7 +899,7 @@ final class OPDMultiTouchKeyView: NSView {
         if !contacts.isEmpty && contacts[mouseID] == nil { return }
         if (CACurrentMediaTime() - lastDirectTouchTime) < 0.08 { return }
         let pt = convert(event.locationInWindow, from: nil)
-        if (isCompactFloating && grabberRect.contains(pt)) || (contacts.isEmpty && cellAt(pt) == nil) {
+        if isCompactFloating && grabberRect.contains(pt) {
             isDraggingGrabber = true
             grabberLastScreenPt = NSEvent.mouseLocation
             return
@@ -702,22 +928,39 @@ final class OPDMultiTouchKeyView: NSView {
         }
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
         if contacts[mouseID] == nil { return }
-        handleContactUp(id: mouseID, cancelled: false)
+        routeContactEnd(id: mouseID, at: convert(event.locationInWindow, from: nil))
     }
 
     // MARK: - Core Contact Lifecycle (Unified Rollover + Zero-Hack Flicks/Variants)
 
     private func handleContactDown(id: TouchContactID, at pt: NSPoint, source: String) {
+        guard !inputSuspended, !ignoredUntilLift.contains(id) else { return }
         if cursorTrackpadActive {
             cursorSelectingText = true
             cursorSelectFingerID = id
             soundEngine.play(.modifier)
-            needsDisplay = true
+            syncOverlayLayers()
             return
         }
 
+        if contacts[id] != nil { routeContactEnd(id: id, at: nil, cancelled: true) }
         guard let cell = cellAt(pt) else { return }
         if case .spacer = cell.spec.role { return }
+        let overflow: Bool
+        switch cell.spec.role {
+        case .character(let usage, _, _, _, _, _, _, _):
+            overflow = !canHold(usage)
+        case .capsLock, .backspace, .forwardDelete, .enter, .tab, .space, .arrow, .combo:
+            overflow = heldContactCount >= OPDHidStateComposer.capacity
+        default:
+            overflow = false
+        }
+        if overflow {
+            // Reject overflow for this whole contact. Never evict one of
+            // the first six or synthesize a delayed seventh key on release.
+            if id != TouchContactID(mouseToken: mouseContactToken) { ignoredUntilLift.insert(id) }
+            return
+        }
         let now = CACurrentMediaTime()
 
         // 0 ms tactile key-click sound
@@ -790,17 +1033,45 @@ final class OPDMultiTouchKeyView: NSView {
         case .character(let usage, let primaryShift, let label, let shiftedLabel, _, _, _, let variants):
             let nonShiftMods = effectiveAllMods() & ~OPDHidMod.shift
             if nonShiftMods != 0 {
-                // Physical/sticky shortcut chord (e.g. Cmd+C): fire immediately as a pulse and consume one-shot
                 contacts[id] = contact
                 let mods = effectiveAllMods() | (primaryShift ? OPDHidMod.shift : 0)
-                enqueueQuickTap(mods: mods, usage: usage)
+                if contacts.values.contains(where: { $0.heldModBit & ~OPDHidMod.shift != 0 }) {
+                    enqueueHeldPress(id: id, mods: mods, usage: usage)
+                } else {
+                    // A sticky one-shot shortcut has no physical modifier to release.
+                    enqueueQuickTap(mods: mods, usage: usage)
+                }
                 consumeOneShotModifiersAfterKey()
                 lastCharCommitTime = now
             } else {
-                // Normal typing: delegate to OPDKeyStrokeStateMachine (commits earlier overlapping touch via Rollover!)
+                // Confirm an overlapping character in the same order as the
+                // typing engine. Its HID usage remains down until that finger
+                // lifts instead of becoming a short pulse.
+                let chordKey = !primaryShift && usage != 0
+                if chordKey, !contacts.isEmpty {
+                    for (otherID, other) in contacts where other.heldHidUsage == 0 {
+                        if case .character(let prior, _, _, _, _, _, _, _) = other.spec.role, prior != usage {
+                            holdCharacter(id: otherID, now: now)
+                        }
+                    }
+                    stateMachine.shiftEngaged = isShiftPhysuallyHeld() || modifierTracker.state(for: OPDHidMod.shift) != .off
+                }
                 let actions = stateMachine.handleTouchDown(touchID: numID, point: pt, timestamp: now, keys: engineKeyRects, preResolvedKey: engineRect)
                 contacts[id] = contact
                 dispatchEngineActions(actions, now: now)
+                if chordKey && heldContactCount > 0 {
+                    if heldContactCount >= 2 {
+                        holdCharacter(id: id, now: now)
+                    } else {
+                        // A rolling second thumb can still slide to correct a
+                        // key, flick or long-press an accent if the first lifts.
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { [weak self] in
+                            guard let self, self.contacts[id]?.numericID == numID,
+                                  self.heldContactCount > 0 else { return }
+                            self.holdCharacter(id: id, now: CACurrentMediaTime())
+                        }
+                    }
+                }
 
                 let shiftNow = isShiftVisuallyEngaged()
                 let displayGlyph = shiftNow ? (shiftedLabel ?? label.uppercased()) : label
@@ -815,7 +1086,7 @@ final class OPDMultiTouchKeyView: NSView {
                 }
 
                 // Long-press variants (440 ms stationary hold) — ZERO Backspace hack!
-                if !variants.isEmpty {
+                if !variants.isEmpty && contacts[id]?.heldHidUsage == 0 {
                     let work = DispatchWorkItem { [weak self] in
                         guard let self, var c = self.contacts[id], !c.didFlick, !c.isCursorDrag else { return }
                         // Only open variants if not already rollover-committed
@@ -941,7 +1212,7 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private func handleContactMove(id: TouchContactID, to pt: NSPoint) {
-        guard var c = contacts[id] else { return }
+        guard var c = contacts[id], c.heldHidUsage == 0 else { return }
         let now = CACurrentMediaTime()
         c.currentPoint = pt
 
@@ -983,8 +1254,8 @@ final class OPDMultiTouchKeyView: NSView {
                 if cursorLastDir != usage { cursorLastDir = usage; dirChanged = true }
                 emitted += 1
             }
-            if dirChanged { needsDisplay = true }
             contacts[id] = c
+            if dirChanged { syncOverlayLayers() }
             return
         }
 
@@ -1041,7 +1312,7 @@ final class OPDMultiTouchKeyView: NSView {
                 }
                 if quickPathActive {
                     contacts[id] = c
-                    needsDisplay = true
+                    syncOverlayLayers()
                     return
                 }
             }
@@ -1066,7 +1337,9 @@ final class OPDMultiTouchKeyView: NSView {
         // 6. Delegate move to OPDKeyStrokeStateMachine (Key Flicks, Backspace swipe-delete, slide-correction)
         if case .backspace = c.spec.role {
             let actions = stateMachine.handleTouchMove(touchID: c.numericID, point: pt, timestamp: now, keys: engineKeyRects)
-            if !actions.isEmpty {
+            // A swipe behind a held Return is confirmed even if its HID
+            // report is deferred. Stop repeating as soon as it is recognized.
+            if stateMachine.activeTouches[c.numericID]?.didSwipeDelete == true {
                 c.longPressWork?.cancel()
                 c.longPressWork = nil
                 c.repeatTimer?.invalidate()
@@ -1074,7 +1347,6 @@ final class OPDMultiTouchKeyView: NSView {
                 c.didBulkSwipeDelete = true
                 contacts[id] = c
                 dispatchEngineActions(actions, now: now)
-                delegate?.keyboardViewDidBulkDelete()
                 return
             }
         } else if case .character = c.spec.role {
@@ -1127,10 +1399,11 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private func handleContactUp(id: TouchContactID, cancelled: Bool) {
+        if ignoredUntilLift.remove(id) != nil { return }
         if cursorSelectFingerID == id {
             cursorSelectFingerID = nil
             cursorSelectingText = false
-            needsDisplay = true
+            syncOverlayLayers()
             return
         }
 
@@ -1153,7 +1426,8 @@ final class OPDMultiTouchKeyView: NSView {
                     consumeOneShotModifiersAfterKey()
                     replaceTrailingPartialWord(charsToDelete: 0, with: finalWord)
                 }
-                needsDisplay = true
+                syncOverlayLayers()
+                syncHighlightLayers()
                 return
             }
         }
@@ -1172,8 +1446,7 @@ final class OPDMultiTouchKeyView: NSView {
             cursorStepsEmitted = 0
             quickTapQueue.removeAll { $0.isCursorStep }
             stateMachine.clearContext()
-            invalidateKeyplaneCache()
-            needsDisplay = true
+            syncAllLayersNow()
             return
         }
 
@@ -1216,8 +1489,19 @@ final class OPDMultiTouchKeyView: NSView {
         }
 
         var needFullRedraw = false
-        if cancelled {
+        if c.heldHidUsage != 0 {
+            // Active keys only need a release. A normal lift of an unsent
+            // hold becomes a tap in queue order. A cancelled one emits nothing.
             stateMachine.handleTouchCancel(touchID: c.numericID)
+            if cancelled && c.pendingHidPress {
+                quickTapQueue.removeAll { $0.holdToken == c.numericID }
+                stateMachine.clearContext()
+                if !isChineseActive { delegate?.keyboardViewDidUpdateTypedContext("") }
+            }
+            syncHeldHidState()
+        } else if cancelled {
+            let actions = stateMachine.handleTouchCancel(touchID: c.numericID)
+            dispatchEngineActions(actions, now: now)
             if c.heldModBit != 0 {
                 syncHeldHidState()
                 invalidateKeyplaneCache()
@@ -1266,7 +1550,36 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
-    private func dispatchEngineActions(_ actions: [OPDEngineAction], now: CFTimeInterval) {
+    // Reserve a slot even if an earlier shortcut is still pulsing.
+    private var heldContactCount: Int {
+        contacts.values.reduce(0) { $0 + ($1.heldHidUsage == 0 ? 0 : 1) }
+    }
+
+    private func canHold(_ usage: UInt8) -> Bool {
+        usage != 0 && heldContactCount < OPDHidStateComposer.capacity &&
+            !contacts.values.contains { $0.heldHidUsage == usage }
+    }
+
+    private func holdCharacter(id: TouchContactID, now: CFTimeInterval) {
+        guard let c = contacts[id], c.heldHidUsage == 0, !c.isShowingVariants,
+              case .character(let usage, false, _, _, _, _, _, _) = c.spec.role,
+              canHold(usage),
+              cellByID[c.keyID] != nil, stateMachine.activeTouches[c.numericID]?.key.id == c.keyID
+        else { return }
+        let actions = stateMachine.commitHeldCharacter(touchID: c.numericID, timestamp: now)
+        guard !actions.isEmpty else { return }
+        c.longPressWork?.cancel()
+        contacts[id]?.longPressWork = nil
+        if quickPathContactID == id {
+            quickPathContactID = nil
+            quickPathPoints.removeAll(keepingCapacity: true)
+            quickPathVisitedKeys.removeAll(keepingCapacity: true)
+        }
+        dispatchEngineActions(actions, now: now, holding: id)
+    }
+
+    private func dispatchEngineActions(_ actions: [OPDEngineAction], now: CFTimeInterval,
+                                       holding: TouchContactID? = nil) {
         guard !actions.isEmpty else { return }
         var contextDirty = false
         for act in actions {
@@ -1277,7 +1590,11 @@ final class OPDMultiTouchKeyView: NSView {
                 let outUsage = (isFlick ? flickUsage : nil) ?? usage
                 let needShift = isFlick ? flickShift : (primaryShift || uppercase || isShiftPhysuallyHeld())
                 let mods = (modifierTracker.stickyMask() & ~OPDHidMod.shift) | (needShift ? OPDHidMod.shift : 0)
-                enqueueQuickTap(mods: mods, usage: outUsage)
+                if let id = holding {
+                    enqueueHeldPress(id: id, mods: mods, usage: outUsage)
+                } else {
+                    enqueueQuickTap(mods: mods, usage: outUsage)
+                }
                 consumeOneShotModifiersAfterKey()
                 lastCharCommitTime = now
                 contextDirty = true
@@ -1346,33 +1663,25 @@ final class OPDMultiTouchKeyView: NSView {
         cursorLastDir = 0
         cursorStepsEmitted = 0
         soundEngine.play(.modifier)
-        invalidateKeyplaneCache()
-        needsDisplay = true
+        syncAllLayersNow()
     }
 
     // MARK: - Auto-Repeat
 
     private func scheduleBackspaceRepeat(for id: TouchContactID) {
+        guard let token = contacts[id]?.numericID else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.contacts[id] != nil else { return }
-            var wordTickToggle = false
+            guard let self, self.contacts[id]?.numericID == token else { return }
             let timer = Timer.scheduledTimer(withTimeInterval: 0.055, repeats: true) { [weak self] t in
                 Task { @MainActor [weak self] in
-                    guard let self, self.contacts[id] != nil else {
+                    guard let self, self.contacts[id]?.repeatTimer === t else {
                         t.invalidate()
                         return
                     }
                     let now = CACurrentMediaTime()
-                    let act = self.stateMachine.handleBackspaceRepeatTick(timestamp: now)
-                    if case .emitBackspace(let wordLevel) = act, wordLevel {
-                        wordTickToggle.toggle()
-                        if wordTickToggle {
-                            self.dispatchEngineActions([act], now: now)
-                            self.soundEngine.play(.delete)
-                        }
-                    } else {
-                        self.dispatchEngineActions([act], now: now)
-                    }
+                    guard let act = self.stateMachine.handleBackspaceRepeatTick(timestamp: now) else { return }
+                    self.dispatchEngineActions([act], now: now)
+                    if case .emitBackspace(wordLevel: true) = act { self.soundEngine.play(.delete) }
                 }
             }
             self.contacts[id]?.repeatTimer = timer
@@ -1382,11 +1691,12 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private func scheduleGenericRepeat(for id: TouchContactID, usage: UInt8) {
+        guard let token = contacts[id]?.numericID else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.contacts[id] != nil else { return }
+            guard let self, self.contacts[id]?.numericID == token else { return }
             let timer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] t in
                 Task { @MainActor [weak self] in
-                    guard let self, self.contacts[id] != nil else {
+                    guard let self, self.contacts[id]?.repeatTimer === t else {
                         t.invalidate()
                         return
                     }
@@ -1437,61 +1747,88 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
-    private func syncHeldHidState() {
-        var heldMods: UInt8 = 0
-        var heldKeys: [UInt8] = []
-        for (_, c) in contacts {
-            heldMods |= c.heldModBit
-            if c.heldHidUsage != 0 && !heldKeys.contains(c.heldHidUsage) {
-                heldKeys.append(c.heldHidUsage)
-            }
+    private func syncHeldHidState(pressMods: UInt8 = 0) {
+        // Touch identities are stable, dictionary enumeration order is not.
+        let ordered = contacts.values.filter { !$0.pendingHidPress }.sorted { $0.numericID < $1.numericID }
+        let heldMods = ordered.reduce(UInt8(0)) { $0 | $1.heldModBit }
+        hidComposer.setHeld(mods: heldMods, keys: ordered.map(\.heldHidUsage))
+        if pressMods & ~heldMods != 0 {
+            // A one-shot Shift applies only to this key-down. Do not latch
+            // it across the remainder of the chord.
+            hidComposer.beginPulse(mods: pressMods, usage: 0)
+            emitComposedReport()
+            hidComposer.endPulse()
         }
-        hidComposer.setHeld(mods: heldMods, keys: heldKeys)
         emitComposedReport()
+        if !quickTapDraining && !quickTapQueue.isEmpty { drainNextQuickTap() }
     }
 
     private func emitComposedReport() {
         let rep = hidComposer.effectiveReport()
         guard rep != lastSentReport else { return }
-        lastSentReport = rep
         if rep.mods == 0 && rep.keys.isEmpty {
             _ = bridge?.clearAllKeys()
+            lastSentReport = .empty
             stopHeartbeat()
         } else {
-            rep.keys.withUnsafeBufferPointer { ptr in
-                _ = bridge?.sendKeyStateMods(rep.mods, keys: ptr.baseAddress, count: UInt32(ptr.count))
+            let accepted = rep.keys.withUnsafeBufferPointer { ptr in
+                bridge?.sendKeyStateMods(rep.mods, keys: ptr.baseAddress, count: UInt32(ptr.count)) == true
             }
+            if accepted { lastSentReport = rep }
             ensureHeartbeatRunning()
         }
     }
 
-    private func enqueueQuickTap(mods: UInt8, usage: UInt8, isCursorStep: Bool = false, completion: (() -> Void)? = nil) {
+    private func enqueueHeldPress(id: TouchContactID, mods: UInt8, usage: UInt8) {
+        guard let token = contacts[id]?.numericID else { return }
+        contacts[id]?.heldHidUsage = usage
+        contacts[id]?.pendingHidPress = true
+        enqueueQuickTap(mods: mods, usage: usage, holdToken: token)
+    }
+
+    private func enqueueQuickTap(mods: UInt8, usage: UInt8, isCursorStep: Bool = false,
+                                 holdToken: Int? = nil, completion: (() -> Void)? = nil) {
+        guard !inputSuspended else { return }
         if isCursorStep {
             let pendingCursor = quickTapQueue.filter { $0.isCursorStep }.count
             if pendingCursor >= 3, let firstIdx = quickTapQueue.firstIndex(where: { $0.isCursorStep }) {
                 quickTapQueue.remove(at: firstIdx)
             }
         }
-        quickTapQueue.append(QueuedTap(mods: mods, usage: usage, isCursorStep: isCursorStep, completion: completion))
+        quickTapQueue.append(QueuedTap(mods: mods, usage: usage, isCursorStep: isCursorStep,
+                                      holdToken: holdToken, completion: completion))
         if !quickTapDraining {
             drainNextQuickTap()
         }
     }
 
     private func drainNextQuickTap() {
-        guard !quickTapQueue.isEmpty else {
-            quickTapDraining = false
+        // A pulse cannot displace a held key or share its usage. Resume
+        // on release. Drain adjacent holds without artificial inter-key delays.
+        quickTapDraining = true
+        while let first = quickTapQueue.first, hidComposer.canPulse(first.usage) {
+            let next = quickTapQueue.removeFirst()
+            if let token = next.holdToken,
+               let id = contacts.first(where: { $0.value.numericID == token })?.key {
+                contacts[id]?.pendingHidPress = false
+                syncHeldHidState(pressMods: next.mods)
+                continue
+            }
+            startPulse(next)
             return
         }
-        quickTapDraining = true
-        let next = quickTapQueue.removeFirst()
+        quickTapDraining = false
+    }
+
+    private func startPulse(_ next: QueuedTap) {
+        let generation = inputGeneration
         hidComposer.beginPulse(mods: next.mods, usage: next.usage)
         emitComposedReport()
 
         let holdDelay = next.isCursorStep ? 0.005 : 0.006
         let gapDelay  = next.isCursorStep ? 0.004 : 0.004
         DispatchQueue.main.asyncAfter(deadline: .now() + holdDelay) { [weak self] in
-            guard let self else { return }
+            guard let self, self.inputGeneration == generation else { return }
             self.hidComposer.endPulse()
             self.emitComposedReport()
             next.completion?()
@@ -1499,7 +1836,8 @@ final class OPDMultiTouchKeyView: NSView {
                 self.quickTapDraining = false
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + gapDelay) { [weak self] in
-                    self?.drainNextQuickTap()
+                    guard let self, self.inputGeneration == generation else { return }
+                    self.drainNextQuickTap()
                 }
             }
         }
@@ -1507,19 +1845,22 @@ final class OPDMultiTouchKeyView: NSView {
 
     private func ensureHeartbeatRunning() {
         guard watchdogHeartbeatTimer == nil else { return }
-        watchdogHeartbeatTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let rep = self.hidComposer.effectiveReport()
                 if rep.mods == 0 && rep.keys.isEmpty {
                     self.stopHeartbeat()
                 } else {
-                    rep.keys.withUnsafeBufferPointer { ptr in
-                        _ = self.bridge?.sendKeyStateMods(rep.mods, keys: ptr.baseAddress, count: UInt32(ptr.count))
+                    let accepted = rep.keys.withUnsafeBufferPointer { ptr in
+                        self.bridge?.sendKeyStateMods(rep.mods, keys: ptr.baseAddress, count: UInt32(ptr.count)) == true
                     }
+                    if accepted { self.lastSentReport = rep }
                 }
             }
         }
+        watchdogHeartbeatTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func stopHeartbeat() {
@@ -1531,14 +1872,18 @@ final class OPDMultiTouchKeyView: NSView {
 
     private func invalidateKeyRect(_ rect: NSRect) {
         _ = rect
-        needsDisplay = true
+        syncHighlightLayers()
     }
 
     private func scheduleVisualHoldCleanup() {
         let now = CACurrentMediaTime()
+        var expiredAny = false
         for (kid, exp) in visualHoldUntil where exp <= now {
             visualHoldUntil.removeValue(forKey: kid)
-            if let r = visualHoldFrames.removeValue(forKey: kid) { invalidateKeyRect(r) }
+            if visualHoldFrames.removeValue(forKey: kid) != nil { expiredAny = true }
+        }
+        if expiredAny {
+            syncHighlightLayers()
         }
         visualHoldCleanupWork?.cancel()
         visualHoldCleanupWork = nil
@@ -1575,67 +1920,239 @@ final class OPDMultiTouchKeyView: NSView {
         return win.convertToScreen(convert(rect, to: nil))
     }
 
-    // MARK: - Drawing (Pre-Cached Keyplane + Incremental Pressed Overlay)
+    // MARK: - Pure CALayer Rendering (Static Keyplane Layer + Pooled Highlight Layers)
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.setAllowsAntialiasing(true)
-        ctx.setShouldAntialias(true)
-        ctx.setShouldSmoothFonts(true)
+    override func updateLayer() {
+        syncStaticKeyplaneLayer()
+        syncHighlightLayers()
+        syncOverlayLayers()
+    }
 
+    /// Force-sync static keyplane & highlight layers synchronously (useful for tests/offscreen capture).
+    func syncAllLayersNow() {
+        syncStaticKeyplaneLayer()
+        syncHighlightLayers()
+        syncOverlayLayers()
+    }
+
+    private func syncStaticKeyplaneLayer() {
+        ensureSublayersAttached()
+        guard bounds.width > 4, bounds.height > 4 else { return }
+        let shiftEngaged = isShiftVisuallyEngaged()
+        let cmdEngaged = isCmdVisuallyEngaged()
+        let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
+        guard let baseImg = ensureStaticKeyplaneCache(shiftEngaged: shiftEngaged, cmdEngaged: cmdEngaged) else { return }
+        keyplaneLayer.frame = bounds
+        keyplaneLayer.contentsScale = scale
+        if (keyplaneLayer.contents as AnyObject?) !== (baseImg as AnyObject) {
+            keyplaneLayer.contents = baseImg
+        }
+    }
+
+    private func syncHighlightLayers() {
+        ensureSublayersAttached()
         let now = CACurrentMediaTime()
         var pressedIDs = Set<String>()
         var flickedIDs = Set<String>()
         var chordTargets = Set<String>()
-        for (_, c) in contacts {
-            pressedIDs.insert(c.keyID)
-            if c.didFlick || c.isPreviewingFlick { flickedIDs.insert(c.keyID) }
-            if let tid = c.chordSlideTargetID { chordTargets.insert(tid) }
+        if !cursorTrackpadActive {
+            for (_, c) in contacts {
+                pressedIDs.insert(c.keyID)
+                if c.didFlick || c.isPreviewingFlick { flickedIDs.insert(c.keyID) }
+                if let tid = c.chordSlideTargetID { chordTargets.insert(tid) }
+            }
+            for (kid, exp) in visualHoldUntil where exp > now {
+                pressedIDs.insert(kid)
+            }
         }
-        for (kid, exp) in visualHoldUntil where exp > now {
-            pressedIDs.insert(kid)
+        if pressedIDs.isEmpty && flickedIDs.isEmpty && chordTargets.isEmpty {
+            if activeHighlightCount == 0 { return }
+            for i in 0..<activeHighlightCount {
+                highlightLayers[i].isHidden = true
+            }
+            activeHighlightCount = 0
+            highlightLayerUpdateCount &+= 1
+            return
         }
+
         let shiftEngaged = isShiftVisuallyEngaged()
         let cmdEngaged = isCmdVisuallyEngaged()
+        let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
 
-        // Render directly into the view context (avoids offscreen RGBA CGImage swizzle
-        // and partial-rect .clear blend mode tile striping on Adreno Metal).
-        for cell in cells {
-            drawKeyCell(
-                cell,
-                isPressed: !cursorTrackpadActive && pressedIDs.contains(cell.spec.id),
-                isFlicking: !cursorTrackpadActive && flickedIDs.contains(cell.spec.id),
-                isChordTarget: !cursorTrackpadActive && chordTargets.contains(cell.spec.id),
+        var unionIDs = pressedIDs
+        unionIDs.formUnion(flickedIDs)
+        unionIDs.formUnion(chordTargets)
+
+        var slot = 0
+        for kid in unionIDs {
+            guard slot < highlightLayers.count, let cell = cellByID[kid] else { continue }
+            let isP = pressedIDs.contains(kid)
+            let isF = flickedIDs.contains(kid)
+            let isCT = chordTargets.contains(kid)
+            guard let img = cachedPressedKeyImage(
+                for: cell,
+                isPressed: isP,
+                isFlicking: isF,
+                isChordTarget: isCT,
                 shiftEngaged: shiftEngaged,
                 cmdEngaged: cmdEngaged,
-                in: ctx
-            )
+                scale: scale
+            ) else { continue }
+            let hl = highlightLayers[slot]
+            hl.frame = cell.frame
+            hl.contentsScale = scale
+            if (hl.contents as AnyObject?) !== (img as AnyObject) {
+                hl.contents = img
+            }
+            if hl.isHidden { hl.isHidden = false }
+            slot += 1
         }
-        drawGrabberIfNeeded()
+        if slot < activeHighlightCount {
+            for i in slot..<activeHighlightCount {
+                highlightLayers[i].isHidden = true
+            }
+        }
+        activeHighlightCount = slot
+        highlightLayerUpdateCount &+= 1
+    }
 
-        if cursorTrackpadActive {
-            drawCursorTrackpadHUD(in: ctx)
+    private func syncOverlayLayers() {
+        ensureSublayersAttached()
+        let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
+
+        if cursorTrackpadActive, bounds.width > 40, bounds.height > 40 {
+            let pillW: CGFloat = isCompactFloating ? 210 : 254
+            let pillH: CGFloat = isCompactFloating ? 40 : 46
+            let pr = NSRect(x: round((bounds.width - pillW) * 0.5), y: round((bounds.height - pillH) * 0.48), width: pillW, height: pillH)
+            cursorHudLayer.frame = pr
+            cursorHudLayer.contentsScale = scale
+            let hudImg = cachedCursorHudImage(size: pr.size, scale: scale)
+            if (cursorHudLayer.contents as AnyObject?) !== (hudImg as AnyObject?) {
+                cursorHudLayer.contents = hudImg
+            }
+            if cursorHudLayer.isHidden { cursorHudLayer.isHidden = false }
+        } else if !cursorHudLayer.isHidden {
+            cursorHudLayer.isHidden = true
         }
 
         if quickPathActive && quickPathPoints.count >= 2 {
-            ctx.saveGState()
-            let trail = NSBezierPath()
-            trail.lineCapStyle = .round
-            trail.lineJoinStyle = .round
-            trail.lineWidth = 6.0
-            trail.move(to: quickPathPoints[0])
-            for pt in quickPathPoints.dropFirst() { trail.line(to: pt) }
-            NSColor(srgbRed: 0.04, green: 0.48, blue: 0.96, alpha: 0.65).setStroke()
-            trail.stroke()
-            ctx.restoreGState()
+            let cgPath = CGMutablePath()
+            cgPath.move(to: quickPathPoints[0])
+            for pt in quickPathPoints.dropFirst() {
+                cgPath.addLine(to: pt)
+            }
+            quickPathLayer.frame = bounds
+            quickPathLayer.path = cgPath
+            quickPathLayer.isHidden = false
+            quickPathLayerUpdateCount &+= 1
+        } else if !quickPathLayer.isHidden {
+            quickPathLayer.isHidden = true
+            quickPathLayer.path = nil
         }
     }
 
-    private func drawCursorTrackpadHUD(in ctx: CGContext) {
-        let pillW: CGFloat = isCompactFloating ? 210 : 254
-        let pillH: CGFloat = isCompactFloating ? 40 : 46
-        let pr = NSRect(x: round((bounds.width - pillW) * 0.5), y: round((bounds.height - pillH) * 0.48), width: pillW, height: pillH)
-        let path = NSBezierPath(roundedRect: pr, xRadius: pillH * 0.5, yRadius: pillH * 0.5)
+    private func cachedPressedKeyImage(
+        for cell: OPDKeyCell,
+        isPressed: Bool,
+        isFlicking: Bool,
+        isChordTarget: Bool,
+        shiftEngaged: Bool,
+        cmdEngaged: Bool,
+        scale: CGFloat
+    ) -> CGImage? {
+        let key = "\(cell.spec.id)|\(isPressed ? 1 : 0)|\(isFlicking ? 1 : 0)|\(isChordTarget ? 1 : 0)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(Int((scale * 10).rounded()))"
+        if let hit = pressedKeyImageCache[key] { return hit }
+        let w = cell.frame.width
+        let h = cell.frame.height
+        guard w > 1, h > 1 else { return nil }
+        let pxW = max(1, Int(round(w * scale)))
+        let pxH = max(1, Int(round(h * scale)))
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: pxW,
+                height: pxH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: cs,
+                bitmapInfo: Self.nativeBgraBitmapInfo
+              ) else { return nil }
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: 0, y: h)
+        ctx.scaleBy(x: 1.0, y: -1.0)
+        ctx.translateBy(x: -cell.frame.minX, y: -cell.frame.minY)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.setShouldSmoothFonts(true)
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        drawKeyCell(
+            cell,
+            isPressed: isPressed,
+            isFlicking: isFlicking,
+            isChordTarget: isChordTarget,
+            shiftEngaged: shiftEngaged,
+            cmdEngaged: cmdEngaged,
+            forOverlay: true,
+            in: ctx
+        )
+        NSGraphicsContext.restoreGraphicsState()
+
+        guard let img = ctx.makeImage() else { return nil }
+        if pressedKeyImageCache.count >= 128 {
+            pressedKeyImageCache.removeAll(keepingCapacity: true)
+        }
+        pressedKeyImageCache[key] = img
+        return img
+    }
+
+    private func cachedCursorHudImage(size: NSSize, scale: CGFloat) -> CGImage? {
+        let key = "\(cursorLastDir)|\(cursorSelectingText ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(Int(round(size.width)))x\(Int(round(size.height)))@\(Int((scale * 10).rounded()))"
+        if let hit = cursorHudImageCache[key] { return hit }
+        cursorHudCacheMissCount &+= 1
+        guard let img = renderCursorHudImage(size: size, scale: scale) else { return nil }
+        if cursorHudImageCache.count >= 24 {
+            cursorHudImageCache.removeAll(keepingCapacity: true)
+        }
+        cursorHudImageCache[key] = img
+        return img
+    }
+
+    private func renderCursorHudImage(size: NSSize, scale: CGFloat) -> CGImage? {
+        let pxW = max(1, Int(round(size.width * scale)))
+        let pxH = max(1, Int(round(size.height * scale)))
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: pxW,
+                height: pxH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: cs,
+                bitmapInfo: Self.nativeBgraBitmapInfo
+              ) else { return nil }
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: 0, y: size.height)
+        ctx.scaleBy(x: 1.0, y: -1.0)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.setShouldSmoothFonts(true)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        drawCursorTrackpadHUD(in: NSRect(origin: .zero, size: size), ctx: ctx)
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        // Not invoked when wantsUpdateLayer == true; kept only as a fallback for legacy callers.
+        fullViewDrawCount &+= 1
+        syncAllLayersNow()
+    }
+
+    private func drawCursorTrackpadHUD(in pr: NSRect, ctx: CGContext) {
+        let path = NSBezierPath(roundedRect: pr, xRadius: pr.height * 0.5, yRadius: pr.height * 0.5)
         let pal = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: isCompactFloating)
         nsColor(pal.accentKeyBg).setFill()
         path.fill()
@@ -1663,11 +2180,15 @@ final class OPDMultiTouchKeyView: NSView {
         isChordTarget: Bool,
         shiftEngaged: Bool,
         cmdEngaged: Bool,
+        forOverlay: Bool = false,
         in ctx: CGContext
     ) {
         if case .spacer = cell.spec.role { return }
         let pal = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: isCompactFloating)
-        let r = isPressed ? cell.frame.offsetBy(dx: 0, dy: 0.75) : cell.frame
+        // Overlay highlight layer stays flush with cell.frame (cleanly covering the unpressed keycap)
+        // and shifts glyph/content down +0.75 pt for tactile press depth without exposing top seams.
+        let r = (isPressed && !forOverlay) ? cell.frame.offsetBy(dx: 0, dy: 0.75) : cell.frame
+        let contentOffsetY: CGFloat = (isPressed && forOverlay) ? 0.75 : 0.0
         let corner: CGFloat = isCompactFloating ? 7.0 : 9.0
         let dimAll = cursorTrackpadActive
 
@@ -1698,19 +2219,24 @@ final class OPDMultiTouchKeyView: NSView {
             fgColor = nsColor(pal.accentFg)
             secColor = nsColor(pal.accentFg).withAlphaComponent(0.85)
         } else {
+            let rawBg: OPDRGBA
             switch cell.spec.style {
             case .standard, .spacebar:
-                bgColor = nsColor(isPressed ? pal.standardKeyPressedBg : pal.standardKeyBg)
+                rawBg = isPressed ? pal.standardKeyPressedBg : pal.standardKeyBg
             case .function, .shortcut:
-                bgColor = nsColor(isPressed ? pal.functionKeyPressedBg : pal.functionKeyBg)
+                rawBg = isPressed ? pal.functionKeyPressedBg : pal.functionKeyBg
             case .accent:
-                bgColor = nsColor(pal.accentKeyBg)
+                rawBg = pal.accentKeyBg
             }
+            // Overlay highlight fills opaquely so the unpressed keycap underneath never double-blends
+            bgColor = forOverlay
+                ? NSColor(srgbRed: rawBg.r, green: rawBg.g, blue: rawBg.b, alpha: 1.0)
+                : nsColor(rawBg)
             fgColor = nsColor(pal.primaryFg)
             secColor = nsColor(pal.secondaryFg)
         }
 
-        if !dimAll && !isPressed {
+        if !dimAll && !isPressed && !forOverlay {
             let shadowRect = NSRect(x: r.minX, y: r.minY + 1.15, width: r.width, height: r.height)
             (isDarkAppearance ? NSColor.black.withAlphaComponent(0.42) : NSColor.black.withAlphaComponent(0.20)).setFill()
             NSBezierPath(roundedRect: shadowRect, xRadius: corner, yRadius: corner).fill()
@@ -1727,16 +2253,18 @@ final class OPDMultiTouchKeyView: NSView {
         path.lineWidth = isPressed ? 1.0 : 0.6
         path.stroke()
 
+        let gr = contentOffsetY == 0 ? r : r.offsetBy(dx: 0, dy: contentOffsetY)
+
         if dimAll { return }
 
         if modState == .locked {
-            let ul = NSRect(x: r.midX - 8, y: r.maxY - 5, width: 16, height: 2.0)
+            let ul = NSRect(x: gr.midX - 8, y: gr.maxY - 5, width: 16, height: 2.0)
             NSColor.white.setFill()
             NSBezierPath(roundedRect: ul, xRadius: 1, yRadius: 1).fill()
         }
 
         if case .capsLock = cell.spec.role {
-            let dot = NSRect(x: r.minX + 6, y: r.minY + 6, width: 5, height: 5)
+            let dot = NSRect(x: gr.minX + 6, y: gr.minY + 6, width: 5, height: 5)
             (isCapsLockOn ? NSColor.white : secColor.withAlphaComponent(0.45)).setFill()
             NSBezierPath(ovalIn: dot).fill()
         }
@@ -1747,14 +2275,14 @@ final class OPDMultiTouchKeyView: NSView {
             if isFlicking, let fl = flickLabel, !fl.isEmpty {
                 // HI spec: when flick reaches threshold, primary shifts up & fades, secondary centers & enlarges!
                 let upFont = NSFont.systemFont(ofSize: isCompactFloating ? 11 : 12.5, weight: .regular)
-                drawCenteredText(mainText, in: NSRect(x: r.minX, y: r.minY + 2, width: r.width, height: 14), font: upFont, color: secColor.withAlphaComponent(0.45))
+                drawCenteredText(mainText, in: NSRect(x: gr.minX, y: gr.minY + 2, width: gr.width, height: 14), font: upFont, color: secColor.withAlphaComponent(0.45))
                 let bigFont = NSFont.systemFont(ofSize: isCompactFloating ? 19 : 22, weight: .semibold)
-                drawCenteredText(fl, in: r.offsetBy(dx: 0, dy: 5), font: bigFont, color: isActiveAccent ? .white : nsColor(pal.accentKeyBg))
+                drawCenteredText(fl, in: gr.offsetBy(dx: 0, dy: 5), font: bigFont, color: isActiveAccent ? .white : nsColor(pal.accentKeyBg))
             } else {
                 let mainSize: CGFloat = isCompactFloating ? 16.5 : 20
                 let mainFont = NSFont.systemFont(ofSize: mainSize, weight: isPressed ? .medium : .regular)
                 let mainOffsetY: CGFloat = (flickLabel != nil && !isCompactFloating) ? 3.5 : 0
-                drawCenteredText(mainText, in: r.offsetBy(dx: 0, dy: mainOffsetY), font: mainFont, color: fgColor)
+                drawCenteredText(mainText, in: gr.offsetBy(dx: 0, dy: mainOffsetY), font: mainFont, color: fgColor)
 
                 if cmdEngaged, let hint = OPDModifierTracker.cmdShortcutHints[label.lowercased()], !isCompactFloating {
                     // Subtle corner shortcut hint when Cmd is engaged (C/V/X/Z/A/S)
@@ -1762,46 +2290,46 @@ final class OPDMultiTouchKeyView: NSView {
                     let hColor = nsColor(pal.accentKeyBg)
                     let attr: [NSAttributedString.Key: Any] = [.font: hFont, .foregroundColor: hColor]
                     let sz = (hint as NSString).size(withAttributes: attr)
-                    (hint as NSString).draw(at: NSPoint(x: r.maxX - sz.width - 4.5, y: r.minY + 2.5), withAttributes: attr)
+                    (hint as NSString).draw(at: NSPoint(x: gr.maxX - sz.width - 4.5, y: gr.minY + 2.5), withAttributes: attr)
                 } else if let fl = flickLabel, !fl.isEmpty {
                     let flFont = NSFont.systemFont(ofSize: isCompactFloating ? 9.5 : 10.5, weight: .medium)
                     let attr: [NSAttributedString.Key: Any] = [.font: flFont, .foregroundColor: secColor]
                     let sz = (fl as NSString).size(withAttributes: attr)
-                    (fl as NSString).draw(at: NSPoint(x: r.maxX - sz.width - (isCompactFloating ? 3.5 : 5.5), y: r.minY + (isCompactFloating ? 1.5 : 2.5)), withAttributes: attr)
+                    (fl as NSString).draw(at: NSPoint(x: gr.maxX - sz.width - (isCompactFloating ? 3.5 : 5.5), y: gr.minY + (isCompactFloating ? 1.5 : 2.5)), withAttributes: attr)
                 }
             }
 
         case .space:
             let font = NSFont.systemFont(ofSize: isCompactFloating ? 12 : 13.5, weight: .medium)
-            drawCenteredText(currentSourceName, in: r, font: font, color: secColor)
+            drawCenteredText(currentSourceName, in: gr, font: font, color: secColor)
 
         case .enter:
-            if let lbl = cell.spec.secondaryHint, !lbl.isEmpty, r.width >= 58 {
+            if let lbl = cell.spec.secondaryHint, !lbl.isEmpty, gr.width >= 58 {
                 let font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
-                drawCenteredText(lbl, in: r, font: font, color: fgColor)
+                drawCenteredText(lbl, in: gr, font: font, color: fgColor)
             } else if let sym = cell.spec.sfSymbol {
-                drawSFSymbol(sym, pointSize: 15.5, weight: .semibold, in: r, color: fgColor, ctx: ctx)
+                drawSFSymbol(sym, pointSize: 15.5, weight: .semibold, in: gr, color: fgColor, ctx: ctx)
             }
 
         case .layerSwitch(_, let label):
-            drawCenteredText(label, in: r, font: .systemFont(ofSize: isCompactFloating ? 12 : 13.5, weight: .medium), color: fgColor)
+            drawCenteredText(label, in: gr, font: .systemFont(ofSize: isCompactFloating ? 12 : 13.5, weight: .medium), color: fgColor)
 
         case .literalText(let text):
-            drawCenteredText(text, in: r, font: .systemFont(ofSize: 13.5, weight: .medium), color: fgColor)
+            drawCenteredText(text, in: gr, font: .systemFont(ofSize: 13.5, weight: .medium), color: fgColor)
 
         case .modifier(let bit, let sym, _):
             let filled = (bit == OPDHidMod.shift && (modState != .off || contacts.values.contains { $0.heldModBit == bit })) ? "shift.fill" : sym
-            drawSFSymbol(filled, pointSize: isCompactFloating ? 13.5 : 15.5, weight: .medium, in: r, color: fgColor, ctx: ctx)
+            drawSFSymbol(filled, pointSize: isCompactFloating ? 13.5 : 15.5, weight: .medium, in: gr, color: fgColor, ctx: ctx)
 
         case .capsLock:
-            drawSFSymbol(isCapsLockOn ? "capslock.fill" : "capslock", pointSize: 15, weight: .medium, in: r, color: fgColor, ctx: ctx)
+            drawSFSymbol(isCapsLockOn ? "capslock.fill" : "capslock", pointSize: 15, weight: .medium, in: gr, color: fgColor, ctx: ctx)
 
         case .backspace:
-            drawSFSymbol(isPressed ? "delete.left.fill" : "delete.left", pointSize: isCompactFloating ? 14.5 : 16.5, weight: .medium, in: r, color: fgColor, ctx: ctx)
+            drawSFSymbol(isPressed ? "delete.left.fill" : "delete.left", pointSize: isCompactFloating ? 14.5 : 16.5, weight: .medium, in: gr, color: fgColor, ctx: ctx)
 
         default:
             if let sym = cell.spec.sfSymbol {
-                drawSFSymbol(sym, pointSize: isCompactFloating ? 14 : 15.5, weight: .medium, in: r, color: fgColor, ctx: ctx)
+                drawSFSymbol(sym, pointSize: isCompactFloating ? 14 : 15.5, weight: .medium, in: gr, color: fgColor, ctx: ctx)
             }
         }
     }

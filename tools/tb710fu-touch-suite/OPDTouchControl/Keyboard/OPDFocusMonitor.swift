@@ -11,36 +11,6 @@ import Carbon
 import Foundation
 import QuartzCore
 
-enum OPDInputContextKind: Int, Equatable, Sendable {
-    case normal = 0
-    case url = 1
-    case email = 2
-    case search = 3
-    case password = 4
-    case terminal = 5
-    case messaging = 6
-
-    var returnKeyLabel: String {
-        switch self {
-        case .url:       return "前往"
-        case .search:    return "搜索"
-        case .messaging: return "发送"
-        case .password, .email: return "完成"
-        case .terminal, .normal: return "换行"
-        }
-    }
-
-    var returnKeySymbol: String {
-        switch self {
-        case .url:       return "arrow.right"
-        case .search:    return "magnifyingglass"
-        case .messaging: return "paperplane.fill"
-        case .password, .email: return "checkmark"
-        case .terminal, .normal: return "return"
-        }
-    }
-}
-
 @available(macOS 26.0, *)
 struct OPDFocusPerfContext {
     let trigger: String
@@ -290,7 +260,10 @@ final class OPDFocusMonitor {
             let ended = ev.touches(matching: .ended, in: nil)
             let loc = NSEvent.mouseLocation
             let tNow = CACurrentMediaTime()
-            if !began.isEmpty && ev.touches(matching: .touching, in: nil).count == 1 {
+            if !ev.touches(matching: .cancelled, in: nil).isEmpty ||
+               (!began.isEmpty && ev.touches(matching: .touching, in: nil).count > 1) {
+                Task { @MainActor [weak self] in self?.cancelTouchTap() }
+            } else if !began.isEmpty && ev.touches(matching: .touching, in: nil).count == 1 {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if self.debugLogging {
@@ -312,14 +285,17 @@ final class OPDFocusMonitor {
             }
         }
 
-        // 1c) Zero-TCC kernel TouchScreen HID edge observer (0x27c6:0x9966): in macOS 27
+        // 1c) Kernel touchscreen HID edge observer (0x17ef:0x0001): in macOS 27
         //     kModeTouch, global NSEvent monitors do NOT receive direct-touch events consumed
         //     by other apps/sheets. Observing 0->1 / 1->0 transitions straight from our driver
         //     guarantees reliable double-tap summoning across ALL apps (0 CPU while dragging).
+        bridge?.onTouchScreenCancel = { [weak self] in
+            Task { @MainActor [weak self] in self?.cancelTouchTap() }
+        }
         bridge?.onTouchScreenEdge = { [weak self] isDown, normX, normY in
             Task { @MainActor [weak self] in
-                guard let self, let scr = (NSScreen.screens.first ?? NSScreen.main)?.frame else { return }
-                let loc = NSPoint(x: normX * scr.width, y: scr.height - normY * scr.height)
+                guard let self, let scr = opdBuiltinNSScreen()?.frame else { return }
+                let loc = opdTouchPosition(x: normX, y: normY, screen: scr)
                 let tNow = CACurrentMediaTime()
                 if isDown {
                     if self.debugLogging {
@@ -406,6 +382,7 @@ final class OPDFocusMonitor {
             directTouchMonitor = nil
         }
         bridge?.onTouchScreenEdge = nil
+        bridge?.onTouchScreenCancel = nil
         doubleTapDetector.reset()
         pendingDoubleTapUpCheck = false
     }
@@ -676,6 +653,18 @@ final class OPDFocusMonitor {
 
         guard !isLocal, kbd.autoPopupEnabled, !kbd.isVisible else { return }
         scheduleEarlyMouseDownCheck(at: loc)
+    }
+
+    private func cancelTouchTap() {
+        doubleTapDetector.reset()
+        pendingDoubleTapUpCheck = false
+        lastTapScreenLoc = nil
+        doubleTapGeneration &+= 1
+        cancelDoubleTapBurst()
+        mouseDownCheckWork?.cancel()
+        mouseDownCheckWork = nil
+        tapFollowupWork?.cancel()
+        tapFollowupWork = nil
     }
 
     private func cancelDoubleTapBurst() {
@@ -1320,8 +1309,9 @@ final class OPDFocusMonitor {
     /// `focusedFrame.minY >= keyboardFrame.maxY + 16pt` without stealing focus.
     func applyDockedWindowAvoidance(keyboardFrameAppKit: CGRect, focusedFrameAppKit: CGRect) {
         guard AXIsProcessTrusted(), let elem = lastFocusedElement,
-              let scr = NSScreen.screens.first ?? NSScreen.main else { return }
-        let primaryMaxY = scr.frame.maxY
+              let scr = opdBuiltinNSScreen(),
+              scr.frame.intersects(focusedFrameAppKit) else { return }
+        let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? scr.frame.maxY
         let visibleAppKit = scr.visibleFrame
         let pid = activePID
         axQueue.async { [weak self] in
@@ -1345,6 +1335,9 @@ final class OPDFocusMonitor {
             guard let curQuartz = Self.copyRectAttrStatic(winEl) else { return }
             let curAppKit = opdQuartzToAppKitRect(curQuartz, primaryScreenMaxY: primaryMaxY)
 
+            guard opdShouldAdaptWindowOnBuiltinRotation(
+                windowFrameAppKit: curAppKit, builtinScreenFrame: visibleAppKit
+            ) else { return }
             guard let plan = OPDViewportAvoidancePlanner.planDockedAvoidance(
                 windowFrame: curAppKit,
                 focusedFrame: focusedFrameAppKit,

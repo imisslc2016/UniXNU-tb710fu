@@ -103,10 +103,10 @@ final class OPDRotationWindowAdapter {
     /// Fast, non-blocking snapshot called right before SLSSetDisplayRotation runs.
     func capturePreRotationSnapshot() {
         guard isEnabled, Self.isSessionInteractive() else { return }
-        let deg = Self.currentMainRotationDeg()
-        guard let scr = Self.primaryScreen() else { return }
+        let deg = Self.currentPanelRotationDeg()
+        guard let scr = Self.builtinScreen() else { return }
         let vf = scr.visibleFrame
-        let maxY = scr.frame.maxY
+        let maxY = NSScreen.screens.first?.frame.maxY ?? scr.frame.maxY
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         var wins: [WindowSnapshot] = []
         if frontPid > 0 {
@@ -126,8 +126,8 @@ final class OPDRotationWindowAdapter {
     }
 
     private func refreshBaseline() {
-        lastSettledDeg = Self.currentMainRotationDeg()
-        lastSettledVisible = Self.primaryScreen()?.visibleFrame ?? .zero
+        lastSettledDeg = Self.currentPanelRotationDeg()
+        lastSettledVisible = Self.builtinScreen()?.visibleFrame ?? .zero
     }
 
     private func handleScreenParametersChanged() {
@@ -147,15 +147,15 @@ final class OPDRotationWindowAdapter {
 
     private func onScreenParametersSettled() {
         debounceWork = nil
-        guard let scr = Self.primaryScreen() else {
+        guard let scr = Self.builtinScreen() else {
             pendingOldDeg = nil
             pendingOldVisible = nil
             preSnapshot = nil
             return
         }
-        let newDeg = Self.currentMainRotationDeg()
+        let newDeg = Self.currentPanelRotationDeg()
         let newVisible = scr.visibleFrame
-        let primaryMaxY = scr.frame.maxY
+        let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? scr.frame.maxY
 
         let oldDeg = pendingOldDeg ?? lastSettledDeg
         let oldVisible = pendingOldVisible ?? lastSettledVisible
@@ -220,13 +220,14 @@ final class OPDRotationWindowAdapter {
                   win.styleMask.contains(.resizable) else {
                 return
             }
-            let baseFrame: CGRect
-            if let snapshot, snapshot.frontPid == pid,
-               let matched = Self.matchSnapshotFrame(title: win.title, snapshots: snapshot.windows) {
-                baseFrame = matched
-            } else {
-                baseFrame = win.frame
-            }
+            let prior = snapshot?.frontPid == pid
+                ? Self.matchSnapshotFrame(title: win.title, snapshots: snapshot?.windows ?? [])
+                : nil
+            let baseFrame = prior ?? win.frame
+            guard opdShouldAdaptWindowOnBuiltinRotation(
+                windowFrameAppKit: baseFrame,
+                builtinScreenFrame: prior == nil ? newVisible : oldVisible
+            ) else { return }
             guard let target = opdComputeAdaptedWindowFrame(
                 current: baseFrame,
                 oldVisible: oldVisible,
@@ -282,13 +283,13 @@ final class OPDRotationWindowAdapter {
         }
 
         let liveAppKit = opdQuartzToAppKitRect(liveQuartz, primaryScreenMaxY: primaryMaxY)
-        let baseFrame: CGRect
-        if let matched = matchSnapshotFrame(title: title, snapshots: snapWindows) {
-            baseFrame = matched
-        } else {
-            baseFrame = liveAppKit
-        }
+        let prior = matchSnapshotFrame(title: title, snapshots: snapWindows)
+        let baseFrame = prior ?? liveAppKit
 
+        guard opdShouldAdaptWindowOnBuiltinRotation(
+            windowFrameAppKit: baseFrame,
+            builtinScreenFrame: prior == nil ? newVisible : oldVisible
+        ) else { return }
         guard let targetAppKit = opdComputeAdaptedWindowFrame(
             current: baseFrame,
             oldVisible: oldVisible,
@@ -392,12 +393,15 @@ final class OPDRotationWindowAdapter {
     }
 
     private nonisolated static func matchSnapshotFrame(title: String, snapshots: [WindowSnapshot]) -> CGRect? {
-        guard !snapshots.isEmpty else { return nil }
-        if !title.isEmpty, let exact = snapshots.first(where: { $0.name == title }) {
-            return exact.frameAppKit
+        // WindowServer may redact titles. The largest snapshot could then
+        // belong to another document on the external display. Use live AX
+        // coordinates when there is no unique window to match.
+        if snapshots.count == 1, let only = snapshots.first {
+            return title.isEmpty || only.name.isEmpty || title == only.name ? only.frameAppKit : nil
         }
-        // Fallback to the largest standard-layer window (skips tiny browser bubbles like "Restore pages?").
-        return snapshots.max(by: { ($0.frameAppKit.width * $0.frameAppKit.height) < ($1.frameAppKit.width * $1.frameAppKit.height) })?.frameAppKit
+        guard !title.isEmpty else { return nil }
+        let matches = snapshots.filter { $0.name == title }
+        return matches.count == 1 ? matches.first?.frameAppKit : nil
     }
 
     private static func snapshotWindowsForPid(_ pid: pid_t, primaryScreenMaxY: CGFloat) -> [WindowSnapshot] {
@@ -419,12 +423,13 @@ final class OPDRotationWindowAdapter {
         return out
     }
 
-    private static func primaryScreen() -> NSScreen? {
-        NSScreen.screens.first ?? NSScreen.main
+    private static func builtinScreen() -> NSScreen? {
+        opdBuiltinNSScreen()
     }
 
-    private static func currentMainRotationDeg() -> Int {
-        opdNormalizeRotationDeg(Int(CGDisplayRotation(CGMainDisplayID()).rounded()))
+    private static func currentPanelRotationDeg() -> Int {
+        let panel = OPDPanelDisplayID()
+        return panel == kCGNullDirectDisplay ? 0 : opdNormalizeRotationDeg(Int(CGDisplayRotation(panel).rounded()))
     }
 
     private static func isSessionInteractive() -> Bool {

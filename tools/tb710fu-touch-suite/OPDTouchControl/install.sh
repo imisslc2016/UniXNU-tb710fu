@@ -8,8 +8,9 @@ user_id="$(id -u)"
 domain="gui/$user_id"
 label=org.unixnu.opd-touch-ui
 agents="$HOME/Library/LaunchAgents"
-app=/Applications/OPDTouchControl.app
-legacy=/Applications/TB710FUControls.app
+apps=/Applications
+app="$apps/OPDTouchControl.app"
+legacy="$apps/TB710FUControls.app"
 widget=Contents/PlugIns/OPDTouchControlWidget.appex
 registration=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 helper=/usr/local/bin/tb710fu-autorotate
@@ -22,39 +23,74 @@ check_id "$source_app/$widget" org.unixnu.OPDTouchControl.Widget
 codesign --verify --deep --strict "$source_app"
 [[ ! -e "$app" ]] || check_id "$app" org.unixnu.OPDTouchControl
 [[ ! -e "$legacy" ]] || check_id "$legacy" com.tb710fu.controls
-[[ -w /Applications && ! -L "$app" && ! -L "$legacy" ]]
+[[ -w "$apps" && ! -L "$app" && ! -L "$legacy" ]]
 [[ ! -e "/Library/LaunchAgents/$label.plist" ]] || { echo "System agent already owns $label" >&2; exit 1; }
 mkdir -p "$agents" "$HOME/Library/Application Support/OPDTouchControl"
 backup="$(mktemp -d "$HOME/Library/Application Support/OPDTouchControl/previous.XXXXXXXX")"
 echo "Backup $backup"
-ditto "$source_app" "$backup/staged.app"
-codesign --verify --deep --strict "$backup/staged.app"
-plutil -lint "$here/$label.plist"
-if [[ -f "$agents/$label.plist" ]]; then cp -p "$agents/$label.plist" "$backup/$label.plist"; fi
+# Launch Services can discover an old .app even inside Application Support.
+# Keep only verified archives there. Stage on the same volume as the live app
+# so the rollback path never needs to decompress or re-sign a replacement.
+work="$(mktemp -d "$apps/.OPDTouchControl.XXXXXXXX")"
+staged="$work/OPDTouchControl.app"
+armed=0
+preserve=0
+archive() {
+    local original="$1" name="${1##*/}" out
+    out="$backup/${name%.app}.zip"
+    ditto -c -k --keepParent "$original" "$out.partial"
+    ditto -x -k "$out.partial" "$work/check"
+    diff -qr "$original" "$work/check/$name"
+    mv "$out.partial" "$out"
+}
 rollback() {
-    trap - ERR
-    set +e
     launchctl bootout "$domain/$label" 2>/dev/null || true
-    if [[ ! -d "$backup/staged.app" && -d "$app" ]]; then
-        pluginkit -r "$app/$widget"
-        mv "$app" "$backup/failed.app"
+    if [[ ! -d "$staged" && -d "$app" ]]; then
+        pluginkit -r "$app/$widget" || true
+        mv "$app" "$work/failed" || return 1
     fi
-    if [[ -d "$backup/OPDTouchControl.app" ]]; then mv "$backup/OPDTouchControl.app" "$app"; fi
+    if [[ -d "$work/old" ]]; then
+        [[ ! -e "$app" && ! -L "$app" ]] && mv "$work/old" "$app" || return 1
+    fi
     if [[ -d "$app" ]]; then
         "$registration" -f "$app"
         [[ ! -d "$app/$widget" ]] || pluginkit -a "$app/$widget"
     fi
     if [[ -f "$backup/$label.plist" ]]; then
-        cp -p "$backup/$label.plist" "$agents/$label.plist"
-        launchctl bootstrap "$domain" "$agents/$label.plist"
+        cp -p "$backup/$label.plist" "$agents/$label.plist" || return 1
+        launchctl bootstrap "$domain" "$agents/$label.plist" || return 1
     elif [[ -f "$agents/$label.plist" ]]; then
-        mv "$agents/$label.plist" "$backup/new.plist"
+        mv "$agents/$label.plist" "$backup/new.plist" || return 1
     fi
 }
-trap rollback ERR
+cleanup() {
+    local status=$?
+    trap - EXIT HUP INT TERM
+    set +e
+    if ((armed)); then rollback || preserve=1; fi
+    if ((preserve)); then
+        echo "Check the restore in $work and the archive in $backup" >&2
+        exit 1
+    fi
+    [[ "$work" == "$apps"/.OPDTouchControl.???????? && ! -L "$work" ]] || exit 1
+    rm -rf "$work" || exit 1
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+ditto "$source_app" "$staged"
+codesign --verify --deep --strict "$staged"
+plutil -lint "$here/$label.plist"
+if [[ -f "$agents/$label.plist" ]]; then cp -p "$agents/$label.plist" "$backup/$label.plist"; fi
+if [[ -d "$app" ]]; then archive "$app"; fi
+if [[ -d "$legacy" ]]; then archive "$legacy"; fi
+armed=1
 launchctl bootout "$domain/$label" 2>/dev/null || true
-if [[ -d "$app" ]]; then mv "$app" "$backup/OPDTouchControl.app"; fi
-mv "$backup/staged.app" "$app"
+if [[ -d "$app" ]]; then
+    mv "$app" "$work/old"
+    diff -qr "$work/old" "$work/check/OPDTouchControl.app"
+fi
+mv "$staged" "$app"
 install -m 644 "$here/$label.plist" "$agents/$label.plist"
 "$registration" -f "$app"
 pluginkit -a "$app/$widget"
@@ -71,7 +107,7 @@ for ((i=0; i<20; ++i)); do
     fi
 done
 test "$ready" = 1
-trap - ERR
+armed=0
 
 # Retire both redundant jobs only after the replacement reports state.
 for job in com.tb710fu.controls.app com.tb710fu.autorotate; do
@@ -82,7 +118,8 @@ done
 if [[ -d "$legacy" ]]; then
     pluginkit -r "$legacy/Contents/PlugIns/TB710FUControlsWidget.appex" || true
     "$registration" -u "$legacy" || true
-    mv "$legacy" "$backup/TB710FUControls.retired"
+    diff -qr "$legacy" "$work/check/TB710FUControls.app"
+    mv "$legacy" "$work/legacy"
 fi
 if [[ -f "$helper" ]]; then
     cp -p "$helper" "$backup/"

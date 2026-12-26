@@ -8,6 +8,20 @@ import Combine
 import Foundation
 import SwiftUI
 
+/// A mirror follower has no separate NSScreen. Its mirroring primary owns
+/// the common desktop even though rotation still targets the physical panel.
+@MainActor
+func opdBuiltinNSScreen(displayID: CGDirectDisplayID = OPDPanelDisplayID()) -> NSScreen? {
+    guard displayID != kCGNullDirectDisplay else { return nil }
+    let mirror = CGDisplayMirrorsDisplay(displayID)
+    func screen(for id: CGDirectDisplayID) -> NSScreen? {
+        NSScreen.screens.first { screen in
+            (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
+        }
+    }
+    return screen(for: displayID) ?? (mirror == kCGNullDirectDisplay ? nil : screen(for: mirror))
+}
+
 let kCCBlue = Color(red: 0.04, green: 0.52, blue: 1.0)
 // Matches macOS 27 ControlCenter.app dark crystal-clear Liquid Glass.
 let kCCGlassTint = Color.black.opacity(0.24)
@@ -71,7 +85,7 @@ final class TouchControlStore: ObservableObject {
 
     var onModeHUD: ((UInt32) -> Void)?
     var onOrientationHUD: ((Int32, Bool, Bool) -> Void)?
-    var onRotationWillChange: ((Int32, @escaping () -> Void) -> Void)?
+    var onRotationWillChange: ((Int32, @escaping () -> Void, @escaping () -> Void) -> Void)?
     var onAutoResizeWindowChanged: ((Bool) -> Void)?
     var onStatusBarUpdate: ((UInt32) -> Void)?
     var onTogglePanel: ((String?) -> Void)?
@@ -87,8 +101,9 @@ final class TouchControlStore: ObservableObject {
         }
         bridge.onModeSwitched = { [weak self] newMode in
             Task { @MainActor in
-                self?.syncFromBridge()
-                self?.onModeHUD?(newMode)
+                guard let self, self.bridge.mode == newMode else { return }
+                self.syncFromBridge()
+                self.onModeHUD?(newMode)
             }
         }
         bridge.onTogglePanelRequested = { [weak self] in
@@ -112,12 +127,13 @@ final class TouchControlStore: ObservableObject {
                 self?.onOrientationHUD?(deg, locked, lockOnly)
             }
         }
-        bridge.onRotationWillChange = { [weak self] targetDeg, commit in
+        bridge.onRotationWillChange = { [weak self] targetDeg, commit, finish in
             Task { @MainActor in
                 if let handler = self?.onRotationWillChange {
-                    handler(targetDeg, commit)
+                    handler(targetDeg, commit, finish)
                 } else {
                     commit()
+                    finish()
                 }
             }
         }
@@ -175,8 +191,14 @@ final class TouchControlStore: ObservableObject {
     }
 
     func selectMode(_ m: UInt32) {
-        withAnimation(.snappy(duration: 0.24)) { mode = m }
         bridge.setTouchMode(m)
+        withAnimation(.snappy(duration: 0.24)) { mode = bridge.mode }
+    }
+
+    var fourFingerHint: String? {
+        guard hidConnected && fourFingerToggle else { return nil }
+        let gesture = fourFingerSingleTapToggle ? "四指轻点" : "四指双击"
+        return gesture + (mode == 4 ? "切到直触" : "切到触控板")
     }
 
     func toggleMode() {
@@ -238,6 +260,20 @@ struct OPDHUDContent {
     let icon: String
     let title: String
     let subtitle: String
+
+    static func touchMode(_ mode: UInt32, hint: String? = nil) -> OPDHUDContent {
+        let suffix = hint.map { " · " + $0 } ?? ""
+        switch mode {
+        case 2:
+            return .init(icon: "cursorarrow", title: "绝对鼠标", subtitle: "触点定位" + suffix)
+        case 3:
+            return .init(icon: "square.on.square", title: "直触与鼠标双报", subtitle: "调试模式" + suffix)
+        case 4:
+            return .init(icon: "rectangle.and.hand.point.up.left.filled", title: "虚拟触控板", subtitle: "单指移动 · 双指滚动" + suffix)
+        default:
+            return .init(icon: "hand.point.up.left.fill", title: "直触模式", subtitle: "原生多点触控" + suffix)
+        }
+    }
 }
 
 @available(macOS 26.0, *)
@@ -282,6 +318,7 @@ final class OPDGlassHUDController {
     private let panel: NSPanel
     private let hosting: NSHostingView<OPDGlassHUDView>
     private var hideTimer: Timer?
+    private var showingPen = false
 
     init() {
         let rect = NSRect(x: 0, y: 0, width: 320, height: 80)
@@ -308,18 +345,8 @@ final class OPDGlassHUDController {
         panel.contentView = hosting
     }
 
-    func show(mode: UInt32, singleTap4f: Bool) {
-        let hint = singleTap4f ? "四指轻点" : "四指双击"
-        let c: OPDHUDContent
-        switch mode {
-        case 4:
-            c = OPDHUDContent(icon: "rectangle.and.hand.point.up.left.filled", title: "虚拟触控板", subtitle: "单指移动 · 双指滚动 · \(hint)切回")
-        case 2:
-            c = OPDHUDContent(icon: "cursorarrow", title: "绝对鼠标", subtitle: "兼容指针模式 · \(hint)切触控板")
-        default:
-            c = OPDHUDContent(icon: "hand.point.up.left.fill", title: "直触模式", subtitle: "原生多点触控 · \(hint)切触控板")
-        }
-        show(content: c)
+    func show(mode: UInt32, hint: String?) {
+        show(content: .touchMode(mode, hint: hint))
     }
 
     func showOrientation(deg: Int32, locked: Bool, lockToggleOnly: Bool) {
@@ -347,11 +374,23 @@ final class OPDGlassHUDController {
         show(content: c)
     }
 
-    func show(content: OPDHUDContent) {
+    func updatePen(_ content: OPDHUDContent?) {
+        if let content {
+            show(content: content, forPen: true)
+        } else if showingPen {
+            showingPen = false
+            hideTimer?.invalidate()
+            hideTimer = nil
+            panel.orderOut(nil)
+        }
+    }
+
+    func show(content: OPDHUDContent, forPen: Bool = false) {
+        showingPen = forPen
         hideTimer?.invalidate()
         hideTimer = nil
         hosting.rootView = OPDGlassHUDView(content: content)
-        if let scr = NSScreen.main ?? NSScreen.screens.first {
+        if let scr = opdBuiltinNSScreen() {
             let vf = scr.visibleFrame
             panel.setFrameOrigin(NSPoint(x: round(vf.midX - panel.frame.width * 0.5), y: round(vf.minY + 38)))
         }
@@ -376,61 +415,6 @@ final class OPDGlassHUDController {
                 })
             }
         }
-    }
-}
-
-// -----------------------------------------------------------------------------
-// Smooth Full-Screen Rotation Transition Overlay (~220 ms fade)
-// -----------------------------------------------------------------------------
-@available(macOS 26.0, *)
-@MainActor
-final class OPDRotationTransitionController {
-    private var overlayWindow: NSWindow?
-
-    func performTransition(commit: @escaping () -> Void) {
-        guard let scr = NSScreen.main ?? NSScreen.screens.first else { commit(); return }
-        let win = NSWindow(contentRect: scr.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-        win.isOpaque = false
-        win.backgroundColor = NSColor.black.withAlphaComponent(0.01)
-        win.hasShadow = false
-        win.ignoresMouseEvents = true
-        win.level = .screenSaver
-        win.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary, .ignoresCycle]
-
-        let vev = NSVisualEffectView(frame: NSRect(origin: .zero, size: scr.frame.size))
-        vev.material = .hudWindow
-        vev.blendingMode = .behindWindow
-        vev.state = .active
-        vev.autoresizingMask = [.width, .height]
-        win.contentView = vev
-        win.alphaValue = 0.0
-        win.orderFrontRegardless()
-        overlayWindow = win
-
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.075
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            win.animator().alphaValue = 0.72
-        }, completionHandler: { [weak self] in
-            Task { @MainActor [weak self] in
-                commit()
-                if let newScr = NSScreen.main ?? NSScreen.screens.first {
-                    win.setFrame(newScr.frame, display: true)
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-                    NSAnimationContext.runAnimationGroup({ ctx in
-                        ctx.duration = 0.145
-                        ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                        win.animator().alphaValue = 0.0
-                    }, completionHandler: {
-                        Task { @MainActor [weak self] in
-                            win.orderOut(nil)
-                            if self?.overlayWindow === win { self?.overlayWindow = nil }
-                        }
-                    })
-                }
-            }
-        })
     }
 }
 
@@ -639,6 +623,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             let legacy = "/Users/Shared/tb710fu_controls/"
             for (file, key) in [("autorotate", "AutoRotateEnable"), ("nosleep", "TBKeepAwake"),
                                 ("dtw", "TB.doubleTap"), ("pen", "TB.pen")] {
+                // Never let a stale shared setting override a preference the
+                // signed-in user has already chosen, including an explicit false.
+                guard prefs.object(forKey: key) == nil else { continue }
                 if let raw = try? String(contentsOfFile: legacy + file, encoding: .utf8)
                     .trimmingCharacters(in: .whitespacesAndNewlines), raw == "0" || raw == "1" {
                     prefs.set(raw == "1", forKey: key)
@@ -648,6 +635,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         OPDUnlockDaemonClient.primeCacheAsync()
         focus.onScreenLockedDetected = { [weak self] in
+            self?.transitionController?.dismiss()
+            self?.telemetry.setPenPaused("lock", true)
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
         }
         kbd.onVisibilityChanged = { [weak self] _ in
@@ -658,6 +647,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         hudController = OPDGlassHUDController()
+        telemetry.onPenNotice = { [weak self] in self?.hudController?.updatePen($0) }
         transitionController = OPDRotationTransitionController()
         let adapter = OPDRotationWindowAdapter()
         adapter.isEnabled = store.autoResizeWindowOnRotation
@@ -701,16 +691,21 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
         store.onModeHUD = { [weak self] mode in
             guard let self else { return }
-            self.hudController?.show(mode: mode, singleTap4f: self.store.fourFingerSingleTapToggle)
+            self.hudController?.show(mode: mode, hint: self.store.fourFingerHint)
         }
         store.onOrientationHUD = { [weak self] deg, locked, lockOnly in
             guard let self else { return }
             self.hudController?.showOrientation(deg: deg, locked: locked, lockToggleOnly: lockOnly)
         }
-        store.onRotationWillChange = { [weak self] _, commit in
-            guard let self, let tc = self.transitionController else { commit(); return }
+        store.onRotationWillChange = { [weak self] target, commit, finish in
+            guard let self, let tc = self.transitionController else { commit(); finish(); return }
             self.panelController?.hide()
-            tc.performTransition(commit: commit)
+            tc.performTransition(displayID: OPDPanelDisplayID(), targetDegrees: Int(target),
+                                 screen: { id in
+                guard id == OPDPanelDisplayID(), CGDisplayIsAsleep(id) == 0,
+                      CGDisplayIsInMirrorSet(id) == 0 else { return nil }
+                return opdBuiltinNSScreen(displayID: id)
+            }, commit: commit, finish: finish)
         }
         store.onStatusBarUpdate = { [weak self] mode in
             self?.updateStatusIcon(mode: mode)
@@ -796,7 +791,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             forName: NSWorkspace.screensDidSleepNotification,
             object: nil,
             queue: .main
-        ) { _ in
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.transitionController?.dismiss() }
             OPDUnlockDaemonClient.noteDisplayDidSleep()
         }
         screenWakeObserver = wsnc.addObserver(
@@ -852,6 +848,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleScreenIsLockedNotification(_ note: Notification) {
         Task { @MainActor [weak self] in
+            self?.telemetry.setPenPaused("lock", true)
             self?.redirectNativeLockToOPDUnlock(source: "dist_screenIsLocked")
         }
     }
@@ -863,6 +860,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                !onConsole {
                 return
             }
+            self.telemetry.setPenPaused("lock", false)
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "dist_screenIsUnlocked")
         }
     }
@@ -974,15 +972,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusIcon(mode: UInt32) {
         guard let btn = statusItem?.button else { return }
-        let sym: String
-        let desc: String
-        switch mode {
-        case 4:  sym = "rectangle.and.hand.point.up.left.filled"; desc = "虚拟触控板"
-        case 2:  sym = "cursorarrow"; desc = "绝对鼠标"
-        default: sym = "hand.point.up.left.fill"; desc = "直触模式"
-        }
+        let content = OPDHUDContent.touchMode(mode)
         let cfg = NSImage.SymbolConfiguration(pointSize: 14.0, weight: .medium)
-        if let img = NSImage(systemSymbolName: sym, accessibilityDescription: desc)?.withSymbolConfiguration(cfg) {
+        if let img = NSImage(systemSymbolName: content.icon, accessibilityDescription: content.title)?.withSymbolConfiguration(cfg) {
             img.isTemplate = true
             btn.image = img
         }
@@ -995,7 +987,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             btn.imagePosition = .imageOnly
             btn.title = ""
         }
-        btn.toolTip = "TB710FU 控制中心（当前：\(desc) · 左键速览 · 右键切换模式）"
+        let next = mode == 4 ? "直触" : "触控板"
+        btn.toolTip = store.hidConnected
+            ? "TB710FU 控制中心（\(content.title) · 左键速览 · 右键切到\(next)）"
+            : "TB710FU 控制中心（触控设备未连接 · 左键速览）"
     }
 
     @objc private func onStatusBarClicked(_ sender: Any?) {

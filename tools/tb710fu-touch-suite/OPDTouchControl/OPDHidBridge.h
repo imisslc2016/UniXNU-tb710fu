@@ -7,11 +7,16 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// Returns zero while the built-in panel cannot be identified.
+FOUNDATION_EXPORT uint32_t OPDPanelDisplayID(void);
+
 @interface OPDTouchBridge : NSObject
 
-@property (nonatomic, readonly) uint32_t mode; // 1=touch, 2=mouse, 4=trackpad
+@property (nonatomic, readonly) uint32_t mode; // 1=touch, 2=mouse, 3=both (debug), 4=trackpad
 @property (nonatomic, readonly) uint32_t modeSeq;
+// Report 6 has completed a read and configuration write for this device.
 @property (nonatomic, readonly) BOOL hidConnected;
+@property (nonatomic, readonly) BOOL keyboardInputAvailable;
 @property (nonatomic, readonly) BOOL hasExternalHardwareKeyboard;
 
 // Trackpad parameters synced 1:1 with macOS System Settings -> Trackpad
@@ -53,13 +58,20 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) uint32_t imuOrientSeq;
 
 @property (nonatomic, copy, nullable) void (^onStateChanged)(void);
+// Drop held keys, pending pulses and the keyboard heartbeat on the main
+// thread. A later geometry request only restores the current touch zones.
+@property (nonatomic, copy, nullable) void (^onKeyboardInputInterrupted)(void);
+// Main thread, after the attach-time reset is queued, or on wake. Enqueue
+// the currently visible geometry here, before accepting the next touch.
+@property (nonatomic, copy, nullable) void (^onDirectTouchRectRequested)(void);
 @property (nonatomic, copy, nullable) void (^onModeSwitched)(uint32_t newMode);
 @property (nonatomic, copy, nullable) void (^onTogglePanelRequested)(void);
 @property (nonatomic, copy, nullable) void (^onExternalKeyboardChanged)(BOOL connected);
 @property (nonatomic, copy, nullable) void (^onToggleKeyboardRequested)(void);
 @property (nonatomic, copy, nullable) void (^onLockScreenRequested)(void);
 @property (nonatomic, copy, nullable) void (^onBeforeDisplayRotation)(int32_t targetDeg);
-@property (nonatomic, copy, nullable) void (^onRotationWillChange)(int32_t targetDeg, void (^commit)(void));
+// Commit once while covered, then finish once when the panel is usable again.
+@property (nonatomic, copy, nullable) void (^onRotationWillChange)(int32_t targetDeg, void (^commit)(void), void (^finish)(void));
 @property (nonatomic, copy, nullable) void (^onOrientationHUD)(int32_t deg, BOOL locked, BOOL lockToggleOnly);
 @property (nonatomic, copy, nullable) void (^onControlAction)(NSString *action, NSString *value);
 
@@ -103,11 +115,14 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setDynamicVolumeKeysValue:(BOOL)v;
 - (void)setRotationAnimationValue:(BOOL)v;
 
-// Zero-TCC 0->1 / 1->0 single-finger touch edge observer for OPD2515 GT9966 TouchScreen (0x27c6:0x9966).
+// Single-finger edges from the TB710FU Touchscreen (0x17ef:0x0001).
 // Coordinates are normalized [0, 1] in upright display-logical space (top-left origin, rotation-aware).
 @property (nonatomic, copy, nullable) void (^onTouchScreenEdge)(BOOL isDown, double normX, double normY);
+// A gesture took ownership of the touch. Do not complete a pending tap.
+@property (nonatomic, copy, nullable) void (^onTouchScreenCancel)(void);
 
-// Virtual Keyboard zero-TCC Feature Report ID 7 injection & 2D physical sensor direct-touch rect
+// Feature Report ID 7. Main thread only. YES means queued, with the latest
+// asynchronous error exposed as keyboardReportError in the widget state.
 - (BOOL)sendKeyStateMods:(uint8_t)mods keys:(nullable const uint8_t *)keys count:(uint32_t)count;
 - (BOOL)sendConsumerTap:(uint16_t)usage;
 - (BOOL)clearAllKeys;

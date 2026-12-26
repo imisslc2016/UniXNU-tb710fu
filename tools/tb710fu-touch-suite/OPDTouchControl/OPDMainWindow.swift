@@ -11,6 +11,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
     case touch
     case keyboard
     case display
+    case audio
     case power
 
     var id: String { rawValue }
@@ -20,6 +21,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
         case .touch:    return "触控与手势"
         case .keyboard: return "虚拟键盘"
         case .display:  return "显示与传感"
+        case .audio:    return "声音输出"
         case .power:    return "电源与系统"
         }
     }
@@ -29,6 +31,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
         case .touch:    return "hand.point.up.left.and.text"
         case .keyboard: return "keyboard"
         case .display:  return "display"
+        case .audio:    return "hifispeaker.2"
         case .power:    return "battery.75percent"
         }
     }
@@ -64,6 +67,8 @@ struct OPDMainWindowView: View {
                     OPDKeyboardSettingsView(store: store, kbd: kbd)
                 case .display:
                     OPDDisplaySensorsSettingsView(store: store, telemetry: telemetry)
+                case .audio:
+                    TBOutputSettingsView()
                 case .power:
                     OPDPowerSystemSettingsView(store: store, telemetry: telemetry)
                 }
@@ -157,7 +162,7 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate {
     }
 
     private func createWindow() {
-        let scr = NSScreen.main ?? NSScreen.screens.first
+        let scr = opdBuiltinNSScreen() ?? NSScreen.main ?? NSScreen.screens.first
         let vf = scr?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1008, height: 672)
         let w = min(max(vf.width * 0.90, 620), 920)
         let h = min(max(vf.height * 0.88, 520), 680)

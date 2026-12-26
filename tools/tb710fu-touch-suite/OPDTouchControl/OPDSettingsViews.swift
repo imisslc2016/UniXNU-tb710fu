@@ -19,15 +19,37 @@ struct OPDTouchSettingsView: View {
     var body: some View {
         Form {
             Section("交互模式") {
-                Picker("当前模式", selection: Binding(
-                    get: { store.mode },
-                    set: { store.selectMode($0) }
-                )) {
-                    Text("直触模式（原生多点）").tag(UInt32(1))
-                    Text("虚拟触控板（多指指针）").tag(UInt32(4))
-                    Text("绝对鼠标（兼容模式）").tag(UInt32(2))
+                if !store.hidConnected {
+                    Label("触控控制器未连接，暂时无法切换模式。", systemImage: "exclamationmark.triangle")
+                } else if store.mode == 3 {
+                    // Show the active debug mode without adding it to the picker.
+                    LabeledContent("直触与鼠标双报（调试）") {
+                        HStack {
+                            Button("直触") { store.selectMode(1) }
+                            Button("触控板") { store.selectMode(4) }
+                            Button("绝对鼠标") { store.selectMode(2) }
+                        }
+                    }
+                } else {
+                    Picker("当前模式", selection: Binding(
+                        get: { store.mode },
+                        set: { store.selectMode($0) }
+                    )) {
+                        Text("直触模式（原生多点）").tag(UInt32(1))
+                        Text("虚拟触控板（多指指针）").tag(UInt32(4))
+                        Text("绝对鼠标（兼容模式）").tag(UInt32(2))
+                    }
+                    .pickerStyle(.segmented)
                 }
-                .pickerStyle(.segmented)
+                if store.hidConnected && (store.mode == 2 || store.mode == 3) {
+                    Text(store.mode == 2
+                         ? "屏幕键盘保持直触，其他区域按触点位置控制鼠标。"
+                         : "屏幕键盘保持直触，其他区域同时发送触控和鼠标事件，可能触发两次操作。")
+                        .foregroundStyle(.secondary)
+                    if let hint = store.fourFingerHint {
+                        Text("在键盘外\(hint)，重复同一手势回到直触。")
+                    }
+                }
             }
 
             Section("指针与滚动速度") {
@@ -58,9 +80,9 @@ struct OPDTouchSettingsView: View {
 
             Section("基础触控开关") {
                 Toggle("自然滚动", isOn: Binding(get: { store.naturalScroll }, set: { store.bridge.setNaturalScrollValue($0) }))
-                Toggle("轻点点按", isOn: Binding(get: { store.tapToClick }, set: { store.bridge.setTapToClickValue($0) }))
+                LabeledContent("轻点点按", value: "虚拟触控板始终开启")
                 Toggle("双指右键", isOn: Binding(get: { store.twoFingerRightClick }, set: { store.bridge.setTwoFingerRightClickValue($0) }))
-                Toggle("双击拖移", isOn: Binding(get: { store.tapDrag }, set: { store.bridge.setTapDragValue($0) }))
+                Toggle("虚拟触控板双击拖移", isOn: Binding(get: { store.tapDrag }, set: { store.bridge.setTapDragValue($0) }))
             }
 
             Section("拖移与辅助点按") {
@@ -85,7 +107,7 @@ struct OPDTouchSettingsView: View {
             }
 
             Section("系统多指手势") {
-                Toggle("右边缘双指左滑 · 通知中心", isOn: Binding(get: { store.rightEdgeNotif }, set: { store.bridge.setRightEdgeNotifValue($0) }))
+                Toggle("右边缘双指左滑 · 通知中心（需设备控制权限）", isOn: Binding(get: { store.rightEdgeNotif }, set: { store.bridge.setRightEdgeNotifValue($0) }))
                 Toggle("四~五指张开/捏合 · 桌面/启动台", isOn: Binding(get: { store.showDesktopPinch }, set: { store.bridge.setShowDesktopPinchValue($0) }))
                 Toggle("触控板三指上下 · 调度中心", isOn: Binding(get: { store.threeFingerVert }, set: { store.bridge.setThreeFingerVertValue($0) }))
                 Toggle("触控板三指左右 · 切换空间", isOn: Binding(get: { store.threeFingerHoriz }, set: { store.bridge.setThreeFingerHorizValue($0) }))
@@ -94,7 +116,7 @@ struct OPDTouchSettingsView: View {
             }
 
             Section("模式切换与防误触") {
-                Toggle("四指手势切换 直触 / 触控板", isOn: Binding(get: { store.fourFingerToggle }, set: { store.bridge.setFourFingerToggleValue($0) }))
+                Toggle("四指切换交互模式", isOn: Binding(get: { store.fourFingerToggle }, set: { store.bridge.setFourFingerToggleValue($0) }))
                 Picker("四指切换触发方式", selection: Binding(
                     get: { store.fourFingerSingleTapToggle },
                     set: { store.bridge.setFourFingerSingleTapToggleValue($0) }
@@ -103,6 +125,7 @@ struct OPDTouchSettingsView: View {
                     Text("轻点").tag(true)
                 }
                 .pickerStyle(.segmented)
+                .disabled(!store.fourFingerToggle)
                 Toggle("左右边缘防误触", isOn: Binding(get: { store.edgeFilter }, set: { store.bridge.setEdgeFilterValue($0) }))
                 Toggle("直触长按右键精点辅助（520ms）", isOn: $kbd.precisionLongPressRightClick)
             }
@@ -248,7 +271,8 @@ struct OPDDisplaySensorsSettingsView: View {
                 Toggle("IMU 重力自动旋转", isOn: Binding(get: { store.autoRotateEnable }, set: { store.bridge.setAutoRotateEnableValue($0) }))
                 Toggle("方向锁定", isOn: Binding(get: { store.rotationLocked }, set: { store.bridge.setRotationLockedValue($0) }))
                 Toggle("动态音量键（随方向自动对齐）", isOn: Binding(get: { store.dynamicVolumeKeys }, set: { store.bridge.setDynamicVolumeKeysValue($0) }))
-                Toggle("旋转过渡动画（淡入淡出）", isOn: Binding(get: { store.rotationAnimation }, set: { store.bridge.setRotationAnimationValue($0) }))
+                Toggle("旋转过渡动画", isOn: Binding(get: { store.rotationAnimation }, set: { store.bridge.setRotationAnimationValue($0) }))
+                    .help("沿转向收拢和展开画面。开启系统“减少动态效果”时直接切换。")
                 Toggle("旋转后自动适应窗口大小", isOn: $store.autoResizeWindowOnRotation)
             }
 
@@ -270,10 +294,13 @@ struct OPDDisplaySensorsSettingsView: View {
                     get: { telemetry.alsEnable },
                     set: { telemetry.setAlsEnable($0) }
                 ))
-                Toggle("合盖/电源键休眠（关闭即防休眠只熄屏）", isOn: Binding(
-                    get: { telemetry.hallEnable },
-                    set: { telemetry.setHallEnable($0) }
+                Toggle("熄屏保持联网", isOn: Binding(
+                    get: { !telemetry.hallEnable },
+                    set: { telemetry.setHallEnable(!$0) }
                 ))
+                Text("短按电源键或合盖时只关闭屏幕，Wi-Fi 和远程登录可继续使用。待机耗电会增加。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -284,15 +311,22 @@ struct OPDDisplaySensorsSettingsView: View {
     }
 
     private func refreshScaleStatus() {
-        guard let cur = CGDisplayCopyDisplayMode(CGMainDisplayID()) else { return }
+        let d = OPDPanelDisplayID()
+        guard d != kCGNullDirectDisplay, let cur = CGDisplayCopyDisplayMode(d) else {
+            scaleStatus = "未识别到内置屏幕"
+            return
+        }
         let w = cur.width, h = cur.height
         let eff = min(w, h) > 0 ? 2000.0 / Double(min(w, h)) : 0
         scaleStatus = String(format: "当前：%zux%zu pt @ %.0f Hz（有效 %.2f×）", w, h, cur.refreshRate, eff)
     }
 
     private func applyHiDpiScale(_ factor: Double) {
-        let d = CGMainDisplayID()
-        guard let cur = CGDisplayCopyDisplayMode(d) else { return }
+        let d = OPDPanelDisplayID()
+        guard d != kCGNullDirectDisplay, let cur = CGDisplayCopyDisplayMode(d) else {
+            scaleStatus = "未识别到内置屏幕"
+            return
+        }
         let landscape = cur.width >= cur.height
         let (tw, th): (Int, Int)
         if abs(factor - 2.0) < 0.05 {
@@ -326,6 +360,48 @@ struct OPDDisplaySensorsSettingsView: View {
 // MARK: - 4. Power & System
 
 @available(macOS 26.0, *)
+struct TBPenAccessoryView: View {
+    @ObservedObject var telemetry: OPDTelemetryStore
+    var compact = false
+    @ObservedObject var battery = TBPenBattery.shared
+
+    var body: some View {
+        let status = telemetry.penStatus
+        let power = telemetry.penPower(battery)
+        let reading = telemetry.readPenBattery
+        HStack(spacing: 6) {
+            Label(compact ? "手写笔" : status.position, systemImage: "pencil.tip")
+            if compact {
+                Text(!status.hasHall && !reading && power.level == nil ? telemetry.sample.tbPenText : status.position)
+            }
+            Spacer(minLength: 2)
+            if reading || power.level != nil || !compact {
+                if power.charging == true {
+                    Image(systemName: "bolt.fill").foregroundStyle(.green).accessibilityLabel("正在充电")
+                }
+                Text(power.detail ?? "电量未知").monospacedDigit().layoutPriority(1)
+            } else if compact && status.hasHall {
+                Text(telemetry.pen ? "已开启" : "已关闭")
+            }
+            if compact { Image(systemName: "chevron.right").accessibilityHidden(true) }
+        }
+        .accessibilityElement(children: .combine)
+        if !compact {
+            if let strokes = status.strokes {
+                Text(strokes).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            Toggle("磁吸提示", isOn: $telemetry.penNotices)
+                .toggleStyle(.switch).controlSize(.small)
+            Toggle("读取蓝牙笔电量", isOn: $telemetry.readPenBattery)
+                .toggleStyle(.switch).controlSize(.small)
+            Text(reading ? "蓝牙 · \(battery.stateText)" : "用笔时可通过触控读取电量。开启后优先使用蓝牙，可能需要蓝牙权限。")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+@available(macOS 26.0, *)
 struct OPDPowerSystemSettingsView: View {
     @ObservedObject var store: TouchControlStore
     @ObservedObject var telemetry: OPDTelemetryStore
@@ -337,12 +413,16 @@ struct OPDPowerSystemSettingsView: View {
                 Toggle("手电筒", isOn: Binding(get: { telemetry.torch }, set: { telemetry.setAccessory("torch", $0) }))
                 Toggle("双击亮屏", isOn: Binding(get: { telemetry.doubleTap }, set: { telemetry.setAccessory("doubleTap", $0) }))
                 Toggle("手写笔", isOn: Binding(get: { telemetry.pen }, set: { telemetry.setAccessory("pen", $0) }))
-                Toggle("电池防休眠", isOn: Binding(get: { !telemetry.hallEnable }, set: { telemetry.setHallEnable(!$0) }))
+                Toggle("熄屏保持联网", isOn: Binding(get: { !telemetry.hallEnable }, set: { telemetry.setHallEnable(!$0) }))
+            }
+
+            Section("手写笔") {
+                TBPenAccessoryView(telemetry: telemetry)
             }
 
             Section("菜单栏状态指示") {
                 Toggle("菜单栏显示精简功耗与温度", isOn: $telemetry.showMenuBarMetrics)
-                Text("默认关闭以实现 0 Hz 后台轮询；开启后按 3 秒低频采样并在息屏/锁屏时自动暂停。")
+                Text("开启后每 3 秒采样一次功耗和温度，息屏时暂停。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

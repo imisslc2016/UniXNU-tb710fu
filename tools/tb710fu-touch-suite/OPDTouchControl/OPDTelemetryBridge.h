@@ -90,7 +90,24 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL tbPower;
 @property (nonatomic, assign) BOOL batteryPowerValid;
 @property (nonatomic, assign) BOOL usbInputPowerValid;
+@property (nonatomic, assign) BOOL usbBelowBattery;
 @property (nonatomic, assign) BOOL batteryCharging;
+@property (nonatomic, assign) BOOL tbBatTempValid;
+@property (nonatomic, assign) BOOL tbAccelValid;
+@property (nonatomic, copy) NSString *tbUsbType;
+@property (nonatomic, assign) BOOL tbContractValid;
+@property (nonatomic, assign) int32_t tbUsbMaxMa;
+@property (nonatomic, assign) int32_t tbRequestMv;
+@property (nonatomic, assign) int32_t tbRequestMa;
+@property (nonatomic, assign) int32_t tbRequestMw;
+@property (nonatomic, copy) NSString *tbPenText;
+@property (nonatomic, copy, nullable) NSString *tbPenStatus;
+@property (nonatomic, copy) NSString *tbModeText;
+@property (nonatomic, copy) NSArray<NSNumber *> *tbDomainVotes;
+@property (nonatomic, assign) int32_t tbGovernorDeciC;
+@property (nonatomic, assign) int32_t tbTaperPm;
+@property (nonatomic, assign) int32_t tbGpuDeciC;
+@property (nonatomic, assign) int32_t tbL3Mhz;
 
 @property (nonatomic, assign) int32_t accelX;
 @property (nonatomic, assign) int32_t accelY;
@@ -148,6 +165,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)readTorch;
 - (BOOL)readDoubleTap;
 - (BOOL)readPen;
+- (NSString *)readPenStatus;
 - (BOOL)setTorch:(BOOL)on;
 - (BOOL)setDoubleTap:(BOOL)on;
 - (BOOL)setPen:(BOOL)on;

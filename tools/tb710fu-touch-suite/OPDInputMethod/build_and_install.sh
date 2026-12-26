@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build & package self-contained OPDInputMethod.app (InputMethodKit + librime + rime-ice).
 # Bundles librime and all transitive Homebrew dylibs into Contents/Frameworks/ with rewritten
-# @executable_path/../Frameworks/ install names so OPD2515 requires zero Homebrew packages.
+# @executable_path/../Frameworks/ install names so TB710FU requires zero Homebrew packages.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -20,7 +20,7 @@ if [ ! -f "$RIME_PREFIX/include/rime_api.h" ]; then
   echo "ERROR: librime not found at $RIME_PREFIX (run: brew install librime)" >&2
   exit 1
 fi
-if [ ! -d "$RIME_ICE_DIR" ]; then
+if [ ! -s "$RIME_ICE_DIR/rime_ice.schema.yaml" ]; then
   echo "ERROR: rime-ice not found at $RIME_ICE_DIR (clone https://github.com/iDvel/rime-ice.git)" >&2
   exit 1
 fi
@@ -31,13 +31,14 @@ if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
 fi
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
 ARCH="arm64"
-TARGET="arm64-apple-macos26.0"
+RIME_MIN="$(python3 "$SCRIPT_DIR/stage-resources.py" --minimum "$RIME_PREFIX/lib/librime.dylib")"
+TARGET="arm64-apple-macos$RIME_MIN"
 
 rm -rf "$APP" "$OUT_DIR/OPDRimeBridge.o"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks" "$APP/Contents/SharedSupport"
 
 echo "==> [1/5] Compiling OPDRimeBridge.mm against librime ($RIME_PREFIX)..."
-clang++ -arch "$ARCH" -mmacosx-version-min=26.0 -isysroot "$SDK" \
+clang++ -arch "$ARCH" -mmacosx-version-min="$RIME_MIN" -isysroot "$SDK" \
   -std=c++17 -fobjc-arc -O2 -Wall -Wextra \
   -I"$RIME_PREFIX/include" \
   -c "$SCRIPT_DIR/OPDRimeBridge.mm" \
@@ -63,41 +64,56 @@ if [ -d "$RIME_PREFIX/lib/rime-plugins" ]; then
   chmod 755 "$APP/Contents/Frameworks/rime-plugins/"*.dylib 2>/dev/null || true
 fi
 bundle_one_binary() {
-  local cur="$1"
-  local dep base dst real
+  local cur="$1" origin="$2"
+  local dep base dst real source
   while IFS= read -r dep; do
-    [ -z "$dep" ] && continue
+    case "$dep" in
+      /opt/homebrew/*|/usr/local/*|"$RIME_PREFIX"/*) source="$dep" ;;
+      @rpath/*.dylib)
+        # capnp refers to libkj relative to its own keg. Preserve the
+        # original loader directory while walking the relocated dylibs.
+        source="$origin/${dep#@rpath/}"
+        if [ ! -f "$source" ]; then source="$RIME_PREFIX/lib/${dep#@rpath/}"; fi
+        if [ ! -f "$source" ]; then
+          echo "Unresolved Rime dependency: $dep in $cur" >&2
+          exit 1
+        fi ;;
+      *) continue ;;
+    esac
     base="$(basename "$dep")"
     dst="$APP/Contents/Frameworks/$base"
     if [ ! -f "$dst" ]; then
-      real="$(readlink -f "$dep" 2>/dev/null || echo "$dep")"
+      real="$(readlink -f "$source" 2>/dev/null || echo "$source")"
       cp -L "$real" "$dst"
       chmod 755 "$dst"
       install_name_tool -id "@executable_path/../Frameworks/$base" "$dst"
       QUEUE+=("$dst")
+      ORIGINS+=("$(dirname "$real")")
     fi
     install_name_tool -change "$dep" "@executable_path/../Frameworks/$base" "$cur"
-  done < <(otool -L "$cur" | tail -n +2 | awk '{print $1}' | grep -E '^(/opt/homebrew/|/usr/local/)' || true)
+  done < <(otool -L "$cur" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/ \(compatibility version .*//')
 }
 
 QUEUE=("$APP/Contents/MacOS/OPDInputMethod")
+ORIGINS=("$RIME_PREFIX/lib")
 if [ -d "$APP/Contents/Frameworks/rime-plugins" ]; then
   for p in "$APP/Contents/Frameworks/rime-plugins/"*.dylib; do
     [ -f "$p" ] || continue
     base="$(basename "$p")"
     install_name_tool -id "@executable_path/../Frameworks/rime-plugins/$base" "$p"
     QUEUE+=("$p")
+    ORIGINS+=("$RIME_PREFIX/lib/rime-plugins")
   done
 fi
 idx=0
 while [ "$idx" -lt "${#QUEUE[@]}" ]; do
-  bundle_one_binary "${QUEUE[$idx]}"
+  bundle_one_binary "${QUEUE[$idx]}" "${ORIGINS[$idx]}"
   idx=$((idx + 1))
 done
 echo "    Bundled self-contained dylibs into Contents/Frameworks/ (processed ${#QUEUE[@]} binaries)"
 
 echo "==> [4/5] Copying rime-ice (雾凇拼音) schema & dicts into Contents/SharedSupport/..."
-cp -R "$RIME_ICE_DIR/"*.yaml "$APP/Contents/SharedSupport/" 2>/dev/null || true
+cp "$RIME_ICE_DIR/"*.yaml "$APP/Contents/SharedSupport/"
 for d in cn_dicts en_dicts opencc lua others; do
   if [ -d "$RIME_ICE_DIR/$d" ]; then
     cp -R "$RIME_ICE_DIR/$d" "$APP/Contents/SharedSupport/$d"
@@ -108,7 +124,9 @@ if [ -x "$RIME_PREFIX/bin/rime_deployer" ]; then
   echo "    Pre-compiling rime-ice dictionaries for instant cold start on tablet..."
   mkdir -p "$OUT_DIR/rime-build-tmp"
   cp "$SCRIPT_DIR/default.custom.yaml" "$OUT_DIR/rime-build-tmp/default.custom.yaml"
-  "$RIME_PREFIX/bin/rime_deployer" --build "$OUT_DIR/rime-build-tmp" "$APP/Contents/SharedSupport" "$APP/Contents/SharedSupport/build" >/tmp/opd-rime-deploy.log 2>&1 || true
+  if ! "$RIME_PREFIX/bin/rime_deployer" --build "$OUT_DIR/rime-build-tmp" "$APP/Contents/SharedSupport" "$APP/Contents/SharedSupport/build" >"$OUT_DIR/rime-deploy.log" 2>&1; then
+    echo "WARNING: Dictionary prebuild failed, check $OUT_DIR/rime-deploy.log" >&2
+  fi
   rm -rf "$OUT_DIR/rime-build-tmp"
 fi
 
@@ -273,7 +291,14 @@ mkdir -p "$APP/Contents/Resources/zh-Hans.lproj" "$APP/Contents/Resources/Base.l
 printf '"org.unixnu.inputmethod.OPDRime.Pinyin" = "OPD 拼音（雾凇）";\n"CFBundleName" = "OPD 拼音";\n' > "$APP/Contents/Resources/zh-Hans.lproj/InfoPlist.strings"
 printf '"org.unixnu.inputmethod.OPDRime.Pinyin" = "OPD Pinyin";\n"CFBundleName" = "OPD Pinyin";\n' > "$APP/Contents/Resources/Base.lproj/InfoPlist.strings"
 
+OPENCC_DATA_DIR="${OPENCC_DATA_DIR:-$(brew --prefix opencc 2>/dev/null || echo /opt/homebrew/opt/opencc)/share/opencc}"
+python3 "$SCRIPT_DIR/stage-resources.py" --contents "$APP/Contents" --opencc "$OPENCC_DATA_DIR"
+if [ -f "$RIME_ICE_DIR/LICENSE" ]; then
+  cp "$RIME_ICE_DIR/LICENSE" "$APP/Contents/Resources/LICENSE.rime-ice"
+fi
+
 echo "==> [5/5] Signing Frameworks & OPDInputMethod.app..."
+cp "$SCRIPT_DIR/../LICENSE.OPPO" "$APP/Contents/Resources/"
 SIGN_ID="${OPD_CODESIGN_ID:-}"
 if [ -z "$SIGN_ID" ]; then
   SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"

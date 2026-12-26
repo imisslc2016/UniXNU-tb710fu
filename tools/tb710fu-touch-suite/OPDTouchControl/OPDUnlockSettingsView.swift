@@ -139,11 +139,16 @@ final class OPDUnlockDaemonClient {
         return false
     }
 
+    private static func tabletDisplayIsAsleep() -> Bool {
+        let panel = OPDPanelDisplayID()
+        return CGDisplayIsAsleep(panel == kCGNullDirectDisplay ? CGMainDisplayID() : panel) != 0
+    }
+
     private static func displaySleepBlankState() -> (deferNeeded: Bool, asleepFlag: Bool, cgAsleep: Bool, curtain: Bool) {
         cacheLock.lock()
         let flag = displayIsAsleep
         cacheLock.unlock()
-        let cgAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+        let cgAsleep = tabletDisplayIsAsleep()
         let curtain = hasActiveSleepCurtainWindow()
         return (flag || cgAsleep || curtain, flag, cgAsleep, curtain)
     }
@@ -190,7 +195,7 @@ final class OPDUnlockDaemonClient {
                 return
             }
 
-            let cgAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+            let cgAsleep = tabletDisplayIsAsleep()
             let curtain = hasActiveSleepCurtainWindow()
             if (cgAsleep || curtain) && attempt < 12 {
                 schedulePendingSwitchAfterWake(generation: generation, source: source, attempt: attempt + 1)
@@ -276,6 +281,7 @@ final class OPDUnlockDaemonClient {
                 return
             }
             guard tryAcquireLockSwitchLatch() else { return }
+            OPDKeySoundAudioCore.suspendAllSync(timeout: 0.1)
             sacSwitchToLoginWindowFn?()
         } else {
             sacLockScreenImmediateFn?()
@@ -325,6 +331,7 @@ final class OPDUnlockDaemonClient {
         print(String(format: "[%.3f] [kbd-lock] switchToLoginWindow src=%@ wall_ms=%lld cached=%d",
                      now, source, wallMs, wasCached ? 1 : 0))
         fflush(stdout)
+        OPDKeySoundAudioCore.suspendAllSync(timeout: 0.1)
         sacSwitchToLoginWindowFn?()
     }
 }
