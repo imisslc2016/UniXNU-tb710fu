@@ -1,8 +1,36 @@
 # TB710FU UFS adaptation
 
-Apply these device-owned patches in order to
-`UniXNU/ShengUfs@99d8bcd3e43dd24fc3c8437c67b5d4cc71ab94d0`.
-The adapter script exports that exact commit and never edits fetched caches.
+The active adapter exports `UniXNU/ShengUfs@8f7ea0f20edef952a62233275c2e1ac659f281e2`.
+Both source storage and the isolated adapter use the ordered `PATCHES` tuple
+in [the builder](../../scripts/build-tb710fu-ufs-adapter.py). Run the host
+command below against that exact revision. Fetched caches stay unmodified.
+
+See [boot compatibility](../../docs/TB710FU_BOOT_LAYOUT.md) before pairing a kernel with existing firmware.
+
+## Current board series
+
+- 0013–0017 adapt the controller, root and Data partitions, queue and DPU.
+- 0018 pipelines large direct reads. 0019 keeps the board LUN4 boot-success handling.
+- 0020 checks DMA reachability at the XNU translation granule. On 4 KiB
+  kernels a 16 KiB-aligned virtual buffer and first physical address can
+  hide three discontiguous pages. Each 4 KiB block must be translated
+  before merging adjacent physical ranges. The aligned 16 KiB fast path
+  applies only to kernels built with `XNU_ARM64_16K_PAGES=1`.
+- 0021 waits for every issued read before returning a late mapping or issue
+  failure. In the 257-block fixture the second request loses its mapping
+  after the first doorbell. The queue must have no outstanding bits, busy
+  slots or unreleased buffers on return.
+
+The builder runs the command fixture twice, with the default 4 KiB flags
+and with the board's 16 KiB flag. These tests reproduce descriptor and
+queue errors in the production command code using simulated DMA. They do
+not show which physical pages a specific tablet used during boot.
+
+## Historical adaptation notes
+
+The following numbered list describes the earlier
+`UniXNU/ShengUfs@99d8bcd3e43dd24fc3c8437c67b5d4cc71ab94d0` port.
+For a new build use the current builder and its pinned revision above.
 
 1. `0001-sm8650-compatible.patch` accepts the board's exact DT compatible.
 2. `0002-transactional-handoff.patch` plans the SMMU before stopping the idle

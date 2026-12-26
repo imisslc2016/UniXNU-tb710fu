@@ -1,0 +1,112 @@
+Subject: [PATCH] tb710fu: drain issued reads when a later DMA mapping disappears
+Origin-Commit: 1538fecc3753dd1b8118d01dd27686332614a3cf
+Upstream-Ref: UniXNU/ShengUfs@8f7ea0f20edef952a62233275c2e1ac659f281e2
+
+A failed PRDT sizing pass could return while a previous slot was still
+owned by the controller. Drain the issued prefix through the same await
+and release path for successful and failed submissions. Do not override
+a permanent failure with a transient retry. Test both sizing and encoding
+failures after the first doorbell.
+
+diff --git a/RootCommands.h b/RootCommands.h
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -594,8 +594,6 @@
+     uint32_t prds;
+     uint64_t deadline;
+     uint32_t scsi;
+-    IOReturn issue;
+-    bool issued;
+   };
+   if (gSlotCount < 3 || blocks <= kMaxBlocks) return kIOReturnUnsupported;
+   const unsigned depth = gSlotCount - 1 < kDepthLimit ? gSlotCount - 1 : kDepthLimit;
+@@ -611,12 +609,18 @@
+   for (uint32_t done = 0; done < blocks;) {
+     Request requests[kDepthLimit] = {};
+     unsigned count = 0;
++    IOReturn issue = kIOReturnSuccess;
+     while (count < depth && done < blocks) {
+       Request &request = requests[count];
+       request.buffer = static_cast<uint8_t *> (dst) + uint64_t (done) * kUfsBlockBytes;
+       request.blocks = blocks - done > kMaxBlocks ? kMaxBlocks : blocks - done;
+       request.prds = hostBuildPrdsToTable (request.buffer, uint64_t (request.blocks) * kUfsBlockBytes, nullptr);
+-      if (!request.prds) return kIOReturnBadArgument;
++      // A mapping may disappear after preflight. The caller still owns
++      // every already-issued DMA buffer until the common drain below.
++      if (!request.prds) {
++        issue = kIOReturnBadArgument;
++        break;
++      }
+       if (count == 0) {
+         request.slot = hostSlotTake (&request.pooled);
+       } else if (!hostSlotTryTake (&request.slot, &request.pooled)) {
+@@ -626,37 +630,28 @@
+       const uint64_t curLba = lba + done;
+       uint8_t cdb[10] = { 0x28, 0, uint8_t (curLba >> 24), uint8_t (curLba >> 16), uint8_t (curLba >> 8), uint8_t (curLba),
+                           0, uint8_t (request.blocks >> 8), uint8_t (request.blocks), 0 };
+-      request.issue = hostScsiIssue (request.slot, lun, cdb, 10, 2, request.blocks * kUfsBlockBytes,
+-                                     10000000, &request.deadline, &request.scsi, nullptr, request.prds, request.buffer);
+-      request.issued = request.issue == kIOReturnSuccess;
+-      if (!request.issued) {
++      issue = hostScsiIssue (request.slot, lun, cdb, 10, 2, request.blocks * kUfsBlockBytes,
++                             10000000, &request.deadline, &request.scsi, nullptr, request.prds, request.buffer);
++      if (issue != kIOReturnSuccess) {
+         hostSlotGive (request.slot, request.pooled);
+-        for (unsigned i = 0; i < count; ++i) {
+-          Request &prior = requests[i];
+-          if (prior.issued) {
+-            (void) hostScsiAwait (prior.slot, lun, prior.blocks * kUfsBlockBytes, prior.deadline, &prior.scsi,
+-                                  prior.buffer, 2);
+-            hostSlotGive (prior.slot, prior.pooled);
+-          }
+-        }
+-        return request.issue;
++        break;
+       }
+       ++count;
+       done += request.blocks;
+     }
+-    if (!count) return kIOReturnNotReady;
+-    IOReturn firstError = kIOReturnSuccess;
++    if (!count) return issue == kIOReturnSuccess ? kIOReturnNotReady : issue;
++    IOReturn firstError = issue;
+     bool retrySequentially = false;
+     for (unsigned i = 0; i < count; ++i) {
+       Request &request = requests[i];
+       const IOReturn status = hostScsiAwait (request.slot, lun, request.blocks * kUfsBlockBytes, request.deadline,
+                                              &request.scsi, request.buffer, 2);
+-      if (status != kIOReturnSuccess && firstError == kIOReturnSuccess) firstError = status;
+       if (status == kIOReturnNotReady && (request.scsi == 0x08 || request.scsi == 0x28)) retrySequentially = true;
++      else if (status != kIOReturnSuccess && firstError == kIOReturnSuccess) firstError = status;
+       hostSlotGive (request.slot, request.pooled);
+     }
++    if (firstError != kIOReturnSuccess) return firstError;
+     if (retrySequentially) return hostRead4kSequential (lun, lba, blocks, dst);
+-    if (firstError != kIOReturnSuccess) return firstError;
+   }
+   return kIOReturnSuccess;
+ }
+diff --git a/tests/RootCommands.cpp b/tests/RootCommands.cpp
+--- a/tests/RootCommands.cpp
++++ b/tests/RootCommands.cpp
+@@ -219,6 +219,20 @@
+   assert(ufs_test_free_slots()==freeBefore && __atomic_load_n(&gSlotsBusy,__ATOMIC_RELAXED)==0);
+   failAt=0;
+
++  // Lose the trailing page after preflight. The first command is already
++  // issued. Cover both sizing the second request and encoding its PRDT.
++  const unsigned firstPages=kXferMax/kUfsBlockBytes;
++  const unsigned afterFirst=(firstPages+1)+2*firstPages;
++  for (unsigned lost : {afterFirst+1,afterFirst+2}) {
++    translations=0; failAt=lost;
++    dataAcquired=false;
++    logTransfers.clear();
++    assert(ufs_test_read(0,100,257,p)==kIOReturnBadArgument);
++    assert(translations==lost && logTransfers.size()==1 && dataAcquired);
++    assert(ufs_test_free_slots()==freeBefore && __atomic_load_n(&gSlotsBusy,__ATOMIC_RELAXED)==0);
++    assert(!__atomic_load_n(&gOutstanding,__ATOMIC_RELAXED) && !gHost.poisoned);
++  }
++  translations=failAt=0;
+   // A full-size direct request and a trailing page use separate in-flight slots.
+   logTransfers.clear();
+   assert(ufs_test_read(0,100,257,p)==0 && dataAcquired);

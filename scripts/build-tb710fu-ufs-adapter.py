@@ -26,6 +26,8 @@ PATCHES = (
     ROOT / 'patches/ufs/0017-tb710fu-dpu-8slots.patch',
     ROOT / 'patches/ufs/0018-tb710fu-read-pipeline-16k.patch',
     ROOT / 'patches/ufs/0019-tb710fu-lun4-boot-successful.patch',
+    ROOT / 'patches/ufs/0020-tb710fu-prdt-match-translation-granule.patch',
+    ROOT / 'patches/ufs/0021-tb710fu-drain-pipelined-reads-on-remap.patch',
 )
 
 
@@ -69,10 +71,15 @@ def run_host_tests(stage, output_dir, patches=PATCHES):
     version = subprocess.check_output([*compiler, '--version'], text=True).strip()
     report = {'compiler': version, 'upstream_revision': PIN, 'tests': [],
               'board_patches': [{'path': str(p.relative_to(ROOT)), 'sha256': sha(p)} for p in patches]}
-    for name in ('SmmuTakeover', 'RootCommands'):
+    for name, suffix, flags in (
+        ('SmmuTakeover', '', []),
+        ('RootCommands', '', []),
+        ('RootCommands', '-16k', ['-DXNU_ARM64_16K_PAGES=1']),
+    ):
         source = stage / 'tests' / f'{name}.cpp'
+        name += suffix
         executable = stage / f'{name}-host-test'
-        command = [*compiler, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+        command = [*compiler, *flags, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
                    '-Wno-unused-parameter', '-Wno-unused-function', '-Wno-unused-variable',
                    str(source), '-o', str(executable)]
         compiled = subprocess.run(command, env=host_env, text=True,
@@ -85,7 +92,7 @@ def run_host_tests(stage, output_dir, patches=PATCHES):
         if tested.returncode:
             raise SystemExit(f'{name} host test failed ({tested.returncode}):\n{tested.stdout[-6000:]}')
         print(tested.stdout, end='')
-        report['tests'].append({'source': f'tests/{name}.cpp', 'command': command, 'passed': True})
+        report['tests'].append({'source': f'tests/{source.name}', 'command': command, 'passed': True})
     report['inputs_sha256'] = {
         str(path.relative_to(stage)): sha(path)
         for path in sorted(stage.rglob('*')) if path.suffix in ('.cpp', '.h')

@@ -1,0 +1,88 @@
+Subject: [PATCH] tb710fu: match UFS DMA translations to the XNU page granule
+Origin-Commit: 1538fecc3753dd1b8118d01dd27686332614a3cf
+Upstream-Ref: UniXNU/ShengUfs@8f7ea0f20edef952a62233275c2e1ac659f281e2
+
+On a 4 KiB kernel the first aligned 4 KiB translation says nothing about
+the next three pages. Validate each mapping for both reads and writes.
+Native 16 KiB pages retain the aligned fast path. Exercise strided physical
+pages and a missing mapping at every offset inside an aligned 16 KiB span.
+
+diff --git a/RootCommands.h b/RootCommands.h
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -498,14 +498,21 @@
+ // pages merged. 0 when the buffer does not qualify (not page aligned, a partial page, longer than kXferMax, an unreachable page, more
+ // than kMaxPrds entries): the caller then uses the slot's data area.
+ static constexpr uint32_t kUfsBlockBytes = 4096;
++// Aligned virtual addresses do not guarantee consecutive physical pages.
++// No build flag means the 4 KiB kernel. Keep block merging after translation.
++#if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
+ static constexpr uint32_t kUfsCpuPageBytes = 16 * 1024;
++#else
++static constexpr uint32_t kUfsCpuPageBytes = kUfsBlockBytes;
++#endif
+
+ static unsigned hostBuildPrdsToTable (const void *buffer, uint64_t bytes, uint32_t *table)
+ {
+   if (!gZeroCopy || (reinterpret_cast<uintptr_t> (buffer) & (kUfsBlockBytes - 1)) || !bytes ||
+       (bytes & (kUfsBlockBytes - 1)) || bytes > kXferMax) return 0;
+   const uintptr_t virtualAddress = reinterpret_cast<uintptr_t> (buffer);
+-  const bool useCpuPages = !(virtualAddress & (kUfsCpuPageBytes - 1)) && !(bytes & (kUfsCpuPageBytes - 1));
++  const bool useCpuPages = kUfsCpuPageBytes > kUfsBlockBytes &&
++                           !(virtualAddress & (kUfsCpuPageBytes - 1)) && !(bytes & (kUfsCpuPageBytes - 1));
+   const uint32_t step = useCpuPages ? kUfsCpuPageBytes : kUfsBlockBytes;
+   unsigned count = 0;
+   uint64_t prevAddr = 0;
+diff --git a/tests/RootCommands.cpp b/tests/RootCommands.cpp
+--- a/tests/RootCommands.cpp
++++ b/tests/RootCommands.cpp
+@@ -146,7 +146,8 @@
+   reset();
+   const unsigned freeBefore=ufs_test_free_slots();
+   uint8_t *p=memory+kExtraDataOffset;
+-  if (!(reinterpret_cast<uintptr_t>(p)&(kUfsCpuPageBytes-1))) p+=kUfsBlockBytes;
++  constexpr unsigned group=16384;
++  if (!(reinterpret_cast<uintptr_t>(p)&(group-1))) p+=kUfsBlockBytes;
+   translations=failAt=misalign=0;
+   stride=1;
+   testDmaAddress=mapPage;
+@@ -177,13 +178,37 @@
+   // A 16 KiB-aligned buffer translates once per CPU page and still merges
+   // adjacent pages into the controller's 256 KiB PRDT entries.
+   const uintptr_t baseAddress=reinterpret_cast<uintptr_t>(memory+kExtraDataOffset);
+-  uint8_t *p16=memory+kExtraDataOffset+((kUfsCpuPageBytes-(baseAddress&(kUfsCpuPageBytes-1)))&(kUfsCpuPageBytes-1));
++  uint8_t *p16=memory+kExtraDataOffset+((group-(baseAddress&(group-1)))&(group-1));
+   translations=0; stride=1;
+   misalign=unsigned((kUfsCpuPageBytes-((gHost.phys+kExtraDataOffset+uint64_t(p16-(memory+kExtraDataOffset)))&(kUfsCpuPageBytes-1)))&(kUfsCpuPageBytes-1));
+   assert(hostBuildPrdsToTable(p16,kXferMax,table.data())==4);
+   assert(translations==kXferMax/kUfsCpuPageBytes);
+   for (unsigned i=0;i<4;++i) assert(table[4*i+3]==kPrdMax-1);
+-  misalign=0;
++  // Both ends of the first translation are 16 KiB aligned. The next
++  // physical page is deliberately not adjacent. Test sizing and encoding.
++  stride=2;
++  const uint64_t scattered=gHost.phys+kExtraDataOffset+uint64_t(p16-(memory+kExtraDataOffset))*stride;
++  misalign=unsigned((group-(scattered&(group-1)))&(group-1));
++  assert(!((scattered+misalign)&(group-1)));
++#if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
++  constexpr unsigned page=16384;
++#else
++  constexpr unsigned page=4096;
++#endif
++  assert(hostBuildPrdsToTable(p16,group,nullptr)==group/page);
++  translations=0;
++  assert(hostBuildPrdsToTable(p16,group,table.data())==group/page);
++  assert(translations==group/page);
++  for (unsigned i=0;i<group/page;++i) {
++    const uint64_t address=table[4*i]|(uint64_t(table[4*i+1])<<32);
++    assert(address==scattered+misalign+i*page*stride && table[4*i+3]==page-1);
++  }
++  for (unsigned hole=1;hole<=group/page;++hole) {
++    translations=0; failAt=hole;
++    assert(hostBuildPrdsToTable(p16,group,table.data())==0 && translations==hole);
++  }
++  misalign=failAt=0;
++  assert(table.back()==0x513177ac);
+
+   // A mapping lost between sizing and encoding must never ring the doorbell.
+   stride=1;
