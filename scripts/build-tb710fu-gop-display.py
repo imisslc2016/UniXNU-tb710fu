@@ -273,6 +273,7 @@ extern "C" void tb710fu_dpu_ubwc_note_slot(unsigned,uint64_t);
 extern "C" bool tb710fu_dpu_ubwc_get_slot(unsigned,uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint64_t *,uint64_t *,uint64_t *);
 extern "C" bool tb710fu_dpu_ubwc_get_slot_any(unsigned,uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint64_t *,uint64_t *,uint64_t *);
 extern "C" void tb710fu_dpu_ubwc_try_mark_written(unsigned,uint64_t,uint32_t,uint32_t,uint32_t);
+extern "C" int tb710fu_panel_fit_inset(uint32_t x, uint32_t y);
 extern "C" uint32_t tb710fu_dpu_ubwc_static_ctrl(void);
 extern "C" void tb710fu_dpu_ubwc_note_flip(bool,uint32_t);
 struct NativeAdrenoSurfaceFenceInfo {{uint32_t global_submitted,global_retired,ring_done[2],surf_target[2],recovery_epoch,detail_state,flags;}};
@@ -929,7 +930,8 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));\n',
          '        const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));\n'
          '        const bool directScanout=directOn && !half && !gpuBypass && !latchRequest;\n'
-         '        if(!gpuBypass && !directScanout && !native_legacy_prepare_scanout()) {\n'
+         '        const bool cpuLayout=!half && (rotFlags || isScaled || isSubDest);\n'
+         '        if(!gpuBypass && !directScanout && !cpuLayout && !native_legacy_prepare_scanout()) {\n'
          '            native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
          '        }\n'
          '        noteSurface(surface,memory);\n'),
@@ -1264,6 +1266,17 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
     # kVig={0x4000,0x6000} / kCtlFlush=0x15018 / mask=0x3 (v36 flipped only the left half of
     # the 3200x2000 dual-LM panel while the right half stayed on the UEFI splash).
     direct_patches = (
+        # Give the compositor a full-frame target before the panel's hotplug.
+        # Only adjust the built-in panel's rotation policy here.
+        ('        publishOneLayer();\n',
+         '#if !defined(NATIVE_LEGACY_MACOS) || !NATIVE_LEGACY_MACOS\n'
+         '        publishOneLayer();\n'
+         '#endif\n'),
+        ('        OSDictionary *layers=OSDictionary::withCapacity(1);\n',
+         '        OSDictionary *layers=OSDictionary::withCapacity(2);\n'),
+        ('        if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);\n',
+         '        if(layers && count && layers->setObject("MaxNumLayers",count) &&\n'
+         '           layers->setObject("FullFrameRequired",count))setProperty("IOMFBNumLayers",layers);\n'),
         ('    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;\n',
          '    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;\n'
          '    struct TbDirectPipe { uint32_t addrOff; uint32_t strideOff; uint32_t delta; uint32_t flushBit; };\n'
@@ -1561,7 +1574,16 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         # registers its buffer-release callback at display+0x2098 (eliminating relbuf=0 stalls).
         ('                if(valid)native_legacy_hotplug_notify(this,1);\n',
          '                if(valid && legacyRelbufInfoEnabled())setProperty("SupportRelbufInfoCb",1ULL,32);\n'
-         '                if(valid){unsigned norot=1;PE_parse_boot_argn("tb710fu-fb-norot",&norot,sizeof(norot));if(norot)setProperty("IOMFBSupportsRotation",kOSBooleanFalse);}\n'
+         '                if(valid) {\n'
+         '                    publishOneLayer();\n'
+         '                    unsigned norot=1;\n'
+         '                    PE_parse_boot_argn("tb710fu-fb-norot",&norot,sizeof(norot));\n'
+         '                    if(norot) {\n'
+         '                        setProperty("IOMFBSupportsRotation",kOSBooleanFalse);\n'
+         '                        setProperty("SupportsRotation",kOSBooleanFalse);\n'
+         '                        setProperty("IOMFBDisableFlip",kOSBooleanTrue);\n'
+         '                    }\n'
+         '                }\n'
          '                if(valid)native_legacy_hotplug_notify(this,1);\n'),
     )
     for before, after in direct_patches:
@@ -1720,6 +1742,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          'volatile uint32_t native_legacy_scan_return[3];\n'
          'volatile uint32_t native_legacy_frame_lag[8];\n'
          'volatile uint64_t native_legacy_pipe_stats[8];\n'
+         'volatile uint32_t native_legacy_transform[9];\n'
          'volatile uint64_t native_legacy_fwait_stats[12];\n'
          'volatile uint64_t native_legacy_e1_stats[8];\n'
          '}\n'),
@@ -2190,9 +2213,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        if(optN[0] || optN[1] || optN[2])return;\n'
          '        uint32_t drectN[4]={0,0,width,height};\n'
          '        memcpy(drectN,reinterpret_cast<const unsigned char *>(next)+kRequestRect1,sizeof(drectN));\n'
-         '        if(drectN[0]!=0 || drectN[1]!=0 || drectN[2]!=width || drectN[3]!=height)return;\n'
          '        uint32_t srect[4]={0,0,width,height};\n'
          '        memcpy(srect,reinterpret_cast<const unsigned char *>(next)+kRequestRect0,sizeof(srect));\n'
+         '        if((drectN[0] || drectN[1] || drectN[2]!=width || drectN[3]!=height) &&\n'
+         '           !(tb710fu_gop_desktop_inset(width,height,srect,drectN,optN) &&\n'
+         '             tb710fu_panel_fit_inset(drectN[0],drectN[1])))return;\n'
          '        const uint32_t srcEndW=srect[0]+srect[2],srcEndH=srect[1]+srect[3];\n'
          '        const bool isScaled=(srect[0]!=0 || srect[1]!=0 || srect[2]!=width || srect[3]!=height);\n'
          '        if(isScaled && tbVigSavedCount!=4u)return;\n'
@@ -2365,8 +2390,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            }\n'),
         ('        directToBoot();\n'
          '        stat(7);note(7,-1,request);\n',
-         '        directToBoot();\n'
-         '        noteScanTaken(request,scanBlankPtr());\n'
+         '        if(!cpuLayout) { directToBoot();noteScanTaken(request,scanBlankPtr()); }\n'
          '        stat(7);note(7,-1,request);\n'),
         ('            shadowValid=false;transferred=true;countFormat(9);\n'
          '            native_legacy_transfer_observed(kIOReturnSuccess,request,length);\n'
@@ -2700,7 +2724,9 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        memcpy(optW,reinterpret_cast<const unsigned char *>(request)+kRequestOptions,sizeof(optW));\n'
          '        const uint32_t rotFlags=(optW[0] && !optW[1] && !optW[2])?optW[0]:((!optW[0] && optW[1] && !optW[2])?optW[1]:0u);\n'
          '        const uint32_t srcEndW=srect[0]+srect[2],srcEndH=srect[1]+srect[3];\n'
-         '        const bool isSubDest=(drect[0]!=0 || drect[1]!=0 || drect[2]!=width || drect[3]!=height);\n'
+         '        const bool isSubDest=(drect[0] || drect[1] || drect[2]!=width || drect[3]!=height) &&\n'
+         '            !(tb710fu_gop_desktop_inset(width,height,srect,drect,optW) &&\n'
+         '              tb710fu_panel_fit_inset(drect[0],drect[1]));\n'
          '        const bool isScaled=(srect[0]!=0 || srect[1]!=0 || srect[2]!=width || srect[3]!=height);\n'
          '        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
          '        uint64_t sourceBaseOffset=native_legacy_surface_base_offset(surface);\n'
@@ -2747,15 +2773,12 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
          '        }\n'
          '        if(isSubDest && !rotFlags) {\n'
-         '            if(!directBoot && mdp){flip(tbDirectBootIova,tbDirectBootStride);directBoot=true;shownSlot=-1;}\n'
-         '            flush_dcache64((addr64_t)sourcePixels,(unsigned)sourceBytes,false);\n'
          '            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
          '            if(!native_legacy_copy_dstrect_scanout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
          '                bootMapping->getLength(),video.v_rowBytes,width,height,sourcePixels,sourceBytes,sourceStride,srect,drect)) {\n'
          '                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
          '            }\n'
-         '            __asm__ volatile("dsb sy" ::: "memory");\n'
-         '            native_legacy_blank_power(false);\n'
+         '            publishTransformed(request,1u,rotFlags,srect,drect);\n'
          '            {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}\n'
          '            shadowValid=false;transferred=true;countFormat(8);\n'
          '            native_legacy_transfer_observed(kIOReturnSuccess,request,length);\n'
@@ -2763,16 +2786,13 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            return;\n'
          '        }\n'
          '        if(rotFlags) {\n'
-         '            if(!directBoot && mdp){flip(tbDirectBootIova,tbDirectBootStride);directBoot=true;shownSlot=-1;}\n'
-         '            flush_dcache64((addr64_t)sourcePixels,(unsigned)sourceBytes,false);\n'
          '            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
          '            if(!native_legacy_copy_rotated_scanout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
          '                bootMapping->getLength(),video.v_rowBytes,sourcePixels,sourceBytes,sourceStride,\n'
          '                width,height,srect[0],srect[1],srect[2],srect[3],rotFlags)) {\n'
          '                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
          '            }\n'
-         '            __asm__ volatile("dsb sy" ::: "memory");\n'
-         '            native_legacy_blank_power(false);\n'
+         '            publishTransformed(request,0u,rotFlags,srect,drect);\n'
          '            {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}\n'
          '            shadowValid=false;transferred=true;countFormat(8);\n'
          '            native_legacy_transfer_observed(kIOReturnSuccess,request,length);\n'
@@ -2780,21 +2800,42 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            return;\n'
          '        }\n'
          '        if(isScaled) {\n'
-         '            flush_dcache64((addr64_t)sourcePixels,(unsigned)sourceBytes,false);\n'
          '            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
          '            if(!native_legacy_copy_scaled_scanout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
          '                bootMapping->getLength(),video.v_rowBytes,sourcePixels,sourceBytes,sourceStride,\n'
          '                width,height,srect[0],srect[1],srect[2],srect[3])) {\n'
          '                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
          '            }\n'
-         '            __asm__ volatile("dsb sy" ::: "memory");\n'
-         '            native_legacy_blank_power(false);\n'
+         '            publishTransformed(request,2u,rotFlags,srect,drect);\n'
          '            {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}\n'
          '            shadowValid=false;transferred=true;countFormat(8);\n'
          '            native_legacy_transfer_observed(kIOReturnSuccess,request,length);\n'
          '            finishTransfer(request,false,mach_absolute_time());\n'
          '            return;\n'
          '        }\n'),
+        ('    void directToBoot() {\n',
+         '    // A software transform is a live display update, never a panel blank.\n'
+         '    // Retain the displayed slot until the complete replacement is visible.\n'
+         '    void publishTransformed(const OriginalLegacySwapRequest *request, uint32_t kind, uint32_t flags,\n'
+         '                            const uint32_t src[4], const uint32_t dst[4]) {\n'
+         '        __asm__ volatile("dsb sy" ::: "memory");\n'
+         '        if(!directBoot && mdp) {\n'
+         '            flip(tbDirectBootIova,tbDirectBootStride);\n'
+         '            directBoot=true;\n'
+         '            shownSlot=-1;\n'
+         '            native_legacy_direct[8]=native_legacy_direct[8]+1;\n'
+         '            native_legacy_transform[3]=native_legacy_transform[3]+1;\n'
+         '        }\n'
+         '        noteScanTaken(request,scanBlankPtr());\n'
+         '        native_legacy_blank_power(false);\n'
+         '        native_legacy_transform[4]=flags;\n'
+         '        native_legacy_transform[5]=src[2];\n'
+         '        native_legacy_transform[6]=src[3];\n'
+         '        native_legacy_transform[7]=dst[2];\n'
+         '        native_legacy_transform[8]=dst[3];\n'
+         '        native_legacy_transform[kind]=native_legacy_transform[kind]+1;\n'
+         '    }\n'
+         '    void directToBoot() {\n'),
     )
     for before, after in scaling_patches:
         if text.count(before) != 1:
@@ -2961,6 +3002,7 @@ def main():
         'archive': str(archive),
         'archive_sha256': digest,
         'layout_header_sha256': sha(device / 'package/GopDisplayLayout.h'),
+        'power_header_sha256': sha(device / 'package/GopPanelPower.h'),
         'timing_header_sha256': sha(device / 'package/GopDisplayTiming.h'),
         'latch_header_sha256': sha(device / 'package/NativeLatchSchedule.h'),
         'gop_revision': expected_gop,

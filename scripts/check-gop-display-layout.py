@@ -42,7 +42,7 @@ def check_generated_display():
         'if(latchRequest && latchTimer && mdp && tbDirectLatchReady())',
         'if(mdp[tbDirectCtlFlush[c]/4u]&tbDirectFlushMask)return false;',
         'if(pending){latchTimer->setTimeoutUS(late?8000:150);return;}',
-        'if(!retireSwap(request,true,latchNow))return;',
+        '(void)retireSwap(request,true,latchNow);',
         'mdp[0x350acu/4u]==tbFlipFrame[0] || mdp[0x360acu/4u]==tbFlipFrame[1]',
         'tbEnsureDirectCoherent(slot,planeOffset,planeBytes);',
         'native_legacy_pages_uncached(directPages,count)',
@@ -50,8 +50,15 @@ def check_generated_display():
         '"Presentation_time","Presentation_delta","Requested_presentation"',
         'native_legacy_relbufinfo_notify_dispatch(this,swapID,absTs,absTs)',
         'tb710fu_period_observe(&periodEst,latchNow,lastConfirmedLatchAbs,vsyncInterval)',
-        'native_adreno_surface_fence(slot->physical,slot->midPhysical,slot->lastPhysical,&sfi)',
+        'qFirst=slot->physical,qMid=slot->midPhysical,qLast=slot->lastPhysical',
+        'tb710fu_dpu_ubwc_get_slot_any(unsigned(sIdx)',
+        'qFirst=cFirst;qMid=cMid;qLast=cLast;',
+        'native_adreno_surface_fence(qFirst,qMid,qLast,&sfi)',
         'native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf)',
+        'tb710fu_gop_desktop_inset(width,height,srect,drectN,optN)',
+        'tb710fu_gop_desktop_inset(width,height,srect,drect,optW)',
+        'tb710fu_panel_fit_inset(drectN[0],drectN[1])',
+        'tb710fu_panel_fit_inset(drect[0],drect[1])',
         'if(gopDirectPipeline)tryStageNext();',
         'if(stagedReady)flipStagedNow();',
         't[6]=(uint8_t)((preferred?0x80u:0u)|aspect);',
@@ -60,7 +67,7 @@ def check_generated_display():
         'native_legacy_surface_base_offset(surface)',
         'sourceAddress+sourceOffset',
         'sourceBytes,sourceStride,width,height',
-        'flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3])',
+        'flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3],slot)',
         'sourceOffset+uint64_t(y)*shownStride',
     )
     missing = [marker for marker in required if marker not in transformed]
@@ -89,13 +96,29 @@ def check_generated_display():
     if index == -1:
         raise SystemExit('pixel observation must surround the CPU copy and finish before the swap retires')
 
+    # Full-frame composition and the absence of an inline rotator must
+    # be visible when the panel is announced, not after its first swap.
+    start_hardware = transformed.index('bool startHardware() override')
+    hotplug = transformed.index('native_legacy_hotplug_notify(this,1);', start_hardware)
+    for prop in ('publishOneLayer();', '"IOMFBSupportsRotation",kOSBooleanFalse',
+                 '"SupportsRotation",kOSBooleanFalse', '"IOMFBDisableFlip",kOSBooleanTrue'):
+        if prop not in transformed[start_hardware:hotplug]:
+            raise SystemExit(f'late or missing panel property: {prop}')
+    if 'layers->setObject("FullFrameRequired",count)' not in transformed:
+        raise SystemExit('compositor may submit a partial layer')
+    # The staged path must release the buffer matching the confirmed
+    # latch before moving the pending frame into the active pipe.
+    start = transformed.index('shownSlot=pendingSlot;pendingSlot=-1;')
+    end = transformed.index('if(stagedReady)flipStagedNow();', start)
+    if 'retireSwap(request,true,latchNow)' not in transformed[start:end]:
+        raise SystemExit('staged flip precedes the retirement of the latched surface')
     direct_order = (
         'const bool directScanout=',
-        '!directScanout && !native_legacy_prepare_scanout()',
+        '!directScanout && !cpuLayout && !native_legacy_prepare_scanout()',
         'if(directScanout) {',
         'const int slot=directSlot(surface,memory);',
         'if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr)) {transferred=true;return;}',
-        'flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3])',
+        'flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3],slot)',
     )
     index = 0
     for marker in direct_order:
@@ -104,10 +127,24 @@ def check_generated_display():
             raise SystemExit('direct scanout must check the fence before flipping')
         index = position + len(marker)
     direct_start = transformed.find('if(directScanout) {')
-    flip_pos = transformed.find('flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3])', direct_start)
+    flip_pos = transformed.find('flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3],slot)', direct_start)
     if 'native_legacy_prepare_scanout()' in transformed[direct_start:flip_pos]:
         raise SystemExit('direct scanout must not busy-spin in native_legacy_prepare_scanout before flip')
-    return len(required) + 2
+    transform = transformed[transformed.index('void publishTransformed('):
+                            transformed.index('void directToBoot()')]
+    present = transformed[direct_start:transformed.index('const uint64_t sampleFrame=', direct_start)]
+    if ('native_legacy_blank_power(true)' in transform or 'tb710fu_gop_blank_now()' in transform or
+            transform.index('dsb sy') > transform.index('flip(tbDirectBootIova,') or
+            'if(!cpuLayout) { directToBoot();' not in present):
+        raise SystemExit('transform hands off an empty or unfinished frame')
+    if present.count('flush_dcache64((addr64_t)sourcePixels') != 1:
+        raise SystemExit('CPU transform must synchronize its source exactly once')
+    for index, op in enumerate(('rotated', 'dstrect', 'scaled')):
+        pos = present.index('if(!native_legacy_copy_' + op + '_scanout(')
+        commit = present.index('publishTransformed(request,' + str(index) + 'u,', pos)
+        if commit >= present.index('finishTransfer(', pos):
+            raise SystemExit('completed transform missing before buffer retirement: ' + op)
+    return len(required) + 13
 
 
 def main():
