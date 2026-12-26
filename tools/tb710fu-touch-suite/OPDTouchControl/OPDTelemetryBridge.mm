@@ -175,32 +175,23 @@ static const char *const kTsensNames[49] = {
     kern_return_t kr = MACH_PORT_VALID(_cpuHost)
         ? host_processor_info(_cpuHost, PROCESSOR_CPU_LOAD_INFO, &numCpus, &cpuInfo, &numCpuInfo)
         : KERN_INVALID_NAME;
-    if (kr != KERN_SUCCESS || !cpuInfo) {
+    if (kr != KERN_SUCCESS || !cpuInfo || !numCpus || numCpus > numCpuInfo / CPU_STATE_MAX) {
+        if (kr == KERN_SUCCESS && cpuInfo && numCpuInfo)
+            vm_deallocate(mach_task_self(), (vm_address_t)cpuInfo, sizeof(integer_t) * numCpuInfo);
         [self releaseCpuHost];
         if (outTotal) *outTotal = 0.0;
         return @[];
     }
     NSMutableArray<NSNumber *> *arr = [NSMutableArray arrayWithCapacity:numCpus];
-    double sumInUse = 0.0, sumTotal = 0.0;
+    uint64_t sumInUse = 0, sumTotal = 0;
     for (natural_t i = 0; i < numCpus; ++i) {
-        integer_t user = cpuInfo[CPU_STATE_MAX * i + CPU_STATE_USER];
-        integer_t sys  = cpuInfo[CPU_STATE_MAX * i + CPU_STATE_SYSTEM];
-        integer_t nice = cpuInfo[CPU_STATE_MAX * i + CPU_STATE_NICE];
-        integer_t idle = cpuInfo[CPU_STATE_MAX * i + CPU_STATE_IDLE];
-        double inUse = (double)(user + sys + nice);
-        double total = inUse + (double)idle;
-        if (_prevCpuInfo && i < _prevCpuCount) {
-            integer_t pu = _prevCpuInfo[CPU_STATE_MAX * i + CPU_STATE_USER];
-            integer_t ps = _prevCpuInfo[CPU_STATE_MAX * i + CPU_STATE_SYSTEM];
-            integer_t pn = _prevCpuInfo[CPU_STATE_MAX * i + CPU_STATE_NICE];
-            integer_t pi = _prevCpuInfo[CPU_STATE_MAX * i + CPU_STATE_IDLE];
-            inUse = (double)((user - pu) + (sys - ps) + (nice - pn));
-            total = inUse + (double)(idle - pi);
-        }
-        double frac = (total > 0.0 && inUse >= 0.0) ? MIN(MAX(inUse / total, 0.0), 1.0) : 0.0;
+        const auto offset = CPU_STATE_MAX * i;
+        const auto ticks = tbCpuTicks(cpuInfo + offset,
+            _prevCpuInfo && i < _prevCpuCount ? _prevCpuInfo + offset : nullptr);
+        const double frac = ticks.total ? (double)ticks.busy / ticks.total : 0.0;
         [arr addObject:@(frac)];
-        sumInUse += MAX(inUse, 0.0);
-        sumTotal += MAX(total, 0.0);
+        sumInUse += ticks.busy;
+        sumTotal += ticks.total;
     }
     if (_prevCpuInfo) {
         vm_deallocate(mach_task_self(), (vm_address_t)_prevCpuInfo, sizeof(integer_t) * _prevCpuInfoCnt);
@@ -208,7 +199,7 @@ static const char *const kTsensNames[49] = {
     _prevCpuInfo = cpuInfo;
     _prevCpuInfoCnt = numCpuInfo;
     _prevCpuCount = numCpus;
-    if (outTotal) *outTotal = (sumTotal > 0.0) ? MIN(MAX(sumInUse / sumTotal, 0.0), 1.0) : 0.0;
+    if (outTotal) *outTotal = sumTotal ? (double)sumInUse / sumTotal : 0.0;
     return arr;
 }
 

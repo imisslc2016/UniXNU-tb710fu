@@ -6,6 +6,20 @@
 
 int main() {
     @autoreleasepool {
+        integer_t first[CPU_STATE_MAX] = {}, second[CPU_STATE_MAX] = {};
+        first[CPU_STATE_USER] = INT32_MAX;
+        first[CPU_STATE_SYSTEM] = -2;
+        first[CPU_STATE_IDLE] = -4;
+        second[CPU_STATE_USER] = INT32_MIN;
+        second[CPU_STATE_SYSTEM] = 1;
+        second[CPU_STATE_IDLE] = 2;
+        second[CPU_STATE_NICE] = 2;
+        const auto absolute = tbCpuTicks(first, nullptr);
+        assert(absolute.busy == uint64_t(INT32_MAX) + UINT32_MAX - 1);
+        assert(absolute.total == absolute.busy + UINT32_MAX - 3);
+        const auto delta = tbCpuTicks(second, first);
+        assert(delta.busy == 6 && delta.total == 12);
+        assert(tbCpuTicks(second, second).total == 0);
         NSMutableDictionary *d = [@{ @"Voltage":@4000, @"InstantAmperage":@4294966796u,
             @"Tb710fuBatteryPowerValid":@YES, @"ExternalConnected":@YES, @"IsCharging":@YES,
             @"Tb710fuUsbRealType":@8, @"Tb710fuUsbInputVoltageMv":@8900,

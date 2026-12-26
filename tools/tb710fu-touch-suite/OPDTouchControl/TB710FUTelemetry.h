@@ -3,6 +3,22 @@
 #pragma once
 #import "OPDTelemetryBridge.h"
 #import "../TB710FUPower.h"
+#include <mach/processor_info.h>
+
+struct TBCpuTicks {
+    uint64_t busy, total;
+};
+
+// Mach provides 32-bit counters in an integer_t array. Compute each
+// delta modulo 2^32 and only then widen for the per-core and total sums.
+static inline TBCpuTicks tbCpuTicks(const integer_t *current, const integer_t *previous) {
+    const auto elapsed = [&](int state) -> uint64_t {
+        const uint32_t start = previous ? static_cast<uint32_t>(previous[state]) : 0;
+        return static_cast<uint32_t>(current[state]) - start;
+    };
+    const uint64_t busy = elapsed(CPU_STATE_USER) + elapsed(CPU_STATE_SYSTEM) + elapsed(CPU_STATE_NICE);
+    return {busy, busy + elapsed(CPU_STATE_IDLE)};
+}
 
 static void readTbPower(OPDCoreTelemetrySample *s, NSDictionary *d) {
     s.batValid = d[@"CurrentCapacity"] != nil;
