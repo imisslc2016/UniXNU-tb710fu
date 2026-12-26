@@ -63,7 +63,8 @@ tb710fu-touch=3 tb710fu-keys=1
 > already passes `--no-data-reset`; only reach for the lower-level
 > `package_pl16_v6.py` when a reset is genuinely wanted.
 | `apfs-boot-shim=1` | `1` | Stages `/usr/libexec/apfs_boot_util` shim from the addon. |
-| `disable-watchdogd=1` | `1` | Writes `launchd` override and arms the kernel guard suppressing `watchdogd` critical-exit panics. |
+| `disable-watchdogd=1` | `1` | Arms the kernel guard for a critical exit by `watchdogd` on this board. Leaves the launchd database and Remote Login untouched. |
+| `disable-jobs` | absent | Optional comma-separated first-boot job labels. Only seeds a missing launchd database. Existing XML or binary preferences win. |
 | `aks=1 aks-sls=3` | `1 / 3` | Enables `AppleKeyStore` software state provider. |
 | `no-lc=1` | `1` | Skips launch constraints enforcement for unsigned/port daemons. |
 | `smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1` | `1` | Enables 8-core SMP bring-up and SPI/self IPI delivery. |

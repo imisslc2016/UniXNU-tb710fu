@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Adapted from UniXNU/UniXNU-sheng@1108068537d5396edb2c63b2f8c6f5b97b0a4bbc,
 // package/BootWatchdogPolicy.c. Runs after writable Data + firmlinks mount,
-// before /sbin/launchd exec, to write disabled.plist when disable-watchdogd=1.
+// before /sbin/launchd exec, to prepare networking and optional first-boot job overrides.
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/sysproto.h>
 #include <sys/fcntl.h>
+#include <sys/stdio.h>
 #include <sys/stat.h>
 #include <sys/vnode.h>
 #include <sys/vnode_if.h>
@@ -39,11 +40,6 @@ static const char policy_head[] =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     "<plist version=\"1.0\"><dict>";
-static const char policy_watchdogd[] =
-    "<key>com.apple.watchdogd</key><true/>"
-    "<key>com.apple.lskdd</key><true/>"
-    "<key>com.apple.CSCSupportd</key><true/>"
-    "<key>com.apple.mdmclient.daemon.runatboot</key><true/>";
 static const char policy_tail[] = "</dict></plist>\n";
 
 static void
@@ -1233,9 +1229,7 @@ probe_path(proc_t p, user_addr_t scratch, const char *path)
 int
 native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
 {
-    unsigned enabled = 0;
     char jobs[256] = { 0 };
-    PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled));
     PE_parse_boot_arg_str("disable-jobs", jobs, sizeof(jobs));
 
     /* Non-fatal P0-5 diagnostic: verify Preboot & Cryptexes/OS visibility before launchd. */
@@ -1248,53 +1242,53 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     seed_preferred_order(p, scratch);
     install_bt_power_agent(p, scratch);
 
-    if (!enabled && !jobs[0]) {
-        tb710fu_watchdog_policy_status = 0;
-        if (tb710fu_cdc_notify_root_ready) {
-            tb710fu_cdc_notify_root_ready();
-        }
-        return 0;
-    }
+    /* The watchdogd exit guard is independent (platform patch 0015).
+     * launchd owns this database, including the user's Remote Login setting.
+     * Only an explicit disable-jobs list may seed an absent database. */
+    int error = 0;
+    const char *labels = jobs;
+    while (*labels == ',') ++labels;
+    if (!*labels) goto notify;
 
     char policy[2048];
     policy[0] = '\0';
     strlcat(policy, policy_head, sizeof(policy));
-    if (enabled) {
-        strlcat(policy, policy_watchdogd, sizeof(policy));
+    for (const char *c = labels; *c;) {
+        if ((error = append_job(policy, sizeof(policy), &c)) != 0) goto notify;
     }
-    int error = 0;
-    for (const char *c = jobs; *c;) {
-        if ((error = append_job(policy, sizeof(policy), &c)) != 0) {
-            tb710fu_watchdog_policy_status = error;
-            printf("TB710FU boot-policy: invalid disable-jobs (%d)\n", error);
-            return error;
-        }
+    if (strlcat(policy, policy_tail, sizeof(policy)) >= sizeof(policy)) {
+        error = ENAMETOOLONG;
+        goto notify;
     }
-    strlcat(policy, policy_tail, sizeof(policy));
 
     int32_t result = 0;
     int fd = -1;
     const char *directory = "/private/var/db/com.apple.xpc.launchd";
     const char *path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
-    if ((error = copyout(directory, scratch, strlen(directory) + 1)) != 0) {
-        goto done;
-    }
+    const char *tmp = "/private/var/db/com.apple.xpc.launchd/.tb710fu-disabled.seed";
+    if ((error = copyout(directory, scratch, strlen(directory) + 1)) != 0) goto notify;
     struct mkdir_args md = { .path = scratch, .mode = 0755 };
     error = mkdir(p, &md, &result);
-    if (error && error != EEXIST) {
-        goto done;
+    if (error && error != EEXIST) goto notify;
+
+    /* Leave an existing database and migration marker untouched, in any
+     * format. RENAME_EXCL also protects a file created after this lookup. */
+    if ((error = copyout(path, scratch + 0x100, strlen(path) + 1)) != 0) goto notify;
+    struct open_args lookup = { .path = scratch + 0x100, .flags = O_RDONLY | O_NOFOLLOW };
+    error = open(p, &lookup, &result);
+    if (!error) {
+        struct close_args cl = { .fd = result };
+        error = sys_close(p, &cl, &result);
+        goto notify;
     }
-    if ((error = copyout(path, scratch, strlen(path) + 1)) != 0) {
-        goto done;
-    }
+    if (error != ENOENT) goto notify;
+    if ((error = copyout(tmp, scratch, strlen(tmp) + 1)) != 0) goto notify;
     struct open_args op = {
         .path = scratch,
-        .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
+        .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
         .mode = 0644,
     };
-    if ((error = open(p, &op, &result)) != 0) {
-        goto done;
-    }
+    if ((error = open(p, &op, &result)) != 0) goto notify;
     fd = result;
     for (size_t sent = 0, policy_len = strlen(policy); sent < policy_len;) {
         size_t piece = policy_len - sent < 0x1f0 ? policy_len - sent : 0x1f0;
@@ -1343,6 +1337,20 @@ done:
         }
     }
     if (!error) {
+        struct renameatx_np_args publish = {
+            .fromfd = AT_FDCWD, .from = scratch,
+            .tofd = AT_FDCWD, .to = scratch + 0x100, .flags = RENAME_EXCL,
+        };
+        error = renameatx_np(p, &publish, &result);
+    }
+    if (error) {
+        /* Only our successful exclusive open can reach this cleanup. */
+        struct unlink_args cleanup = { .path = scratch };
+        (void)unlink(p, &cleanup, &result);
+        if (error == EEXIST) error = 0;
+        goto notify;
+    }
+    {
         const char *marker = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
         error = copyout(marker, scratch, strlen(marker) + 1);
         if (!error) {
@@ -1360,15 +1368,9 @@ done:
             }
         }
     }
+    printf("TB710FU boot-policy: seed launchd overrides status=%d\n", error);
+notify:
     tb710fu_watchdog_policy_status = error;
-    printf("TB710FU boot-policy: disable-watchdogd=%u status=%d\n", enabled, error);
-    if (!error && enabled == 1u) {
-        /* The plist only gates launchd's job import; pl45b showed the job still ran
-         * (exec pid 84/239 watchdogd) and its brk #1 exit panicked the kernel. The
-         * kernel side of the same boot argument (patch 0050) is what keeps that exit
-         * from becoming a panic, so report both halves in one place. */
-        printf("TB710FU boot-policy: launchd override written; kernel watchdogd exit guard armed\n");
-    }
     if (tb710fu_cdc_notify_root_ready) {
         tb710fu_cdc_notify_root_ready();
     }
