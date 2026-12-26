@@ -133,7 +133,7 @@ tb710fu-touch=3 tb710fu-keys=1
 | `tb710fu-cpufreq-frame-pct` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Frame-pacing CPUFreq boost percentage (tuning override). |
 | `tb710fu-cpufreq-min` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Manual CPUFreq minimum floor override in MHz for experiments. |
 | `tb710fu-cpufreq-peer` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Peer-cluster CPUFreq coupling override for experiments. |
-| `tb710fu-cpufreq-turbo` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Experimental opt-in for A720 turbo OPP rows on EPSS domains d1 and d3. |
+| `tb710fu-cpufreq-turbo` | `u32` | `1` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Use A720 turbo OPP rows on EPSS domains d1 and d3 (0 disables them). |
 | `tb710fu-gop` | `u32` | `0` | L1 | no | `GopDisplayStart.cpp` | Start TB710FU IOMobileFramebuffer GOP display adapter. |
 | `tb710fu-gop-dpi` | `u32` | `0` | L1 | no | `GopDisplayStart.cpp` | Override reported panel DPI for GOP display. |
 | `tb710fu-gop-frame` | `u32` | `0` | L1 | yes | `GopDisplaySupport.cpp` | Diagnostic GOP frame-level trace/override flag (disabled in release). |
@@ -151,6 +151,7 @@ tb710fu-touch=3 tb710fu-keys=1
 | `tb710fu-perfctl` | `u32` | `1` | L1.5 | no | `Tb710fuCpuFreq.cpp` | Enable event-driven sched_perfcontrol (CLPC-lite) fast ramp hooks. |
 | `tb710fu-touch` | `u32` | `0` | L1 | no | `Tb710fuInput` | NT36532 SPI touch + Pogo keyboard/touchpad stage (3 = full active). |
 | `tb710fu-touch-fuse` | `u32` | `0` | L1 | yes | `Tb710fuInput` | Diagnostic touch controller fuse/self-test override. |
+| `tb710fu-touch-hz` | `u32` | `0` | L1 | yes | `Tb710fuInput` | Override continuous drag pacing at 30 to 240 Hz. Zero follows panel refresh up to 120 Hz. Contact transitions remain immediate. |
 | `tb710fu-touch-irq` | `u32` | `1` | L1 | no | `Tb710fuInput` | Enable interrupt-driven NT36532 touch sampling (0 = polling fallback). |
 | `tb710fu-touch-pointer` | `u32` | `0` | L1 | no | `Tb710fuInput` | Touch pointer mode override. |
 | `tb710fu-ucsi` | `u32` | `1` | L1.5 | no | `Tb710fuPower` | Enable Qualcomm PMIC GLINK UCSI Type-C connector state machine. |
