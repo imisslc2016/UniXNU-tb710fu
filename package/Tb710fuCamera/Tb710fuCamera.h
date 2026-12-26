@@ -24,7 +24,11 @@ int    tb710fu_camera_is_enabled(void);
 bool   tb710fu_camera_is_present(uint32_t camIdx);
 int    tb710fu_camera_stream_open(uint32_t camIdx);
 int    tb710fu_camera_stream_grab_yuy2(uint32_t camIdx, uint8_t *dstYuy2, uint32_t *outSeq);
+typedef bool (*tb710fu_camera_cancel_fn)(void *context);
+int    tb710fu_camera_stream_grab_until_cancel(uint32_t camIdx, uint8_t *dstYuy2, uint32_t *outSeq,
+                                              tb710fu_camera_cancel_fn cancelled, void *context);
 void   tb710fu_camera_stream_close(uint32_t camIdx);
+int    tb710fu_camera_stream_close_checked(uint32_t camIdx);
 int    tb710fu_camera_capture_test(int sensorSel);
 int    tb710fu_camera_get_focus(void);
 int    tb710fu_camera_set_focus(int pos);
@@ -36,6 +40,7 @@ size_t tb710fu_camera_report(char *dst, size_t cap);
 
 // Pure-kernel Virtual UVC 1.1 controller entry & status
 void   tb710fu_uvc_start(void);
+bool   tb710fu_uvc_ready(void);
 size_t tb710fu_uvc_report(char *dst, size_t cap);
 
 #ifdef __cplusplus

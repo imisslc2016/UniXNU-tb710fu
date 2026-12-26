@@ -24,19 +24,20 @@
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <mach/kmod.h>
+#include <sys/errno.h>
 #include <string.h>
 #include "OriginalUsbUvcABI.h"
 #include "Tb710fuCamera.h"
+#include "Tb710fuUvcStream.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 
 namespace {
 
 constexpr uint32_t kUsbSpeedHigh = 2u;
-constexpr uint32_t kUvcMaxPayload = 65536u;
+constexpr uint32_t kUvcMaxPayload = tb710fu_uvc::kMaxPayload;
 constexpr uint32_t kUvcFrameBytes = kTbCamOutYuy2Bytes; // 1280 * 720 * 2 = 1,843,200
 constexpr uint32_t kUvcFrameInterval = 333333u;          // 30 fps (100 ns units)
-constexpr uint32_t kUvcClockHz = 48000000u;
 
 const OSMetaClass *gUvcHcParent = nullptr;
 const OSMetaClass *gUvcPortParent = nullptr;
@@ -177,7 +178,7 @@ static UvcProbeCommit defaultProbeCommit()
     p.wDelay = 33u;
     p.dwMaxVideoFrameSize = kUvcFrameBytes;
     p.dwMaxPayloadTransferSize = kUvcMaxPayload;
-    p.dwClockFrequency = kUvcClockHz;
+    p.dwClockFrequency = tb710fu_uvc::kClockHz;
     p.bmFramingInfo = 0x03u;
     p.bPreferedVersion = 1u;
     p.bMinVersion = 1u;
@@ -185,21 +186,17 @@ static UvcProbeCommit defaultProbeCommit()
     return p;
 }
 
-static uint64_t nowMicroframes()
+static uint64_t uvcNowNs()
 {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns / 125000ULL;
+    return ns;
 }
 
-struct QueuedReq {
-    void     *req = nullptr;
-    void     *pipe = nullptr;
-    uint32_t  camIdx = 0;
-    bool      isBulk = false;
-};
+static uint64_t nowMicroframes() { return uvcNowNs() / 125000ULL; }
 
-constexpr size_t kMaxQueue = 64;
+using tb710fu_uvc::QueuedReq;
+using tb710fu_uvc::kMaxQueue;
 
 struct UvcStats {
     uint32_t stage = 0;
@@ -212,9 +209,16 @@ struct UvcStats {
     uint32_t uvcCommitReqs = 0;
     uint32_t bulkReqs = 0;
     uint32_t bulkFramesSent = 0;
+    uint32_t framesByCam[kTbCamCount]{};
+    uint32_t resumesByCam[kTbCamCount]{};
     uint32_t bulkAborts = 0;
     uint32_t streamOpens = 0;
     uint32_t streamCloses = 0;
+    uint32_t streamErrors = 0;
+    uint32_t closeErrors = 0;
+    uint32_t grabErrors = 0;
+    uint32_t shortTransfers = 0;
+    uint32_t workerErrors = 0;
     IOReturn hcPwrRc = 0;
     IOReturn p0PwrRc = 0;
     IOReturn p0ResetRc = 0;
@@ -224,7 +228,9 @@ struct UvcStats {
 };
 
 static UvcStats gUvcStats;
-static uint32_t gUvcStarted;
+static uint32_t gUvcStarting;
+static uint32_t gUvcExpectedMask;
+static uint32_t gUvcReadyMask;
 
 } // namespace
 
@@ -248,27 +254,27 @@ class Tb710fuVirtualUvcPort : public AppleUSBHostPort {
 public:
     uint32_t   camIdx = 0;
     bool       powered = true;
-    IOService *createdDev = nullptr;
+    void pauseCamera(uint8_t reason, bool on);
 
     IOReturn PORT_POWER_OFF() override {
         powered = false;
+        pauseCamera(tb710fu_uvc::kPortPowerOff, true);
         return kIOReturnSuccess;
     }
     IOReturn PORT_POWER_ON() override {
         powered = true;
+        pauseCamera(tb710fu_uvc::kPortPowerOff, false);
         return kIOReturnSuccess;
     }
     IOReturn PORT_SUSPEND() override {
+        pauseCamera(tb710fu_uvc::kPortSuspended, true);
         return kIOReturnSuccess;
     }
     IOReturn PORT_RESUME() override {
+        pauseCamera(tb710fu_uvc::kPortSuspended, false);
         return kIOReturnSuccess;
     }
-    IOService *PORT_RESET_AND_CREATE_DEVICE(uint32_t options) override {
-        IOService *dev = this->PORT_CREATE_DEVICE(options);
-        if (dev) createdDev = dev;
-        return dev;
-    }
+    IOService *PORT_RESET_AND_CREATE_DEVICE(uint32_t options) override;
     IOReturn PORT_GET_STATUS_GATED(uint32_t &status) override {
         status |= this->PORT_GET_PORT_TYPE();
         if (powered) {
@@ -300,24 +306,19 @@ class Tb710fuVirtualUvcController : public AppleUSBHostController {
     using super = AppleUSBHostController;
 public:
     IOLock          *qLock = nullptr;
-    QueuedReq        queue[kMaxQueue]{};
-    size_t           qCount = 0;
+    tb710fu_uvc::RequestQueue queue{};
     void            *ctrlDoneQ[kMaxQueue]{};
     size_t           ctrlDoneCnt = 0;
     bool             ctrlThreadRunning = false;
-    bool             ctrlThreadStop = false;
     UvcProbeCommit   probeState[kTbCamCount]{};
     UvcProbeCommit   commitState[kTbCamCount]{};
     uint8_t          cfgVal[kTbCamCount]{};
-    IOService       *devByCam[kTbCamCount]{};
+    tb710fu_uvc::Devices<IOService> devices{};
     Tb710fuVirtualUvcPort *ports[kTbCamCount]{};
     uint32_t         portCamMap[kTbCamCount + 1]{};
     uint32_t         numPorts = 0;
     uint16_t         nextUsbAddr = 0;
     bool             portsCreatedFlag = false;
-    bool             streamerRunning = false;
-    bool             streamerStop = false;
-    uint8_t         *yuy2Buf = nullptr;
 
     bool init(OSDictionary *dict = nullptr) override {
         if (!super::init(dict)) return false;
@@ -331,16 +332,6 @@ public:
 
     bool start(IOService *provider) override {
         if (!super::start(provider)) return false;
-        if (!ctrlThreadRunning) {
-            ctrlThreadRunning = true;
-            ctrlThreadStop = false;
-            thread_t thr = nullptr;
-            if (kernel_thread_start(ctrlCompleterEntry, this, &thr) == KERN_SUCCESS) {
-                thread_deallocate(thr);
-            } else {
-                ctrlThreadRunning = false;
-            }
-        }
         if (!portsCreatedFlag) {
             if (this->HC_CREATE_PORTS() != kIOReturnSuccess) return false;
         }
@@ -348,9 +339,7 @@ public:
     }
 
     void free() override {
-        streamerStop = true;
-        ctrlThreadStop = true;
-        if (yuy2Buf) { IOFreeData(yuy2Buf, kUvcFrameBytes); yuy2Buf = nullptr; }
+        // Workers retain the controller until all of their requests retire.
         if (qLock) { IOLockFree(qLock); qLock = nullptr; }
         super::free();
     }
@@ -364,52 +353,93 @@ public:
         if (!req) return;
         IOService *dev = uvc_req_get_device(req);
         IOWorkLoop *wl = dev ? dev->getWorkLoop() : this->getWorkLoop();
-        if (wl) {
-            (void)wl->runAction(completeReqAction, this, req);
-        } else {
-            uvc_req_complete(req);
-        }
+        if (wl && !wl->inGate() && wl->runAction(completeReqAction, this, req) == kIOReturnSuccess)
+            return;
+        uvc_req_complete(req);
     }
 
     static void ctrlCompleterEntry(void *arg, wait_result_t) {
-        static_cast<Tb710fuVirtualUvcController *>(arg)->ctrlCompleterLoop();
+        auto *hc = static_cast<Tb710fuVirtualUvcController *>(arg);
+        hc->ctrlCompleterLoop(true);
+        hc->release();
         thread_terminate(current_thread());
     }
 
-    void ctrlCompleterLoop() {
-        while (!ctrlThreadStop) {
-            void *req = nullptr;
-            IOLockLock(qLock);
-            if (ctrlDoneCnt > 0) {
-                req = ctrlDoneQ[0];
-                for (size_t i = 1; i < ctrlDoneCnt; ++i) ctrlDoneQ[i - 1] = ctrlDoneQ[i];
-                --ctrlDoneCnt;
-            }
+    void deferCompletion(void *req) {
+        IOLockLock(qLock);
+        if (ctrlDoneCnt == kMaxQueue) {
             IOLockUnlock(qLock);
-            if (req) {
-                completeReqOnWorkLoop(req);
-                gUvcStats.ctrlDone++;
-            } else {
-                IOSleep(1);
+            completeReqOnWorkLoop(req);
+            gUvcStats.ctrlDone++;
+            return;
+        }
+        ctrlDoneQ[ctrlDoneCnt++] = req;
+        if (ctrlThreadRunning) {
+            IOLockWakeup(qLock, &ctrlDoneCnt, true);
+            IOLockUnlock(qLock);
+            return;
+        }
+        ctrlThreadRunning = true;
+        IOLockUnlock(qLock);
+        retain();
+        thread_t thr = nullptr;
+        if (kernel_thread_start(ctrlCompleterEntry, this, &thr) == KERN_SUCCESS) {
+            thread_deallocate(thr);
+        } else {
+            ++gUvcStats.workerErrors;
+            // The control operation already ran. Deliver its result even if
+            // the asynchronous completer could not be created.
+            ctrlCompleterLoop(false);
+            release();
+        }
+    }
+
+    void ctrlCompleterLoop(bool canWait) {
+        for (;;) {
+            IOLockLock(qLock);
+            if (!ctrlDoneCnt && canWait) {
+                uint64_t deadline;
+                clock_interval_to_deadline(250, kMillisecondScale, &deadline);
+                IOLockSleepDeadline(qLock, &ctrlDoneCnt, deadline, THREAD_UNINT);
             }
+            if (!ctrlDoneCnt) {
+                ctrlThreadRunning = false;
+                IOLockUnlock(qLock);
+                return;
+            }
+            void *req = ctrlDoneQ[0];
+            for (size_t i = 1; i < ctrlDoneCnt; ++i) ctrlDoneQ[i - 1] = ctrlDoneQ[i];
+            --ctrlDoneCnt;
+            IOLockUnlock(qLock);
+            completeReqOnWorkLoop(req);
+            gUvcStats.ctrlDone++;
         }
     }
 
     IOReturn HC_CREATE_PORTS() override {
         if (portsCreatedFlag) return kIOReturnSuccess;
+        // Keep the re-entry guard across the original host-controller call.
         portsCreatedFlag = true;
         IOReturn rc = super::HC_CREATE_PORTS();
-        if (rc != kIOReturnSuccess) return rc;
+        if (rc != kIOReturnSuccess) {
+            portsCreatedFlag = false;
+            return rc;
+        }
+        createMissingPorts();
+        return kIOReturnSuccess;
+    }
 
+    void createMissingPorts() {
         // Rear first (Port 1, PID 0x7101), Front second (Port 2, PID 0x7100) so Front wins LIFO default camera
         uint32_t camsToExpose[kTbCamCount];
         uint32_t nCams = 0;
         if (tb710fu_camera_is_present(kTbCamRear))  camsToExpose[nCams++] = kTbCamRear;
         if (tb710fu_camera_is_present(kTbCamFront)) camsToExpose[nCams++] = kTbCamFront;
-        if (nCams == 0) return kIOReturnSuccess;
+        if (nCams == 0) return;
         if (nCams > numPorts) nCams = numPorts;
 
         for (uint32_t i = 0; i < nCams; ++i) {
+            if (ports[i]) continue;
             const uint32_t portNum = i + 1u;
             const uint32_t camIdx = camsToExpose[i];
             portCamMap[portNum] = camIdx;
@@ -447,7 +477,30 @@ public:
             }
             pdict->release();
         }
-        return kIOReturnSuccess;
+    }
+
+    // Device pointers are borrowed from IOUSBHost. A caller crossing a sleep
+    // or power transition must take its own reference and recheck the token.
+    void rememberDevice(uint32_t cam, IOService *dev) {
+        IOLockLock(qLock);
+        (void)devices.attach(cam, dev);
+        IOLockUnlock(qLock);
+    }
+
+    IOService *copyDevice(uint32_t cam, uint32_t &token) {
+        IOLockLock(qLock);
+        IOService *dev = devices.byCam[cam];
+        token = devices.generation[cam];
+        if (dev) dev->retain();
+        IOLockUnlock(qLock);
+        return dev;
+    }
+
+    void publishDevice(uint32_t cam, IOService *dev, uint32_t token) {
+        IOLockLock(qLock);
+        if (devices.publish(cam, dev, token))
+            __atomic_store_n(&gUvcReadyMask, devices.readyMask, __ATOMIC_RELEASE);
+        IOLockUnlock(qLock);
     }
 
     IOService *HC_CREATE_DEVICE(uint32_t speed, uint32_t routeOrPort, uint32_t options) override {
@@ -457,20 +510,32 @@ public:
         if (dev) {
             uint32_t portNum = routeOrPort;
             if (portNum > kTbCamCount) portNum = (routeOrPort >> 20) & 0xfu;
-            const uint32_t camIdx = (portNum >= 1u && portNum <= kTbCamCount) ? portCamMap[portNum] : portCamMap[1];
-            if (camIdx < kTbCamCount) devByCam[camIdx] = dev;
+            // A USB address can be recycled and is not a port number. An
+            // unknown route is associated by PORT_RESET_AND_CREATE_DEVICE.
+            if (portNum >= 1u && portNum <= numPorts && ports[portNum - 1u])
+                rememberDevice(portCamMap[portNum], dev);
             gUvcStats.devicesCreated++;
         }
         return dev;
     }
 
     IOReturn HC_DESTROY_DEVICE(IOService *dev) override {
-        for (uint32_t i = 0; i < kTbCamCount; ++i) {
-            if (devByCam[i] == dev) {
-                devByCam[i] = nullptr;
-                tb710fu_camera_stream_close(i);
-            }
+        if (!dev) return kIOReturnBadArgument;
+        void *aborted[kMaxQueue];
+        size_t count = 0;
+        IOLockLock(qLock);
+        const uint32_t cam = devices.detach(dev);
+        if (cam < kTbCamCount) {
+            __atomic_store_n(&gUvcReadyMask, devices.readyMask, __ATOMIC_RELEASE);
+            queue.pause(cam, tb710fu_uvc::kDeviceSuspended | tb710fu_uvc::kDeconfigured, false);
+            cfgVal[cam] = 0;
+            probeState[cam] = defaultProbeCommit();
+            commitState[cam] = defaultProbeCommit();
+            count = queue.abort(nullptr, cam, kIOReturnAborted, aborted);
+            if (queue.running) IOLockWakeup(qLock, &queue, true);
         }
+        IOLockUnlock(qLock);
+        finishAborts(aborted, count, kIOReturnAborted);
         return kIOReturnSuccess;
     }
 
@@ -487,23 +552,17 @@ public:
     }
 
     uint32_t camForDevice(IOService *dev) const {
-        if (dev) {
-            for (uint32_t i = 0; i < kTbCamCount; ++i) {
-                if (ports[i] && (ports[i]->createdDev == dev || dev->getProvider() == ports[i]))
-                    return ports[i]->camIdx;
-            }
-            for (uint32_t i = 0; i < kTbCamCount; ++i)
-                if (devByCam[i] == dev) return i;
-            const uint16_t addr = uvc_dev_get_address(dev);
-            if (addr >= 1 && addr <= kTbCamCount) return portCamMap[addr];
-        }
-        return portCamMap[1];
+        IOLockLock(qLock);
+        const uint32_t cam = devices.find(dev);
+        IOLockUnlock(qLock);
+        return cam;
     }
 
     IOReturn handleControl(void *req, uint32_t camIdx, const UsbSetupPacket *s) {
         gUvcStats.ctrlReqs++;
         IOMemoryDescriptor *buf = uvc_req_get_buffer(req);
-        const uint32_t ioLen = uvc_req_get_io_length(req);
+        const uint32_t requested = uvc_req_get_io_length(req);
+        const uint32_t ioLen = requested < s->wLength ? requested : s->wLength;
         const bool isIn = (s->bmRequestType & 0x80u) != 0;
         const uint8_t reqType = (s->bmRequestType >> 5) & 0x03u;
         const uint8_t recip   = s->bmRequestType & 0x1fu;
@@ -536,9 +595,15 @@ public:
                 break;
             }
             case 0x05: break;
-            case 0x09: cfgVal[camIdx] = uint8_t(s->wValue & 0xffu); break;
+            case 0x09:
+                if (s->wValue > 1u) { status = kIOReturnUnsupported; break; }
+                cfgVal[camIdx] = uint8_t(s->wValue);
+                pauseCamera(camIdx, tb710fu_uvc::kDeconfigured, !cfgVal[camIdx]);
+                break;
             case 0x08: resp[0] = cfgVal[camIdx]; respLen = 1; break;
-            case 0x0B: break;
+            case 0x0B:
+                if (s->wValue != 0u || s->wIndex > 1u) status = kIOReturnUnsupported;
+                break;
             case 0x0A: resp[0] = 0; respLen = 1; break;
             case 0x00: resp[0] = 0; resp[1] = 0; respLen = 2; break;
             case 0x01:
@@ -557,14 +622,15 @@ public:
 
                 if (bReq == 0x01 && !isIn) {
                     UvcProbeCommit incoming = defaultProbeCommit();
-                    if (buf && ioLen >= 26) {
-                        const uint32_t n = ioLen < sizeof(UvcProbeCommit) ? ioLen : uint32_t(sizeof(UvcProbeCommit));
-                        buf->readBytes(0, &incoming, n);
+                    if (!buf || (ioLen != 26u && ioLen != sizeof(UvcProbeCommit)) ||
+                        ioLen != s->wLength || buf->readBytes(0, &incoming, ioLen) != ioLen) {
+                        status = kIOReturnUnderrun;
+                        ++gUvcStats.shortTransfers;
+                    } else {
+                        st = defaultProbeCommit();
+                        st.bmHint = incoming.bmHint;
+                        if (cs == 0x02) probeState[camIdx] = st;
                     }
-                    st = defaultProbeCommit();
-                    st.bmHint = incoming.bmHint;
-                    if (cs == 0x02) probeState[camIdx] = st;
-                    respLen = ioLen;
                 } else if (isIn && (bReq == 0x81 || bReq == 0x82 || bReq == 0x83 || bReq == 0x87)) {
                     UvcProbeCommit out = (bReq == 0x81) ? st : defaultProbeCommit();
                     const uint32_t n = (ioLen >= 34) ? 34u : ((ioLen >= 26) ? 26u : ioLen);
@@ -598,7 +664,11 @@ public:
         if (status == kIOReturnSuccess) {
             if (isIn) {
                 xfer = respLen < ioLen ? respLen : ioLen;
-                if (buf && xfer > 0) buf->writeBytes(0, resp, xfer);
+                if (xfer && (!buf || buf->writeBytes(0, resp, xfer) != xfer)) {
+                    status = kIOReturnUnderrun;
+                    xfer = 0;
+                    ++gUvcStats.shortTransfers;
+                }
             } else {
                 xfer = ioLen;
             }
@@ -607,22 +677,26 @@ public:
         uvc_req_set_bytes_transferred(req, xfer);
         uvc_req_set_timestamp(req, mach_absolute_time());
 
-        IOLockLock(qLock);
-        if (ctrlDoneCnt < kMaxQueue) {
-            ctrlDoneQ[ctrlDoneCnt++] = req;
-            IOLockUnlock(qLock);
-        } else {
-            IOLockUnlock(qLock);
-            uvc_req_complete(req);
-            gUvcStats.ctrlDone++;
-        }
+        deferCompletion(req);
         return kIOReturnSuccess;
     }
 
     IOReturn HC_IO_GATED(void *req) override {
         if (!req) return kIOReturnBadArgument;
         IOService *dev = uvc_req_get_device(req);
-        const uint32_t camIdx = camForDevice(dev);
+        uint32_t camIdx = camForDevice(dev);
+        // A real request may arrive before PORT_CREATE_DEVICE returns.
+        // Its provider is authoritative even if the host used an opaque route.
+        if (dev && camIdx == kTbCamCount) {
+            IOService *provider = dev->getProvider();
+            for (uint32_t i = 0; i < kTbCamCount; ++i) {
+                if (ports[i] && provider == ports[i]) {
+                    camIdx = ports[i]->camIdx;
+                    break;
+                }
+            }
+        }
+        if (camIdx >= kTbCamCount) return kIOReturnNoDevice;
         void *pipe = uvc_req_get_pipe(req);
         const auto *ep = pipe ? static_cast<const uint8_t *>(uvc_pipe_get_ep_desc(pipe, 0)) : nullptr;
         const uint8_t epAddr = ep ? ep[2] : 0u;
@@ -630,71 +704,75 @@ public:
 
         if (!ep || (epAddr & 0x0fu) == 0u || epAttr == 0u) {
             const auto *setup = static_cast<const UsbSetupPacket *>(uvc_req_get_setup(req));
-            if (setup) return handleControl(req, camIdx, setup);
+            return setup ? handleControl(req, camIdx, setup) : kIOReturnBadArgument;
         }
 
         const bool isBulk = (epAddr == 0x81u);
+        if (!isBulk && epAddr != 0x82u) return kIOReturnUnsupported;
 
+        bool needStartThread = false;
         IOLockLock(qLock);
-        if (qCount >= kMaxQueue) {
+        if (queue.paused[camIdx] || devices.byCam[camIdx] != dev) {
+            IOLockUnlock(qLock);
+            return kIOReturnNotReady;
+        }
+        if (!queue.push({req, pipe, camIdx, isBulk}, needStartThread,
+                        isBulk ? mach_absolute_time() : 0)) {
             IOLockUnlock(qLock);
             uvc_req_set_status(req, kIOReturnNoResources);
             uvc_req_set_bytes_transferred(req, 0);
+            uvc_req_set_timestamp(req, mach_absolute_time());
             uvc_req_complete(req);
             return kIOReturnSuccess;
         }
-        queue[qCount++] = QueuedReq{req, pipe, camIdx, isBulk};
-        if (isBulk) gUvcStats.bulkReqs++;
-        bool needStartThread = isBulk && !streamerRunning;
-        if (needStartThread) {
-            streamerRunning = true;
-            streamerStop = false;
+        if (isBulk) {
+            ++gUvcStats.bulkReqs;
+            if (!needStartThread) IOLockWakeup(qLock, &queue, true);
         }
         IOLockUnlock(qLock);
 
         if (needStartThread) {
+            retain();
             thread_t thr = nullptr;
             if (kernel_thread_start(bulkStreamerEntry, this, &thr) == KERN_SUCCESS) {
                 thread_deallocate(thr);
             } else {
-                IOLockLock(qLock);
-                streamerRunning = false;
-                IOLockUnlock(qLock);
+                failWorkerStart(kIOReturnNoResources);
+                release();
             }
         }
         return kIOReturnSuccess;
     }
 
-    void abortPipeReqs(void *pipe, IOReturn status) {
+    void failWorkerStart(IOReturn status) {
         void *toAbort[kMaxQueue];
-        size_t nAbort = 0;
-
         IOLockLock(qLock);
-        size_t dst = 0;
-        for (size_t i = 0; i < qCount; ++i) {
-            if (!pipe || queue[i].pipe == pipe) {
-                toAbort[nAbort++] = queue[i].req;
-            } else {
-                queue[dst++] = queue[i];
-            }
-        }
-        qCount = dst;
+        ++gUvcStats.workerErrors;
+        const size_t nAbort = queue.failStart(toAbort);
         IOLockUnlock(qLock);
+        finishAborts(toAbort, nAbort, status);
+    }
 
+    void abortPipeReqs(void *pipe, IOReturn status, uint32_t cam = kTbCamCount) {
+        void *toAbort[kMaxQueue];
+        IOLockLock(qLock);
+        const size_t nAbort = queue.abort(pipe, cam, status, toAbort);
+        if (queue.running) IOLockWakeup(qLock, &queue, true);
+        IOLockUnlock(qLock);
+        finishAborts(toAbort, nAbort, status);
+    }
+
+    void finishAborts(void **toAbort, size_t nAbort, IOReturn status) {
         for (size_t i = 0; i < nAbort; ++i) {
             gUvcStats.bulkAborts++;
             uvc_req_set_status(toAbort[i], status);
             uvc_req_set_bytes_transferred(toAbort[i], 0);
+            uvc_req_set_timestamp(toAbort[i], mach_absolute_time());
             IOService *dev = uvc_req_get_device(toAbort[i]);
             IOWorkLoop *wl = dev ? dev->getWorkLoop() : nullptr;
             if (wl && !wl->inGate()) {
-                IOLockLock(qLock);
-                if (ctrlDoneCnt < kMaxQueue) {
-                    ctrlDoneQ[ctrlDoneCnt++] = toAbort[i];
-                    IOLockUnlock(qLock);
-                    continue;
-                }
-                IOLockUnlock(qLock);
+                deferCompletion(toAbort[i]);
+                continue;
             }
             uvc_req_complete(toAbort[i]);
         }
@@ -705,8 +783,29 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn HC_CLEAR_PIPE_STALL_GATED(void *) override { return kIOReturnSuccess; }
-    IOReturn HC_SUSPEND_PIPES_GATED(void *) override { return kIOReturnSuccess; }
-    IOReturn HC_RESUME_PIPES_GATED(void *) override { return kIOReturnSuccess; }
+    void pauseCamera(uint32_t cam, uint8_t reason, bool on, void *owner = nullptr) {
+        void *aborted[kMaxQueue];
+        IOLockLock(qLock);
+        // The pipe-suspend ABI exposes an opaque owner. Resolve a device
+        // under the same lock as detach. Otherwise match a pipe by identity
+        // only, without dereferencing or retaining an unknown pointer.
+        if (owner) cam = devices.find(static_cast<IOService *>(owner));
+        void *pipe = cam == kTbCamCount ? owner : nullptr;
+        if (!pipe) {
+            for (uint32_t i = 0; i < kTbCamCount; ++i)
+                if (cam == kTbCamCount || i == cam) queue.pause(i, reason, on);
+        }
+        const size_t n = on ? queue.abort(pipe, cam, kIOReturnAborted, aborted) : 0u;
+        if (on && queue.running) IOLockWakeup(qLock, &queue, true);
+        IOLockUnlock(qLock);
+        finishAborts(aborted, n, kIOReturnAborted);
+    }
+    IOReturn setPipesSuspended(void *owner, bool paused) {
+        pauseCamera(kTbCamCount, tb710fu_uvc::kDeviceSuspended, paused, owner);
+        return kIOReturnSuccess;
+    }
+    IOReturn HC_SUSPEND_PIPES_GATED(void *owner) override { return setPipesSuspended(owner, true); }
+    IOReturn HC_RESUME_PIPES_GATED(void *owner) override { return setPipesSuspended(owner, false); }
     IOReturn HC_ADJUST_PIPE_GATED(void *, void *) override { return kIOReturnSuccess; }
     IOReturn HC_CLOSE_PIPE_GATED(void *pipe) override {
         abortPipeReqs(pipe, kIOReturnAborted);
@@ -727,119 +826,155 @@ public:
         return kIOReturnSuccess;
     }
 
-    bool popBulkReq(QueuedReq &out) {
-        IOLockLock(qLock);
-        for (size_t i = 0; i < qCount; ++i) {
-            if (queue[i].isBulk) {
-                out = queue[i];
-                for (size_t j = i + 1; j < qCount; ++j) queue[j - 1] = queue[j];
-                --qCount;
-                IOLockUnlock(qLock);
-                return true;
-            }
-        }
-        IOLockUnlock(qLock);
-        return false;
-    }
-
     static void bulkStreamerEntry(void *arg, wait_result_t) {
-        static_cast<Tb710fuVirtualUvcController *>(arg)->bulkStreamerLoop();
+        auto *hc = static_cast<Tb710fuVirtualUvcController *>(arg);
+        hc->bulkStreamerLoop();
+        hc->release();
         thread_terminate(current_thread());
     }
 
-    void bulkStreamerLoop() {
-        if (!yuy2Buf) yuy2Buf = static_cast<uint8_t *>(IOMallocData(kUvcFrameBytes));
-        if (!yuy2Buf) {
-            IOLockLock(qLock);
-            streamerRunning = false;
-            IOLockUnlock(qLock);
-            return;
+    using Result = tb710fu_uvc::Result;
+
+    static bool cancelled(void *context) {
+        auto *hc = static_cast<Tb710fuVirtualUvcController *>(context);
+        IOLockLock(hc->qLock);
+        const bool stop = hc->queue.cancelled != 0;
+        IOLockUnlock(hc->qLock);
+        return stop;
+    }
+
+    // The controller never holds qLock while opening, waiting on or closing
+    // the IFE. The capture loop can therefore check an abort while stalled.
+    struct Capture {
+        Tb710fuVirtualUvcController *hc;
+        uint8_t *allocFrame() {
+            auto *p = static_cast<uint8_t *>(IOMallocData(kUvcFrameBytes));
+            if (!p) ++gUvcStats.workerErrors;
+            return p;
         }
+        void freeFrame(uint8_t *p) { IOFreeData(p, kUvcFrameBytes); }
+        Result open(uint32_t cam, const tb710fu_camera::StreamSettings *resume) {
+            if (cancelled(hc)) return Result::Aborted;
+            if (tb710fu_camera::openStream(cam, resume) != 0) {
+                ++gUvcStats.streamErrors;
+                return Result::Open;
+            }
+            ++gUvcStats.streamOpens;
+            if (resume) __atomic_add_fetch(&gUvcStats.resumesByCam[cam], 1u, __ATOMIC_RELAXED);
+            return Result::Ready;
+        }
+        Result close(uint32_t cam, tb710fu_camera::StreamSettings *save) {
+            const int rc = tb710fu_camera::closeStream(cam, save);
+            if (rc) {
+                ++gUvcStats.closeErrors;
+                return rc == ETIMEDOUT ? Result::Timeout : Result::Close;
+            }
+            ++gUvcStats.streamCloses;
+            return Result::Ready;
+        }
+        Result grab(uint32_t cam, uint8_t *pixels, uint32_t *seq) {
+            const int rc = tb710fu_camera_stream_grab_until_cancel(cam, pixels, seq, cancelled, hc);
+            if (rc == ECANCELED) return Result::Aborted;
+            if (rc) {
+                ++gUvcStats.grabErrors;
+                return rc == ETIMEDOUT ? Result::Timeout : Result::Grab;
+            }
+            return Result::Ready;
+        }
+        uint32_t timestamp() {
+            return tb710fu_uvc::clockTicks(uvcNowNs());
+        }
+    };
 
-        uint32_t openCam = UINT32_MAX;
-        uint32_t frameOff = kUvcFrameBytes;
-        uint32_t lastSeq = 0;
-        uint8_t  fid = 0;
-        uint32_t framePts = 0;
-        uint32_t idleTicks = 0;
+    static IOReturn streamStatus(Result result) {
+        switch (result) {
+        case Result::Ready:    return kIOReturnSuccess;
+        case Result::NoMemory: return kIOReturnNoMemory;
+        case Result::Open:     return kIOReturnNotResponding;
+        case Result::Timeout:  return kIOReturnTimeout;
+        case Result::Aborted:  return kIOReturnAborted;
+        default:               return kIOReturnIOError;
+        }
+    }
 
-        while (!streamerStop) {
+    void bulkStreamerLoop() {
+        Capture hw{this};
+        tb710fu_uvc::Streams streams{};
+        uint64_t idleTicks = 0;
+        nanoseconds_to_absolutetime(500000000ull, &idleTicks);
+        for (;;) {
             QueuedReq qr{};
-            if (!popBulkReq(qr)) {
-                if (++idleTicks > 250) break;
-                IOSleep(2);
+            const uint32_t preferred = streams.openCam < kTbCamCount &&
+                !streams.lanes[streams.openCam].frame.complete() ? streams.openCam : kTbCamCount;
+            IOLockLock(qLock);
+            bool have;
+            tb710fu_uvc::Sessions live{};
+            for (;;) {
+                // Use the nearest per-pipe deadline even with the sibling
+                // still streaming. Only the worker releases frame memory.
+                const uint64_t deadline = queue.expireIdle(mach_absolute_time());
+                have = queue.pop(qr, preferred);
+                live = queue.snapshot();
+                if (have || !deadline || streams.stale(live)) break;
+                IOLockSleepDeadline(qLock, &queue, deadline, THREAD_UNINT);
+            }
+            IOLockUnlock(qLock);
+
+            if (!have) {
+                // Aborting one pipe must not throw away the sibling's frame.
+                if (live.any() && streams.stale(live)) {
+                    (void)streams.retire(hw, live);
+                    continue;
+                }
+                (void)streams.retire(hw, {});
+                IOLockLock(qLock);
+                const bool retire = queue.retireIfIdle();
+                IOLockUnlock(qLock);
+                if (retire) break;
                 continue;
-            }
-            idleTicks = 0;
-
-            if (openCam != qr.camIdx) {
-                if (openCam < kTbCamCount) {
-                    tb710fu_camera_stream_close(openCam);
-                    gUvcStats.streamCloses++;
-                }
-                if (tb710fu_camera_stream_open(qr.camIdx) == 0) {
-                    openCam = qr.camIdx;
-                    gUvcStats.streamOpens++;
-                } else {
-                    openCam = UINT32_MAX;
-                }
-                frameOff = kUvcFrameBytes;
-                lastSeq = 0;
-            }
-
-            if (frameOff >= kUvcFrameBytes) {
-                if (openCam < kTbCamCount) {
-                    (void)tb710fu_camera_stream_grab_yuy2(openCam, yuy2Buf, &lastSeq);
-                } else {
-                    for (size_t i = 0; i < kUvcFrameBytes; i += 2) {
-                        yuy2Buf[i] = 0x20u; yuy2Buf[i + 1] = 0x80u;
-                    }
-                }
-                frameOff = 0;
-                fid ^= 1u;
-                uint64_t ns = 0;
-                absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-                framePts = uint32_t((ns / 1000ULL) * 48ULL);
             }
 
             IOMemoryDescriptor *buf = uvc_req_get_buffer(qr.req);
-            const uint32_t reqLen = uvc_req_get_io_length(qr.req);
-            const uint32_t maxChunk = (reqLen > 12u) ? (reqLen - 12u) : 0u;
-            const uint32_t rem = kUvcFrameBytes - frameOff;
-            const uint32_t payload = rem < maxChunk ? rem : maxChunk;
-            const bool isEof = (frameOff + payload >= kUvcFrameBytes);
-
-            uint8_t hdr[12]{};
-            hdr[0] = 12u;
-            hdr[1] = uint8_t((fid & 1u) | 0x80u | 0x04u | 0x08u | (isEof ? 0x02u : 0x00u));
-            memcpy(hdr + 2, &framePts, 4);
-            memcpy(hdr + 6, &framePts, 4);
-            const uint16_t sof = uint16_t((nowMicroframes() >> 3) & 0x7ffu);
-            memcpy(hdr + 10, &sof, 2);
-
+            const uint32_t length = uvc_req_get_io_length(qr.req);
+            const auto retired = streams.retire(hw, live);
             uint32_t xfer = 0;
-            if (buf && reqLen >= 12u) {
-                buf->writeBytes(0, hdr, 12u);
-                if (payload > 0) buf->writeBytes(12u, yuy2Buf + frameOff, payload);
-                xfer = 12u + payload;
+            auto &lane = streams.lanes[qr.camIdx];
+            // A delayed sibling shutdown blocks a new open, not delivery
+            // from a private, already converted YUY2 frame.
+            IOReturn status = lane.frame.complete() ? streamStatus(retired) : kIOReturnSuccess;
+            if (!buf || length <= tb710fu_uvc::kHeaderBytes) {
+                status = kIOReturnBadArgument;
+            } else if (status == kIOReturnSuccess) {
+                status = streamStatus(streams.prepare(hw, qr.camIdx, live.id[qr.camIdx]));
             }
-            frameOff += payload;
-            if (isEof) gUvcStats.bulkFramesSent++;
+            if (status == kIOReturnSuccess) {
+                xfer = lane.frame.write(buf, length, qr.camIdx, lane.pixels, uvcNowNs());
+                if (!xfer) {
+                    ++gUvcStats.shortTransfers;
+                    status = kIOReturnUnderrun;
+                }
+            }
 
-            uvc_req_set_status(qr.req, kIOReturnSuccess);
+            IOLockLock(qLock);
+            const uint64_t completed = mach_absolute_time();
+            const IOReturn abortStatus = queue.finish(completed + idleTicks);
+            IOLockUnlock(qLock);
+            if (abortStatus) {
+                ++gUvcStats.bulkAborts;
+                status = abortStatus;
+                xfer = 0;
+            }
+            if (status != kIOReturnSuccess) lane.frame.discard();
+            else if (lane.frame.complete()) {
+                ++gUvcStats.bulkFramesSent;
+                ++gUvcStats.framesByCam[qr.camIdx];
+            }
+
+            uvc_req_set_status(qr.req, status);
             uvc_req_set_bytes_transferred(qr.req, xfer);
-            uvc_req_set_timestamp(qr.req, mach_absolute_time());
+            uvc_req_set_timestamp(qr.req, completed);
             completeReqOnWorkLoop(qr.req);
         }
-
-        if (openCam < kTbCamCount) {
-            tb710fu_camera_stream_close(openCam);
-            gUvcStats.streamCloses++;
-        }
-
-        IOLockLock(qLock);
-        streamerRunning = false;
-        IOLockUnlock(qLock);
     }
 };
 
@@ -856,23 +991,37 @@ OSDefineOperatorMethods(Tb710fuVirtualUvcController)
 
 extern "C" void tb710fu_uvc_static_init(void) __asm__("__GLOBAL__sub_I_Tb710fuVirtualUvc.cpp");
 
-static Tb710fuVirtualUvcController *gUvcController;
-
-extern "C" void tb710fu_uvc_start(void)
+void Tb710fuVirtualUvcPort::pauseCamera(uint8_t reason, bool on)
 {
-    uint32_t expected = 0;
-    if (!__atomic_compare_exchange_n(&gUvcStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return;
+    auto *hc = static_cast<Tb710fuVirtualUvcController *>(getProvider());
+    if (hc) hc->pauseCamera(camIdx, reason, on);
+}
 
-    uint32_t portCount = 0;
-    if (tb710fu_camera_is_present(kTbCamRear))  portCount++;
-    if (tb710fu_camera_is_present(kTbCamFront)) portCount++;
-    if (portCount == 0) {
-        gUvcStats.stage = 99;
-        printf("TB710FU UVC: skipped (no physical cameras detected)\n");
-        return;
-    }
+IOService *Tb710fuVirtualUvcPort::PORT_RESET_AND_CREATE_DEVICE(uint32_t options)
+{
+    IOService *dev = this->PORT_CREATE_DEVICE(options);
+    auto *hc = static_cast<Tb710fuVirtualUvcController *>(getProvider());
+    if (dev && hc) hc->rememberDevice(camIdx, dev);
+    return dev;
+}
 
+static Tb710fuVirtualUvcController *gUvcController;
+static IOService *gUvcNub;
+enum class MetaState { Unregistered, Registered, Failed };
+static MetaState gMetaState = MetaState::Unregistered;
+
+extern "C" bool tb710fu_uvc_ready(void)
+{
+    const uint32_t expected = __atomic_load_n(&gUvcExpectedMask, __ATOMIC_ACQUIRE);
+    return tb710fu_uvc::allReady(expected, __atomic_load_n(&gUvcReadyMask, __ATOMIC_ACQUIRE));
+}
+
+static bool registerUvcClasses()
+{
+    if (gMetaState == MetaState::Registered) return true;
+    // postModLoad failure occurs after the C++ constructors ran. Do not
+    // reinitialize live metaclasses. Earlier failures can be retried safely.
+    if (gMetaState == MetaState::Failed) { gUvcStats.stage = 92; return false; }
     gUvcStats.stage = 1;
     (void)OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBCommon");
     (void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOUSBHostFamily");
@@ -886,25 +1035,33 @@ extern "C" void tb710fu_uvc_start(void)
     if (!gUvcHcParent || !gUvcPortParent) {
         gUvcStats.stage = 90;
         printf("TB710FU UVC: parent metaclass missing hc=%p port=%p\n", gUvcHcParent, gUvcPortParent);
-        return;
+        return false;
     }
 
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-    if (!handle) { gUvcStats.stage = 91; return; }
+    if (!handle) { gUvcStats.stage = 91; return false; }
+    gMetaState = MetaState::Failed;
     tb710fu_uvc_static_init();
-    if (OSMetaClass::postModLoad(handle)) { gUvcStats.stage = 92; return; }
+    if (OSMetaClass::postModLoad(handle)) { gUvcStats.stage = 92; return false; }
+    gMetaState = MetaState::Registered;
+    return true;
+}
 
+static IOService *getUvcNub()
+{
+    if (gUvcNub) return gUvcNub;
     IOService *platform = IOService::getPlatform();
-    if (!platform) { gUvcStats.stage = 2; return; }
+    if (!platform) { gUvcStats.stage = 2; return nullptr; }
 
     IOService *nub = new IOService;
-    if (!nub || !nub->init()) { OSSafeReleaseNULL(nub); gUvcStats.stage = 3; return; }
+    if (!nub || !nub->init()) { OSSafeReleaseNULL(nub); gUvcStats.stage = 3; return nullptr; }
     nub->setName("tb710fu-virtual-uvc");
-    if (!nub->attach(platform) || !nub->start(platform)) {
-        nub->detach(platform);
+    const bool attached = nub->attach(platform);
+    if (!attached || !nub->start(platform)) {
+        if (attached) nub->detach(platform);
         nub->release();
         gUvcStats.stage = 4;
-        return;
+        return nullptr;
     }
     static IOPMPowerState kNubStates[2] = {
         {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -917,9 +1074,21 @@ extern "C" void tb710fu_uvc_start(void)
         nub->changePowerStateTo(1);
         nub->changePowerStateToPriv(1);
     }
+    gUvcNub = nub;
+    return nub;
+}
 
+static Tb710fuVirtualUvcController *getUvcController(uint32_t portCount)
+{
+    auto *current = __atomic_load_n(&gUvcController, __ATOMIC_ACQUIRE);
+    if (current) {
+        current->createMissingPorts();
+        return current;
+    }
+    IOService *nub = getUvcNub();
+    if (!nub) return nullptr;
     auto *hc = new Tb710fuVirtualUvcController;
-    if (!hc) { gUvcStats.stage = 5; return; }
+    if (!hc) { gUvcStats.stage = 5; return nullptr; }
 
     OSDictionary *props = OSDictionary::withCapacity(6);
     if (props) {
@@ -933,7 +1102,7 @@ extern "C" void tb710fu_uvc_start(void)
         OSSafeReleaseNULL(props);
         hc->release();
         gUvcStats.stage = 6;
-        return;
+        return nullptr;
     }
     OSSafeReleaseNULL(props);
     hc->numPorts = portCount;
@@ -942,24 +1111,40 @@ extern "C" void tb710fu_uvc_start(void)
     if (!hc->attach(nub)) {
         hc->release();
         gUvcStats.stage = 7;
-        return;
+        return nullptr;
     }
     if (!hc->start(nub)) {
         hc->detach(nub);
         hc->release();
         gUvcStats.stage = 8;
-        return;
+        return nullptr;
     }
     hc->registerService();
-    gUvcController = hc;
+    __atomic_store_n(&gUvcController, hc, __ATOMIC_RELEASE);
+    return hc;
+}
+
+static void enumerateUvcPorts()
+{
+    uint32_t mask = 0, portCount = 0;
+    for (uint32_t cam = 0; cam < kTbCamCount; ++cam) {
+        if (!tb710fu_camera_is_present(cam)) continue;
+        mask |= 1u << cam;
+        ++portCount;
+    }
+    __atomic_store_n(&gUvcExpectedMask, mask, __ATOMIC_RELEASE);
+    if (!portCount) { gUvcStats.stage = 99; return; }
+    if (tb710fu_uvc_ready() || !registerUvcClasses()) return;
+    auto *hc = getUvcController(portCount);
+    if (!hc) return;
     gUvcStats.stage = 9;
 
     for (unsigned w = 0; w < 20 && hc->getPowerState() < 3; ++w) IOSleep(10);
     if (hc->getPowerState() < 3) {
         (void)hc->powerStateWillChangeTo(kIOPMPowerOn, 3, hc);
         gUvcStats.hcPwrRc = hc->setPowerState(3, hc);
-        if (gUvcStats.hcPwrRc != kIOReturnSuccess && !nub->isOpen(hc)) {
-            nub->open(hc);
+        if (gUvcStats.hcPwrRc != kIOReturnSuccess && !gUvcNub->isOpen(hc)) {
+            gUvcNub->open(hc);
             gUvcStats.hcPwrRc = hc->setPowerState(3, hc);
         }
         (void)hc->powerStateDidChangeTo(kIOPMPowerOn, 3, hc);
@@ -970,6 +1155,8 @@ extern "C" void tb710fu_uvc_start(void)
     for (uint32_t i = 0; i < kTbCamCount; ++i) {
         Tb710fuVirtualUvcPort *p = hc->ports[i];
         if (!p) continue;
+        const uint32_t cam = p->camIdx;
+        if (__atomic_load_n(&gUvcReadyMask, __ATOMIC_ACQUIRE) & (1u << cam)) continue;
         IOReturn prc = kIOReturnSuccess;
         if (p->getPowerState() < 3) {
             (void)p->powerStateWillChangeTo(kIOPMPowerOn, 3, p);
@@ -977,24 +1164,30 @@ extern "C" void tb710fu_uvc_start(void)
             (void)p->powerStateDidChangeTo(kIOPMPowerOn, 3, p);
         }
         if (i == 0) gUvcStats.p0PwrRc = prc;
-        IOReturn rrc = uvc_port_reset(p, 0, 0);
-        for (int wait = 0; wait < 25 && !p->createdDev && !hc->devByCam[p->camIdx]; ++wait) {
-            if (wait == 10) {
-                if (p->getPowerState() < 3) {
-                    (void)p->powerStateWillChangeTo(kIOPMPowerOn, 3, p);
-                    (void)p->setPowerState(3, p);
-                    (void)p->powerStateDidChangeTo(kIOPMPowerOn, 3, p);
+        uint32_t token = 0;
+        IOService *dev = hc->copyDevice(cam, token);
+        IOReturn rrc = kIOReturnSuccess;
+        // Never reset a port with a live device. In particular a failed
+        // device-power transition retries on the same retained object.
+        if (!dev) {
+            rrc = uvc_port_reset(p, 0, 0);
+            for (int wait = 0; wait <= 25; ++wait) {
+                dev = hc->copyDevice(cam, token);
+                if (dev) break;
+                if (wait == 10) {
+                    if (p->getPowerState() < 3) {
+                        (void)p->powerStateWillChangeTo(kIOPMPowerOn, 3, p);
+                        prc = p->setPowerState(3, p);
+                        (void)p->powerStateDidChangeTo(kIOPMPowerOn, 3, p);
+                    }
+                    rrc = uvc_port_reset(p, 0, 0);
                 }
-                rrc = uvc_port_reset(p, 0, 0);
+                if (wait < 25) IOSleep(20);
             }
-            IOSleep(20);
+            if (i == 0) gUvcStats.p0ResetRc = rrc;
+            else if (i == 1) gUvcStats.p1ResetRc = rrc;
         }
-        if (i == 0) gUvcStats.p0ResetRc = rrc;
-        else if (i == 1) gUvcStats.p1ResetRc = rrc;
-
-        IOService *dev = p->createdDev ? p->createdDev : hc->devByCam[p->camIdx];
         if (!dev) continue;
-        hc->devByCam[p->camIdx] = dev;
         IOReturn drc = kIOReturnSuccess;
         if (dev->getPowerState() < 2) {
             (void)dev->powerStateDidChangeTo(kIOPMPowerOn, 3, p);
@@ -1003,27 +1196,53 @@ extern "C" void tb710fu_uvc_start(void)
         if (i == 0) gUvcStats.d0PwrRc = drc;
         else if (i == 1) gUvcStats.d1PwrRc = drc;
         IOSleep(80);
+        if ((gUvcStats.hcPwrRc == kIOReturnSuccess || hc->getPowerState() >= 3) &&
+            (prc == kIOReturnSuccess || p->getPowerState() >= 3) &&
+            (drc == kIOReturnSuccess || dev->getPowerState() >= 2))
+            hc->publishDevice(cam, dev, token);
+        dev->release();
     }
-    gUvcStats.stage = 10;
-    printf("TB710FU UVC: started ports=%u devs=%u pipes=%u\n",
+    const uint32_t ready = __atomic_load_n(&gUvcReadyMask, __ATOMIC_ACQUIRE);
+    gUvcStats.stage = tb710fu_uvc::allReady(mask, ready) ? 10u : (ready ? 11u : 12u);
+    printf("TB710FU UVC: ready=0x%x/0x%x ports=%u devs=%u pipes=%u\n", ready, mask,
            gUvcStats.portsCreated, gUvcStats.devicesCreated, gUvcStats.pipesCreated);
+}
+
+extern "C" void tb710fu_uvc_start(void)
+{
+    uint32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&gUvcStarting, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+    enumerateUvcPorts();
+    __atomic_store_n(&gUvcStarting, 0u, __ATOMIC_RELEASE);
 }
 
 extern "C" size_t tb710fu_uvc_report(char *dst, size_t cap)
 {
     if (!dst || !cap) return 0;
-    const unsigned long hcPwr = gUvcController ? gUvcController->getPowerState() : 99ul;
-    const unsigned long p0Pwr = (gUvcController && gUvcController->ports[0]) ? gUvcController->ports[0]->getPowerState() : 99ul;
+    auto *hc = __atomic_load_n(&gUvcController, __ATOMIC_ACQUIRE);
+    const unsigned long hcPwr = hc ? hc->getPowerState() : 99ul;
+    const unsigned long p0Pwr = (hc && hc->ports[0]) ? hc->ports[0]->getPowerState() : 99ul;
+    const uint32_t ready = __atomic_load_n(&gUvcReadyMask, __ATOMIC_ACQUIRE);
+    const uint32_t expected = __atomic_load_n(&gUvcExpectedMask, __ATOMIC_ACQUIRE);
+    const uint32_t stage = (gUvcStats.stage == 10u && !tb710fu_uvc::allReady(expected, ready))
+                             ? (ready ? 11u : 12u) : gUvcStats.stage;
     int n = snprintf(dst, cap,
         "uvc: stage=%u pwr=%lu/%lu prc=0x%x/0x%x rrc=0x%x/0x%x drc=0x%x/0x%x ports=%u devs=%u pipes=%u "
-        "ctrl=%u/%u probe=%u commit=%u bulk=%u frames=%u aborts=%u open=%u close=%u\n",
-        gUvcStats.stage, hcPwr, p0Pwr,
+        "ctrl=%u/%u probe=%u commit=%u bulk=%u frames=%u aborts=%u open=%u close=%u "
+        "err=(open=%u grab=%u short=%u worker=%u close=%u) ready=0x%x/0x%x rear_frames=%u front_frames=%u "
+        "rear_resumes=%u front_resumes=%u\n",
+        stage, hcPwr, p0Pwr,
         unsigned(gUvcStats.hcPwrRc), unsigned(gUvcStats.p0PwrRc),
         unsigned(gUvcStats.p0ResetRc), unsigned(gUvcStats.p1ResetRc),
         unsigned(gUvcStats.d0PwrRc), unsigned(gUvcStats.d1PwrRc),
         gUvcStats.portsCreated, gUvcStats.devicesCreated, gUvcStats.pipesCreated,
         gUvcStats.ctrlReqs, gUvcStats.ctrlDone, gUvcStats.uvcProbeReqs, gUvcStats.uvcCommitReqs,
         gUvcStats.bulkReqs, gUvcStats.bulkFramesSent, gUvcStats.bulkAborts,
-        gUvcStats.streamOpens, gUvcStats.streamCloses);
+        gUvcStats.streamOpens, gUvcStats.streamCloses,
+        gUvcStats.streamErrors, gUvcStats.grabErrors, gUvcStats.shortTransfers, gUvcStats.workerErrors,
+        gUvcStats.closeErrors, ready, expected, gUvcStats.framesByCam[kTbCamRear], gUvcStats.framesByCam[kTbCamFront],
+        __atomic_load_n(&gUvcStats.resumesByCam[kTbCamRear], __ATOMIC_RELAXED),
+        __atomic_load_n(&gUvcStats.resumesByCam[kTbCamFront], __ATOMIC_RELAXED));
     return n > 0 ? (size_t(n) < cap ? size_t(n) : cap - 1) : 0;
 }

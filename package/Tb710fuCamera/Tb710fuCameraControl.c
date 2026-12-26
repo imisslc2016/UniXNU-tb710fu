@@ -11,7 +11,7 @@ static int tb710fu_cam_status_sysctl SYSCTL_HANDLER_ARGS
     (void)oidp;
     (void)arg1;
     (void)arg2;
-    char buf[1536];
+    char buf[2048];
     size_t len = tb710fu_camera_report(buf, sizeof(buf));
     if (len >= sizeof(buf)) len = sizeof(buf) - 1;
     buf[len] = '\0';

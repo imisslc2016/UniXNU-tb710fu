@@ -25,7 +25,9 @@
 #include <string.h>
 #include "QcomRpmh.h"
 #include "Tb710fuCamera.h"
+#include "Tb710fuCameraState.h"
 #include "Tb710fuCameraTables.h"
+#include "Tb710fuRaw10.h"
 
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void) __attribute__((weak_import));
 extern "C" IOLock *tb710fu_apps_smmu_lock(void) __attribute__((weak_import));
@@ -358,33 +360,24 @@ struct CameraState {
     uint32_t streamH = 0;
     uint32_t streamStride = 0;
     uint32_t streamFrameBytes = 0;
-    uint32_t streamReadySlot = 0;
+    uint32_t streamWriteFails = 0;
+    uint32_t streamTimeouts = 0;
+    uint32_t stopErrors = 0;
+    int32_t  stopRc = 0;
     uint32_t streamSeq = 0;
     uint32_t streamFramesOk = 0;
-    uint32_t streamExpLines = 2400;
-    uint32_t streamGainCode = 256;   // 64 = 1x
-    uint32_t ispGain = 256;          // 8.8 fixed-point post-debayer boost
-    uint32_t awbRGain = 320;
-    uint32_t awbBGain = 360;
+    tb710fu_raw::Plan rawPlan{};
+    tb710fu_camera::StreamSettings settings{};
+    uint32_t firstUsableSeq = 1u;
     uint32_t streamMeanR = 0;
     uint32_t streamMeanG = 0;
     uint32_t streamMeanB = 0;
     uint32_t streamYMin = 0;
     uint32_t streamYMax = 0;
     volatile int32_t focusPos = 280; // GT9772B DAC 160..560 (220=inf, 480=macro)
+    int32_t focusApplied = tb710fu_camera::kFocusUnknown;
+    uint32_t focusErrors = 0;
     volatile int32_t afMode = 1;     // 0=manual, 1=auto CDAF
-    uint32_t afState = 0;            // 0=idle, 1=coarse, 2=fine, 3=locked
-    int32_t  afScanPos = 160;
-    int32_t  afScanEnd = 560;
-    int32_t  afScanStep = 40;
-    int32_t  afBestPos = 280;
-    uint32_t afBestSharp = 0;
-    uint32_t afLastSharp = 0;
-    uint32_t afLockSharp = 0;
-    uint32_t afLockLuma = 0;
-    uint32_t afSettle = 0;
-    uint32_t afLockFrames = 0;
-    uint32_t afDriftCnt = 0;
     volatile int32_t orientMask = 7; // bit0=rearH(1) bit1=rearV(1) bit2=frontH(1) bit3=frontV(0) bits4-5=rearBayer bits6-7=frontBayer
     uint32_t arcAddr[4]{};           // mxc, mmcx, mx, MM1
     uint32_t arcNom[4]{};
@@ -396,13 +389,23 @@ struct CameraState {
     uint8_t *dmaVa[2]{};
     uint64_t dmaPa[2]{};
     uint32_t dmaSlotSize = 0;
-    uint8_t *snapYuy2 = nullptr;
-    size_t   snapBytes = 0;
     CaptureStats lastCap{};
 };
 
 static CameraState gCam;
+enum : uint32_t { kCameraIdle, kCameraStarting, kCameraReady };
 static uint32_t gStarted;
+
+static bool ensureCameraLock()
+{
+    if (__atomic_load_n(&gCam.lock, __ATOMIC_ACQUIRE)) return true;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return false;
+    IOLock *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&gCam.lock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        IOLockFree(fresh);
+    return true;
+}
 
 static bool rpmhSend(uint32_t count, const uint32_t *addrs, const uint32_t *vals)
 {
@@ -903,42 +906,26 @@ static uint32_t cciWriteTable(unsigned master, uint8_t sid7, const CamRegWrite *
     return fails;
 }
 
-static void stepGt9772bFocus(int32_t *cur, int32_t target)
+static void stepGt9772bFocus(int32_t &applied, int32_t target)
 {
-    if (target < 0) target = 0;
-    if (target > 1023) target = 1023;
-    int32_t pos = *cur;
-    if (pos < 0 || pos > 1023) pos = target;
-    constexpr int32_t kStep = 32;
-    while (pos != target) {
-        if (pos < target) {
-            pos = (target - pos > kStep) ? (pos + kStep) : target;
-        } else {
-            pos = (pos - target > kStep) ? (pos - kStep) : target;
-        }
-        (void)cciWrite8_16(1u, kRearGt9772Sid, 0x03u, uint16_t(pos));
-        if (pos != target) IOSleep(1);
-    }
-    *cur = pos;
+    const bool ok = tb710fu_camera::moveFocus(applied, target, [](uint16_t pos) {
+        return cciWrite8_16(1u, kRearGt9772Sid, 0x03u, pos);
+    }, []() { IOSleep(1); });
+    __atomic_store_n(&gCam.focusApplied, applied, __ATOMIC_RELEASE);
+    if (!ok) __atomic_add_fetch(&gCam.focusErrors, 1u, __ATOMIC_RELAXED);
 }
 
 static void startRearAfCoarse()
 {
-    gCam.afState = 1u;
-    gCam.afScanPos = 160;
-    gCam.afScanEnd = 560;
-    gCam.afScanStep = 40;
-    gCam.afBestPos = 280;
-    gCam.afBestSharp = 0u;
-    gCam.afSettle = 2u;
-    gCam.afLockFrames = 0u;
-    gCam.afDriftCnt = 0u;
-    __atomic_store_n(&gCam.focusPos, gCam.afScanPos, __ATOMIC_RELAXED);
+    gCam.settings.focus.restart();
+    __atomic_store_n(&gCam.focusPos, gCam.settings.focus.target(), __ATOMIC_RELAXED);
 }
 
 static void updateRearAfFromYuy2(const uint8_t *yuy2)
 {
     if (!gCam.vcmPresent || __atomic_load_n(&gCam.afMode, __ATOMIC_RELAXED) == 0) return;
+    if (__atomic_load_n(&gCam.focusApplied, __ATOMIC_ACQUIRE) !=
+        __atomic_load_n(&gCam.focusPos, __ATOMIC_RELAXED)) return;
 
     // 2-pixel Brenner gradient over center 50% ROI (stride 4 px for low CPU cost)
     uint64_t gradSum = 0;
@@ -960,61 +947,9 @@ static void updateRearAfFromYuy2(const uint8_t *yuy2)
     const uint32_t meanLuma = uint32_t(lumaSum / count);
     const uint32_t denom = meanLuma > 24u ? meanLuma : 24u;
     const uint32_t sharp = uint32_t((gradSum * 16u) / (uint64_t(count) * denom));
-    gCam.afLastSharp = sharp;
-
-    if (gCam.afState == 0u) {
-        startRearAfCoarse();
-        return;
-    }
-    if (gCam.afState == 1u || gCam.afState == 2u) {
-        if (gCam.afSettle > 0u) {
-            --gCam.afSettle;
-            return;
-        }
-        if (sharp > gCam.afBestSharp) {
-            gCam.afBestSharp = sharp;
-            gCam.afBestPos = gCam.afScanPos;
-        }
-        if (gCam.afScanPos + gCam.afScanStep <= gCam.afScanEnd) {
-            gCam.afScanPos += gCam.afScanStep;
-            gCam.afSettle = 2u;
-            __atomic_store_n(&gCam.focusPos, gCam.afScanPos, __ATOMIC_RELAXED);
-        } else if (gCam.afState == 1u) {
-            // Transition to fine sweep around coarse peak
-            int32_t lo = gCam.afBestPos - 40;
-            int32_t hi = gCam.afBestPos + 40;
-            if (lo < 120) lo = 120;
-            if (hi > 640) hi = 640;
-            gCam.afState = 2u;
-            gCam.afScanPos = lo;
-            gCam.afScanEnd = hi;
-            gCam.afScanStep = 10;
-            gCam.afBestSharp = 0u;
-            gCam.afSettle = 2u;
-            __atomic_store_n(&gCam.focusPos, gCam.afScanPos, __ATOMIC_RELAXED);
-        } else {
-            // Lock at peak DAC
-            gCam.afState = 3u;
-            gCam.afLockSharp = gCam.afBestSharp;
-            gCam.afLockLuma = meanLuma;
-            gCam.afLockFrames = 0u;
-            gCam.afDriftCnt = 0u;
-            __atomic_store_n(&gCam.focusPos, gCam.afBestPos, __ATOMIC_RELAXED);
-        }
-        return;
-    }
-
-    // Locked: monitor for major scene shift to re-trigger CDAF
-    ++gCam.afLockFrames;
-    if (gCam.afLockFrames < 30u) return;
-    const uint32_t lumaDiff = (meanLuma > gCam.afLockLuma) ? (meanLuma - gCam.afLockLuma) : (gCam.afLockLuma - meanLuma);
-    const bool lumaShift = (gCam.afLockLuma > 16u) && (lumaDiff * 5u > gCam.afLockLuma);
-    const bool sharpDrop = (gCam.afLockSharp > 32u) && (sharp * 100u < gCam.afLockSharp * 65u);
-    if (lumaShift || sharpDrop) {
-        if (++gCam.afDriftCnt >= 6u) startRearAfCoarse();
-    } else {
-        gCam.afDriftCnt = 0u;
-    }
+    auto &scan = gCam.settings.focus;
+    scan.measure(sharp, meanLuma);
+    __atomic_store_n(&gCam.focusPos, scan.target(), __ATOMIC_RELAXED);
 }
 
 static void initGt9772bFocus(int32_t pos)
@@ -1022,17 +957,20 @@ static void initGt9772bFocus(int32_t pos)
     if (pos < 0) pos = 0;
     if (pos > 1023) pos = 1023;
     // GT9772B init table from Lenovo-Yoga-Tab-Plus/linux-lapis gt9772.c
-    if (cciWrite8(1u, kRearGt9772Sid, 0x0bu, 0x53u) == 0) {
-        gCam.vcmPresent = true;
+    bool ok = cciWrite8(1u, kRearGt9772Sid, 0x0bu, 0x53u) == 0;
+    if (ok) {
         IOSleep(1);
-        (void)cciWrite8(1u, kRearGt9772Sid, 0x02u, 0x02u);
+        ok = cciWrite8(1u, kRearGt9772Sid, 0x02u, 0x02u) == 0;
         IODelay(200);
-        (void)cciWrite8(1u, kRearGt9772Sid, 0x06u, 0x00u);
+        if (ok) ok = cciWrite8(1u, kRearGt9772Sid, 0x06u, 0x00u) == 0;
         IODelay(200);
-        (void)cciWrite8(1u, kRearGt9772Sid, 0x07u, 0x7cu);
+        if (ok) ok = cciWrite8(1u, kRearGt9772Sid, 0x07u, 0x7cu) == 0;
         IODelay(200);
-        (void)cciWrite8_16(1u, kRearGt9772Sid, 0x03u, uint16_t(pos));
+        if (ok) ok = cciWrite8_16(1u, kRearGt9772Sid, 0x03u, uint16_t(pos)) == 0;
     }
+    gCam.vcmPresent = ok;
+    __atomic_store_n(&gCam.focusApplied, ok ? pos : tb710fu_camera::kFocusUnknown, __ATOMIC_RELEASE);
+    if (!ok) __atomic_add_fetch(&gCam.focusErrors, 1u, __ATOMIC_RELAXED);
 }
 
 static bool ensureSubsysReady()
@@ -1203,15 +1141,16 @@ static bool powerSensors(bool on, bool withCsiphyLdos, bool wantRear, bool wantF
     setGpioOut(5, false);
     setGpioOut(7, false);
     IOSleep(2);
-    (void)setVrmLdo(gCam.ldoAddr[kLdoG2], 0, false);
-    (void)setVrmLdo(gCam.ldoAddr[kLdoB9], 0, false);
-    (void)setVrmLdo(gCam.ldoAddr[kLdoB14], 0, false);
-    (void)setVrmLdo(gCam.ldoAddr[kLdoB16], 0, false);
-    (void)setVrmLdo(gCam.ldoAddr[kLdoB4], 0, false);
+    // Drain every camera-exclusive vote, even when a previous write failed.
+    bool ok = setVrmLdo(gCam.ldoAddr[kLdoG2], 0, false);
+    if (!setVrmLdo(gCam.ldoAddr[kLdoB9], 0, false)) ok = false;
+    if (!setVrmLdo(gCam.ldoAddr[kLdoB14], 0, false)) ok = false;
+    if (!setVrmLdo(gCam.ldoAddr[kLdoB16], 0, false)) ok = false;
+    if (!setVrmLdo(gCam.ldoAddr[kLdoB4], 0, false)) ok = false;
     if (withCsiphyLdos) {
-        (void)setVrmLdo(gCam.ldoAddr[kLdoI2], 0, false);
+        if (!setVrmLdo(gCam.ldoAddr[kLdoI2], 0, false)) ok = false;
     }
-    return true;
+    return ok;
 }
 
 static void csiphyStart4LaneDphy(const Window &phy, uint8_t settleCnt)
@@ -1244,21 +1183,22 @@ static void csiphyStop(const Window &phy)
     wr(phy, 0x1018u, 0x00u);
 }
 
-static void applySensorAe(bool rear, unsigned master, uint8_t sid7, uint32_t expLines, uint32_t gainX64)
+static uint32_t applySensorAe(bool rear, unsigned master, uint8_t sid7, uint32_t expLines, uint32_t gainX64)
 {
+    uint32_t fails = 0;
     if (rear) {
         // OV13B10: exposure 24-bit @ 0x3500..0x3502, gain 16-bit @ 0x3508..0x3509 (0x0100 = 1x, max 0x0f80 = 15.5x)
         if (expLines < 8u) expLines = 8u;
         if (expLines > 3180u) expLines = 3180u;
-        (void)cciWrite16(master, sid7, 0x3500u, uint8_t((expLines >> 16) & 0xffu));
-        (void)cciWrite16(master, sid7, 0x3501u, uint8_t((expLines >> 8) & 0xffu));
-        (void)cciWrite16(master, sid7, 0x3502u, uint8_t(expLines & 0xffu));
+        fails += cciWrite16(master, sid7, 0x3500u, uint8_t((expLines >> 16) & 0xffu)) != 0;
+        fails += cciWrite16(master, sid7, 0x3501u, uint8_t((expLines >> 8) & 0xffu)) != 0;
+        fails += cciWrite16(master, sid7, 0x3502u, uint8_t(expLines & 0xffu)) != 0;
 
         uint32_t ovReg = gainX64 * 4u; // 64 -> 0x0100 (1x)
         if (ovReg < 0x0100u) ovReg = 0x0100u;
         if (ovReg > 0x0f80u) ovReg = 0x0f80u;
-        (void)cciWrite16(master, sid7, 0x3508u, uint8_t((ovReg >> 8) & 0xffu));
-        (void)cciWrite16(master, sid7, 0x3509u, uint8_t(ovReg & 0xffu));
+        fails += cciWrite16(master, sid7, 0x3508u, uint8_t((ovReg >> 8) & 0xffu)) != 0;
+        fails += cciWrite16(master, sid7, 0x3509u, uint8_t(ovReg & 0xffu)) != 0;
     } else {
         // GC13A2: exposure 16-bit @ 0x0202..0x0203, gain 24-bit @ 0x0204..0x0206 (8192 = 1x, max 32*8192)
         if (expLines < 8u) expLines = 8u;
@@ -1266,14 +1206,15 @@ static void applySensorAe(bool rear, unsigned master, uint8_t sid7, uint32_t exp
         uint32_t gcGain = gainX64 * 128u; // 64 -> 8192 (1x)
         if (gcGain < 8192u) gcGain = 8192u;
         if (gcGain > 32u * 8192u) gcGain = 32u * 8192u;
-        (void)cciWrite16(master, sid7, 0x0104u, 0x01u); // group hold
-        (void)cciWrite16(master, sid7, 0x0202u, uint8_t((expLines >> 8) & 0xffu));
-        (void)cciWrite16(master, sid7, 0x0203u, uint8_t(expLines & 0xffu));
-        (void)cciWrite16(master, sid7, 0x0204u, uint8_t((gcGain >> 16) & 0xffu));
-        (void)cciWrite16(master, sid7, 0x0205u, uint8_t((gcGain >> 8) & 0xffu));
-        (void)cciWrite16(master, sid7, 0x0206u, uint8_t(gcGain & 0xffu));
-        (void)cciWrite16(master, sid7, 0x0104u, 0x00u); // release group hold
+        fails += cciWrite16(master, sid7, 0x0104u, 0x01u) != 0; // group hold
+        fails += cciWrite16(master, sid7, 0x0202u, uint8_t((expLines >> 8) & 0xffu)) != 0;
+        fails += cciWrite16(master, sid7, 0x0203u, uint8_t(expLines & 0xffu)) != 0;
+        fails += cciWrite16(master, sid7, 0x0204u, uint8_t((gcGain >> 16) & 0xffu)) != 0;
+        fails += cciWrite16(master, sid7, 0x0205u, uint8_t((gcGain >> 8) & 0xffu)) != 0;
+        fails += cciWrite16(master, sid7, 0x0206u, uint8_t(gcGain & 0xffu)) != 0;
+        fails += cciWrite16(master, sid7, 0x0104u, 0x00u) != 0; // release group hold
     }
+    return fails;
 }
 
 static uint32_t programSensorStreamOn(bool rear, uint32_t expLines, uint32_t gainX64)
@@ -1285,29 +1226,55 @@ static uint32_t programSensorStreamOn(bool rear, uint32_t expLines, uint32_t gai
         fails += cciWriteTable(m, s, kOv13b10Init1120Mbps, sizeof(kOv13b10Init1120Mbps) / sizeof(kOv13b10Init1120Mbps[0]));
         fails += cciWriteTable(m, s, kOv13b10Mode2080x1170, sizeof(kOv13b10Mode2080x1170) / sizeof(kOv13b10Mode2080x1170[0]));
         // Run 2080x1170 at 30fps (VTS=0x0c7c) so max exposure reaches 3188 lines indoors
-        (void)cciWrite16(m, s, 0x380eu, 0x0cu);
-        (void)cciWrite16(m, s, 0x380fu, 0x7cu);
-        applySensorAe(true, m, s, expLines, gainX64);
+        fails += cciWrite16(m, s, 0x380eu, 0x0cu) != 0;
+        fails += cciWrite16(m, s, 0x380fu, 0x7cu) != 0;
+        fails += applySensorAe(true, m, s, expLines, gainX64);
+        if (fails) return fails;
         initGt9772bFocus(__atomic_load_n(&gCam.focusPos, __ATOMIC_RELAXED));
         fails += cciWriteTable(m, s, kOv13b10StreamOn, sizeof(kOv13b10StreamOn) / sizeof(kOv13b10StreamOn[0]));
     } else {
         const unsigned m = 0u;
         const uint8_t s = gCam.frontSid;
-        (void)cciWriteTable(m, s, kGc13a2StreamOff, sizeof(kGc13a2StreamOff) / sizeof(kGc13a2StreamOff[0]));
+        fails += cciWriteTable(m, s, kGc13a2StreamOff, sizeof(kGc13a2StreamOff) / sizeof(kGc13a2StreamOff[0]));
         fails += cciWriteTable(m, s, kGc13a2Common, sizeof(kGc13a2Common) / sizeof(kGc13a2Common[0]));
         fails += cciWriteTable(m, s, kGc13a2Mode2104x1560, sizeof(kGc13a2Mode2104x1560) / sizeof(kGc13a2Mode2104x1560[0]));
-        applySensorAe(false, m, s, expLines, gainX64);
+        fails += applySensorAe(false, m, s, expLines, gainX64);
+        if (fails) return fails;
         fails += cciWriteTable(m, s, kGc13a2StreamOn, sizeof(kGc13a2StreamOn) / sizeof(kGc13a2StreamOn[0]));
     }
     return fails;
 }
 
-static void programSensorStreamOff(bool rear)
+static uint32_t programSensorStreamOff(bool rear)
 {
     if (rear)
-        (void)cciWriteTable(1u, gCam.rearSid, kOv13b10StreamOff, sizeof(kOv13b10StreamOff) / sizeof(kOv13b10StreamOff[0]));
-    else
-        (void)cciWriteTable(0u, gCam.frontSid, kGc13a2StreamOff, sizeof(kGc13a2StreamOff) / sizeof(kGc13a2StreamOff[0]));
+        return cciWriteTable(1u, gCam.rearSid, kOv13b10StreamOff, sizeof(kOv13b10StreamOff) / sizeof(kOv13b10StreamOff[0]));
+    return cciWriteTable(0u, gCam.frontSid, kGc13a2StreamOff, sizeof(kGc13a2StreamOff) / sizeof(kGc13a2StreamOff[0]));
+}
+
+// Called by the capture thread on exit, or synchronously when no thread
+// was launched. The controller must not reuse IFE-lite0 until this finishes.
+static int stopCaptureHardware(bool rear)
+{
+    const uint32_t failures = programSensorStreamOff(rear);
+    if (failures) __atomic_add_fetch(&gCam.streamWriteFails, failures, __ATOMIC_RELAXED);
+    IOSleep(2);
+    wr(gCam.ifeLite0, 0x1400u, 0u);
+    wr(gCam.ifeLite0, 0x0200u, 0u);
+    wr(gCam.ifeLite0, 0x0500u, 0u);
+    csiphyStop(rear ? gCam.csiphy4 : gCam.csiphy1);
+    const bool poweredDown = powerSensors(false, true, rear, !rear);
+    __atomic_store_n(&gCam.focusApplied, tb710fu_camera::kFocusUnknown, __ATOMIC_RELEASE);
+    const int rc = (failures || !poweredDown) ? EIO : 0;
+    if (rc) __atomic_add_fetch(&gCam.stopErrors, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gCam.stopRc, rc, __ATOMIC_RELEASE);
+    return rc;
+}
+
+static bool captureBusyLocked()
+{
+    return tb710fu_camera::captureBusy(gCam.streamActive,
+                                      __atomic_load_n(&gCam.streamThreadExited, __ATOMIC_ACQUIRE));
 }
 
 static int32_t runCaptureTest(uint32_t sensorSel)
@@ -1322,10 +1289,21 @@ static int32_t runCaptureTest(uint32_t sensorSel)
 
     IOLockLock(gCam.lock);
 
+    if (captureBusyLocked()) { IOLockUnlock(gCam.lock); return -EBUSY; }
+    if (!tb710fu_camera_is_present(rear ? kTbCamRear : kTbCamFront)) {
+        IOLockUnlock(gCam.lock);
+        return -ENODEV;
+    }
     if (!setupCamSmmu()) { st.rc = -20; gCam.lastCap = st; IOLockUnlock(gCam.lock); return st.rc; }
     if (!allocDmaBuffer()) { st.rc = -21; gCam.lastCap = st; IOLockUnlock(gCam.lock); return st.rc; }
     if (!ensureSubsysReady()) { st.rc = -22; gCam.lastCap = st; IOLockUnlock(gCam.lock); return st.rc; }
-    if (!powerSensors(true, true, rear, !rear)) { st.rc = -23; gCam.lastCap = st; IOLockUnlock(gCam.lock); return st.rc; }
+    if (!powerSensors(true, true, rear, !rear)) {
+        (void)powerSensors(false, true, rear, !rear);
+        st.rc = -23;
+        gCam.lastCap = st;
+        IOLockUnlock(gCam.lock);
+        return st.rc;
+    }
 
     const uint32_t cbOff = (gCam.smmuPages + gCam.smmuBank) * 4096u;
     wr(gCam.smmu, 0x48u, 0xffffffffu);
@@ -1401,7 +1379,7 @@ static int32_t runCaptureTest(uint32_t sensorSel)
 
     st.writeFails = programSensorStreamOn(rear, 2400u, 256u);
 
-    for (unsigned ms = 0; ms < 500 && st.bufDoneCnt < 6; ++ms) {
+    for (unsigned ms = 0; !st.writeFails && ms < 500 && st.bufDoneCnt < 6; ++ms) {
         const uint32_t rxIrq  = rd(ife, 0x009cu);
         const uint32_t rdiIrq = rd(ife, 0x00ecu);
         const uint32_t bdIrq  = rd(ife, 0x008cu);
@@ -1444,13 +1422,7 @@ static int32_t runCaptureTest(uint32_t sensorSel)
     st.phyClkRb      = (rd(gCam.camcc, rear ? kCamCsiphy4Cbcr : kCamCsiphy1Cbcr) & 0xffffu) |
                        ((rd(gCam.camcc, rear ? kCamCsi4TimerCbcr : kCamCsi1TimerCbcr) & 0xffffu) << 16);
 
-    programSensorStreamOff(rear);
-    IOSleep(2);
-    wr(ife, 0x1400u, 0u);
-    wr(ife, 0x0200u, 0u);
-    wr(ife, 0x0500u, 0u);
-    csiphyStop(phy);
-    (void)powerSensors(false, true, rear, !rear);
+    const int stopRc = stopCaptureHardware(rear);
 
     cacheInvalidate(gCam.dmaVa[0], clearBytes);
     uint32_t changed = 0, pmin = 255, pmax = 0, csum = 0;
@@ -1473,44 +1445,15 @@ static int32_t runCaptureTest(uint32_t sensorSel)
     st.pixMax = samples ? pmax : 0;
     st.pixAvg = samples ? uint32_t(psum / samples) : 0;
     st.checksum = csum;
-    st.rc = (st.changedBytes > 1000 && (st.eofCnt > 0 || st.bufDoneCnt > 0)) ? 0 : -EIO;
+    st.rc = (!stopRc && !st.writeFails && st.changedBytes > 1000 && (st.eofCnt > 0 || st.bufDoneCnt > 0)) ? 0 : -EIO;
 
     gCam.lastCap = st;
     IOLockUnlock(gCam.lock);
     return st.rc;
 }
 
-static const uint8_t kGammaLut[256] = {
-      0,  21,  28,  34,  39,  43,  46,  50,  53,  56,  59,  61,  64,  66,  68,  70,
-     72,  74,  76,  78,  80,  82,  84,  85,  87,  89,  90,  92,  93,  95,  96,  98,
-     99, 100, 102, 103, 104, 106, 107, 108, 109, 111, 112, 113, 114, 115, 116, 118,
-    119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134,
-    135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 145, 146, 147, 148, 149,
-    150, 151, 151, 152, 153, 154, 155, 156, 156, 157, 158, 159, 160, 160, 161, 162,
-    163, 164, 164, 165, 166, 167, 167, 168, 169, 170, 170, 171, 172, 172, 173, 174,
-    175, 175, 176, 177, 177, 178, 179, 179, 180, 181, 181, 182, 183, 183, 184, 185,
-    185, 186, 187, 187, 188, 189, 189, 190, 191, 191, 192, 192, 193, 194, 194, 195,
-    196, 196, 197, 197, 198, 199, 199, 200, 200, 201, 202, 202, 203, 203, 204, 205,
-    205, 206, 206, 207, 207, 208, 209, 209, 210, 210, 211, 211, 212, 212, 213, 214,
-    214, 215, 215, 216, 216, 217, 217, 218, 218, 219, 219, 220, 221, 221, 222, 222,
-    223, 223, 224, 224, 225, 225, 226, 226, 227, 227, 228, 228, 229, 229, 230, 230,
-    231, 231, 232, 232, 233, 233, 234, 234, 235, 235, 236, 236, 237, 237, 238, 238,
-    239, 239, 240, 240, 241, 241, 242, 242, 243, 243, 244, 244, 245, 245, 245, 246,
-    246, 247, 247, 248, 248, 249, 249, 250, 250, 251, 251, 252, 252, 253, 253, 255
-};
-
-static inline uint8_t clampU8(int32_t v)
-{
-    return v < 0 ? 0u : (v > 255 ? 255u : uint8_t(v));
-}
-
-static inline uint8_t raw10Msb(const uint8_t *row, uint32_t x)
-{
-    return row[(x >> 2) * 5u + (x & 3u)];
-}
-
-static void debayerRaw10ToYuy2(const uint8_t *raw, uint32_t srcW, uint32_t srcH, uint32_t stride,
-                               bool rear, uint8_t *dstYuy2)
+static bool debayerRaw10ToYuy2(const uint8_t *raw, uint32_t srcW, uint32_t srcH, uint32_t stride,
+                               bool rear, uint8_t *dstYuy2, uint32_t seq)
 {
     const uint32_t om = uint32_t(__atomic_load_n(&gCam.orientMask, __ATOMIC_RELAXED));
     const bool mirrorX = rear ? ((om & 1u) != 0) : ((om & 4u) != 0);
@@ -1518,144 +1461,43 @@ static void debayerRaw10ToYuy2(const uint8_t *raw, uint32_t srcW, uint32_t srcH,
     // Bayer code: 0=GRBG (OV13B10 & GC13A2 default), 1=RGGB, 2=BGGR, 3=GBRG
     const uint32_t bayer = rear ? ((om >> 4) & 3u) : ((om >> 6) & 3u);
 
-    uint32_t cropH = (srcW * 9u) / 16u;
-    if (cropH > srcH) cropH = srcH;
-    cropH &= ~1u;
-    const uint32_t yOff = ((srcH - cropH) / 2u) & ~1u;
-    const uint32_t rGain = (gCam.awbRGain * gCam.ispGain) >> 8;
-    const uint32_t gGain = gCam.ispGain;
-    const uint32_t bGain = (gCam.awbBGain * gCam.ispGain) >> 8;
+    auto &image = gCam.settings.image;
+    tb710fu_raw::Stats stats{};
+    if (!tb710fu_raw::convert(gCam.rawPlan, stats, raw, srcW, srcH, stride,
+                              bayer, mirrorX, flipY, (image.awbRGain * image.ispGain) >> 8,
+                              image.ispGain, (image.awbBGain * image.ispGain) >> 8, dstYuy2))
+        return false;
 
-    uint64_t sumR = 0, sumG = 0, sumB = 0;
-    uint32_t statN = 0;
-    uint32_t yMin = 255u, yMax = 0u;
-
-    for (uint32_t oy = 0; oy < kTbCamOutHeight; ++oy) {
-        const uint32_t dy = flipY ? (kTbCamOutHeight - 1u - oy) : oy;
-        const uint32_t sy = (yOff + (dy * cropH) / kTbCamOutHeight) & ~1u;
-        const uint8_t *row0 = raw + size_t(sy) * stride;
-        const uint8_t *row1 = row0 + stride;
-        uint8_t *out = dstYuy2 + size_t(oy) * kTbCamOutWidth * 2u;
-        const bool sampleRow = ((oy & 15u) == 0u);
-
-        for (uint32_t ox = 0; ox < kTbCamOutWidth; ox += 2u) {
-            int32_t r2[2], g2[2], b2[2];
-            for (uint32_t k = 0; k < 2u; ++k) {
-                const uint32_t dx = mirrorX ? (kTbCamOutWidth - 1u - (ox + k)) : (ox + k);
-                const uint32_t sx = ((dx * srcW) / kTbCamOutWidth) & ~1u;
-                const int32_t p00 = int32_t(raw10Msb(row0, sx));
-                const int32_t p10 = int32_t(raw10Msb(row0, sx + 1u));
-                const int32_t p01 = int32_t(raw10Msb(row1, sx));
-                const int32_t p11 = int32_t(raw10Msb(row1, sx + 1u));
-                int32_t rVal, gVal, bVal;
-                switch (bayer) {
-                case 0: // GRBG: (0,0)=G (1,0)=R (0,1)=B (1,1)=G
-                    rVal = p10 - 16;
-                    gVal = ((p00 + p11) >> 1) - 16;
-                    bVal = p01 - 16;
-                    break;
-                case 1: // RGGB
-                    rVal = p00 - 16;
-                    gVal = ((p10 + p01) >> 1) - 16;
-                    bVal = p11 - 16;
-                    break;
-                case 2: // BGGR
-                    rVal = p11 - 16;
-                    gVal = ((p10 + p01) >> 1) - 16;
-                    bVal = p00 - 16;
-                    break;
-                default: // GBRG
-                    rVal = p01 - 16;
-                    gVal = ((p00 + p11) >> 1) - 16;
-                    bVal = p10 - 16;
-                    break;
-                }
-                if (bVal < 0) bVal = 0;
-                if (gVal < 0) gVal = 0;
-                if (rVal < 0) rVal = 0;
-
-                if (sampleRow && k == 0 && ((ox & 31u) == 0u)) {
-                    sumR += uint32_t(rVal);
-                    sumG += uint32_t(gVal);
-                    sumB += uint32_t(bVal);
-                    ++statN;
-                }
-
-                r2[k] = kGammaLut[clampU8((rVal * int32_t(rGain)) >> 8)];
-                g2[k] = kGammaLut[clampU8((gVal * int32_t(gGain)) >> 8)];
-                b2[k] = kGammaLut[clampU8((bVal * int32_t(bGain)) >> 8)];
-            }
-
-            const int32_t y0 = (77 * r2[0] + 150 * g2[0] + 29 * b2[0]) >> 8;
-            const int32_t y1 = (77 * r2[1] + 150 * g2[1] + 29 * b2[1]) >> 8;
-            const int32_t rm = (r2[0] + r2[1]) >> 1;
-            const int32_t gm = (g2[0] + g2[1]) >> 1;
-            const int32_t bm = (b2[0] + b2[1]) >> 1;
-            const int32_t u  = ((-43 * rm - 85 * gm + 128 * bm) >> 8) + 128;
-            const int32_t v  = ((128 * rm - 107 * gm - 21 * bm) >> 8) + 128;
-
-            out[ox * 2u + 0u] = clampU8(y0);
-            out[ox * 2u + 1u] = clampU8(u);
-            out[ox * 2u + 2u] = clampU8(y1);
-            out[ox * 2u + 3u] = clampU8(v);
-            if (sampleRow && ((ox & 31u) == 0u)) {
-                const uint32_t cy = clampU8(y0);
-                if (cy < yMin) yMin = cy;
-                if (cy > yMax) yMax = cy;
-            }
-        }
-    }
-
-    if (statN > 32u) {
-        const uint32_t mR = uint32_t(sumR / statN);
-        const uint32_t mG = uint32_t(sumG / statN);
-        const uint32_t mB = uint32_t(sumB / statN);
+    // DMA alternates slots every frame. Discard an overrun before it can
+    // alter automatic exposure, white balance, focus or the UVC cursor.
+    if (__atomic_load_n(&gCam.streamSeq, __ATOMIC_ACQUIRE) != seq) return false;
+    if (stats.count > 32u) {
+        const uint32_t mR = stats.sumR / stats.count;
+        const uint32_t mG = stats.sumG / stats.count;
+        const uint32_t mB = stats.sumB / stats.count;
         gCam.streamMeanR = mR;
         gCam.streamMeanG = mG;
         gCam.streamMeanB = mB;
-        gCam.streamYMin = yMin;
-        gCam.streamYMax = yMax;
-        if (mR > 2u && mG > 2u && mB > 2u) {
-            uint32_t tgtR = (mG * 256u) / mR;
-            uint32_t tgtB = (mG * 256u) / mB;
-            if (tgtR < 192u) tgtR = 192u; else if (tgtR > 580u) tgtR = 580u;
-            if (tgtB < 192u) tgtB = 192u; else if (tgtB > 620u) tgtB = 620u;
-            gCam.awbRGain = (gCam.awbRGain * 3u + tgtR) >> 2;
-            gCam.awbBGain = (gCam.awbBGain * 3u + tgtB) >> 2;
-        }
-        const uint32_t effG = (mG * gCam.ispGain) >> 8;
-        const uint32_t maxExp = rear ? 3180u : 3220u;
-        const uint32_t maxGain = rear ? 992u : 2048u;
-        if (effG < 34u) {
-            if (gCam.streamExpLines < maxExp)
-                gCam.streamExpLines = (gCam.streamExpLines * 5u) / 4u + 32u;
-            else if (gCam.streamGainCode < maxGain)
-                gCam.streamGainCode = (gCam.streamGainCode * 5u) / 4u + 16u;
-            else if (gCam.ispGain < 768u)
-                gCam.ispGain = (gCam.ispGain * 9u) / 8u + 8u;
-        } else if (effG > 72u) {
-            if (gCam.ispGain > 256u)
-                gCam.ispGain = (gCam.ispGain * 7u) / 8u;
-            else if (gCam.streamGainCode > 64u)
-                gCam.streamGainCode = (gCam.streamGainCode * 4u) / 5u;
-            else if (gCam.streamExpLines > 32u)
-                gCam.streamExpLines = (gCam.streamExpLines * 4u) / 5u;
-            if (gCam.ispGain < 256u) gCam.ispGain = 256u;
-            if (gCam.streamGainCode < 64u) gCam.streamGainCode = 64u;
-            if (gCam.streamExpLines < 24u) gCam.streamExpLines = 24u;
-        }
-        if (gCam.streamExpLines > maxExp) gCam.streamExpLines = maxExp;
-        if (gCam.streamGainCode > maxGain) gCam.streamGainCode = maxGain;
-        if (gCam.ispGain > 768u) gCam.ispGain = 768u;
+        gCam.streamYMin = stats.yMin;
+        gCam.streamYMax = stats.yMax;
+        auto next = image;
+        next.adjust(rear, mR, mG, mB);
+        image.awbRGain = next.awbRGain;
+        image.awbBGain = next.awbBGain;
+        image.ispGain = next.ispGain;
+        // The capture worker consumes these two settings without the camera lock.
+        __atomic_store_n(&image.exposure, next.exposure, __ATOMIC_RELAXED);
+        __atomic_store_n(&image.analogGain, next.analogGain, __ATOMIC_RELAXED);
     }
+    return true;
 }
 
 static void streamCaptureLoop(void *, wait_result_t)
 {
     uint32_t writeSlot = 0;
-    uint32_t lastAppliedExp = gCam.streamExpLines;
-    uint32_t lastAppliedGain = gCam.streamGainCode;
-    int32_t  lastAppliedFocus = __atomic_load_n(&gCam.focusPos, __ATOMIC_RELAXED);
+    uint32_t lastAppliedExp = gCam.settings.image.exposure;
+    uint32_t lastAppliedGain = gCam.settings.image.analogGain;
+    int32_t  lastAppliedFocus = __atomic_load_n(&gCam.focusApplied, __ATOMIC_ACQUIRE);
     uint32_t frameTick = 0;
     const bool rear = (gCam.streamCamIdx == kTbCamRear);
     const unsigned master = rear ? 1u : 0u;
@@ -1679,7 +1521,7 @@ static void streamCaptureLoop(void *, wait_result_t)
             wr(ife, 0x0014u, 1u);
 
         if ((rdiIrq & 0x08u) || bdIrq || (busIrq & 0x2u)) {
-            __atomic_store_n(&gCam.streamReadySlot, writeSlot, __ATOMIC_RELEASE);
+            // Slot 0 completes first, so sequence and slot publish in one store.
             __atomic_add_fetch(&gCam.streamSeq, 1u, __ATOMIC_RELEASE);
             __atomic_add_fetch(&gCam.streamFramesOk, 1u, __ATOMIC_RELAXED);
             writeSlot ^= 1u;
@@ -1689,17 +1531,21 @@ static void streamCaptureLoop(void *, wait_result_t)
             wr(ife, 0x0018u, 0x00100010u);
 
             if ((++frameTick & 1u) == 0u) {
-                const uint32_t wantExp = gCam.streamExpLines;
-                const uint32_t wantGain = gCam.streamGainCode;
+                const uint32_t wantExp = __atomic_load_n(&gCam.settings.image.exposure, __ATOMIC_RELAXED);
+                const uint32_t wantGain = __atomic_load_n(&gCam.settings.image.analogGain, __ATOMIC_RELAXED);
                 if (wantExp != lastAppliedExp || wantGain != lastAppliedGain) {
-                    applySensorAe(rear, master, sid7, wantExp, wantGain);
-                    lastAppliedExp = wantExp;
-                    lastAppliedGain = wantGain;
+                    const uint32_t failures = applySensorAe(rear, master, sid7, wantExp, wantGain);
+                    if (failures) {
+                        __atomic_add_fetch(&gCam.streamWriteFails, failures, __ATOMIC_RELAXED);
+                    } else {
+                        lastAppliedExp = wantExp;
+                        lastAppliedGain = wantGain;
+                    }
                 }
                 if (rear && gCam.vcmPresent) {
                     const int32_t wantFocus = __atomic_load_n(&gCam.focusPos, __ATOMIC_RELAXED);
                     if (wantFocus != lastAppliedFocus) {
-                        stepGt9772bFocus(&lastAppliedFocus, wantFocus);
+                        stepGt9772bFocus(lastAppliedFocus, wantFocus);
                     }
                 }
             }
@@ -1712,6 +1558,7 @@ static void streamCaptureLoop(void *, wait_result_t)
         IOSleep(2);
     }
 
+    stopCaptureHardware(rear);
     __atomic_store_n(&gCam.streamThreadExited, true, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
@@ -1719,11 +1566,21 @@ static void streamCaptureLoop(void *, wait_result_t)
 static bool bringUpSubsysForProbe()
 {
     IOLockLock(gCam.lock);
+    // A UVC-only retry must not power-cycle a working sibling. A full
+    // reprobe is only necessary when no physical sensor has been published.
+    if (gCam.frontPresent || gCam.rearPresent) { IOLockUnlock(gCam.lock); return true; }
+    if (captureBusyLocked()) { IOLockUnlock(gCam.lock); return false; }
+    gCam.err = 0;
     gCam.stage = 1;
     if (!ensureSubsysReady()) { IOLockUnlock(gCam.lock); return false; }
 
     gCam.stage = 10;
-    if (!powerSensors(true, false, true, true)) { gCam.err = -10; IOLockUnlock(gCam.lock); return false; }
+    if (!powerSensors(true, false, true, true)) {
+        (void)powerSensors(false, false, true, true);
+        gCam.err = -10;
+        IOLockUnlock(gCam.lock);
+        return false;
+    }
 
     // Probe Front GC13A2 on CCI0 Master 0 (7-bit 0x39, reg 0x03f0 -> 0x13a2)
     gCam.stage = 11;
@@ -1762,14 +1619,23 @@ static bool bringUpSubsysForProbe()
     return true;
 }
 
+static void probeAndStartUvc()
+{
+    if (!bringUpSubsysForProbe()) {
+        __atomic_store_n(&gStarted, kCameraIdle, __ATOMIC_RELEASE);
+        return;
+    }
+    tb710fu_uvc_start();
+    __atomic_store_n(&gStarted, tb710fu_uvc_ready() ? kCameraReady : kCameraIdle, __ATOMIC_RELEASE);
+}
+
 static void cameraWorker(void *arg, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "tb710fu-camera");
     if (arg != nullptr) {
         IOSleep(10000);
     }
-    (void)bringUpSubsysForProbe();
-    tb710fu_uvc_start();
+    probeAndStartUvc();
     thread_terminate(current_thread());
 }
 
@@ -1777,21 +1643,16 @@ static void cameraDmaReserveWorker(void *arg, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "tb710fu-cam-dma");
     IOSleep(3000);
-    if (!gCam.lock) {
-        gCam.lock = IOLockAlloc();
-    }
-    if (gCam.lock) {
-        IOLockLock(gCam.lock);
-        (void)allocDmaBuffer();
-        IOLockUnlock(gCam.lock);
-    }
+    IOLockLock(gCam.lock);
+    (void)allocDmaBuffer();
+    IOLockUnlock(gCam.lock);
     // Wait for Iris33 boot bring-up to settle before probing camera CCI/SMMU + UVC
     if (arg != nullptr) {
         IOSleep(8000);
-        uint32_t expected = 0;
-        if (__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            (void)bringUpSubsysForProbe();
-            tb710fu_uvc_start();
+        uint32_t expected = kCameraIdle;
+        if (__atomic_compare_exchange_n(&gStarted, &expected, kCameraStarting, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            probeAndStartUvc();
         }
     }
     thread_terminate(current_thread());
@@ -1799,19 +1660,17 @@ static void cameraDmaReserveWorker(void *arg, wait_result_t)
 
 static int startCameraWorker(bool bootDelay)
 {
-    uint32_t expected = 0;
-    if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return 0;
-    if (!gCam.lock) {
-        gCam.lock = IOLockAlloc();
-    }
-    if (!gCam.lock) {
-        __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE);
+    uint32_t expected = __atomic_load_n(&gStarted, __ATOMIC_ACQUIRE);
+    if (expected == kCameraStarting || (expected == kCameraReady && tb710fu_uvc_ready())) return 0;
+    if (!__atomic_compare_exchange_n(&gStarted, &expected, kCameraStarting, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+    if (!ensureCameraLock()) {
+        __atomic_store_n(&gStarted, kCameraIdle, __ATOMIC_RELEASE);
         return ENOMEM;
     }
     thread_t thr = nullptr;
     if (kernel_thread_start(cameraWorker, bootDelay ? (void *)1 : nullptr, &thr) != KERN_SUCCESS) {
-        __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gStarted, kCameraIdle, __ATOMIC_RELEASE);
         return EAGAIN;
     }
     thread_deallocate(thr);
@@ -1822,17 +1681,19 @@ static int startCameraWorker(bool bootDelay)
 
 extern "C" void tb710fu_camera_start(void)
 {
-    if (!gCam.lock) {
-        gCam.lock = IOLockAlloc();
-    }
+    if (!ensureCameraLock()) { gCam.err = ENOMEM; return; }
     unsigned enabled = 1;
     (void)PE_parse_boot_argn("tb710fu-cam", &enabled, sizeof(enabled));
     // Pre-reserve contiguous 2x6 MiB ping-pong DMA buffers at +3s while RAM is
     // unfragmented; if enabled (default 1; pass tb710fu-cam=0 to keep idle),
-    // bring up camera CCI/SMMU + Virtual UVC at +18s after Iris33 settles.
+    // bring up camera CCI/SMMU + Virtual UVC at +11s after Iris33 settles.
     thread_t thr = nullptr;
-    if (kernel_thread_start(cameraDmaReserveWorker, enabled ? (void *)1 : nullptr, &thr) == KERN_SUCCESS)
+    if (kernel_thread_start(cameraDmaReserveWorker, enabled ? (void *)1 : nullptr, &thr) == KERN_SUCCESS) {
         thread_deallocate(thr);
+    } else if (enabled) {
+        const int rc = startCameraWorker(true);
+        if (rc) gCam.err = rc;
+    }
 }
 
 extern "C" int tb710fu_camera_enable(void)
@@ -1842,7 +1703,7 @@ extern "C" int tb710fu_camera_enable(void)
 
 extern "C" int tb710fu_camera_is_enabled(void)
 {
-    return __atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) ? 1 : 0;
+    return __atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) == kCameraReady && tb710fu_uvc_ready();
 }
 
 extern "C" bool tb710fu_camera_is_present(uint32_t camIdx)
@@ -1852,23 +1713,16 @@ extern "C" bool tb710fu_camera_is_present(uint32_t camIdx)
     return false;
 }
 
-extern "C" int tb710fu_camera_stream_open(uint32_t camIdx)
+// gCam.lock serializes all users of the one IFE-lite0. The capture thread
+// publishes the ready slot and performs final power-down without taking it.
+static int streamOpenLocked(uint32_t camIdx, const tb710fu_camera::StreamSettings *resume = nullptr)
 {
-    if (!gCam.lock || camIdx >= kTbCamCount) return EINVAL;
-    IOLockLock(gCam.lock);
-    if (gCam.streamActive) {
-        if (gCam.streamCamIdx == camIdx) {
-            IOLockUnlock(gCam.lock);
-            return 0;
-        }
-        IOLockUnlock(gCam.lock);
-        tb710fu_camera_stream_close(gCam.streamCamIdx);
-        IOLockLock(gCam.lock);
-    }
-
+    if (captureBusyLocked()) return EBUSY;
+    if (!tb710fu_camera_is_present(camIdx)) return ENODEV;
     const bool rear = (camIdx == kTbCamRear);
-    if (!setupCamSmmu() || !allocDmaBuffer() || !ensureSubsysReady() || !powerSensors(true, true, rear, !rear)) {
-        IOLockUnlock(gCam.lock);
+    if (!setupCamSmmu() || !allocDmaBuffer() || !ensureSubsysReady()) return EIO;
+    if (!powerSensors(true, true, rear, !rear)) {
+        (void)powerSensors(false, true, rear, !rear);
         return EIO;
     }
 
@@ -1877,13 +1731,9 @@ extern "C" int tb710fu_camera_stream_open(uint32_t camIdx)
     gCam.streamH      = rear ? 1170u : 1560u;
     gCam.streamStride = rear ? 2608u : 2640u;
     gCam.streamFrameBytes = gCam.streamStride * gCam.streamH;
-    gCam.streamReadySlot = 0;
-    gCam.streamSeq = 0;
-    gCam.streamExpLines = rear ? 2400u : 2600u;
-    gCam.streamGainCode = rear ? 256u : 512u; // Start at 4x (Rear) / 8x (Front) for instant indoor preview
-    gCam.ispGain = 256u;
-    gCam.awbRGain = 320u;
-    gCam.awbBGain = 360u;
+    __atomic_store_n(&gCam.streamSeq, 0u, __ATOMIC_RELEASE);
+    const bool automatic = rear && __atomic_load_n(&gCam.afMode, __ATOMIC_RELAXED) != 0;
+    gCam.settings.activate(rear, automatic, resume);
 
     for (unsigned s = 0; s < 2; ++s) {
         memset(gCam.dmaVa[s], 0x10, gCam.streamFrameBytes);
@@ -1946,79 +1796,129 @@ extern "C" int tb710fu_camera_stream_open(uint32_t camIdx)
     wr(ife, 0x0204u, (1u << 6) | (1u << 0));
     wr(ife, 0x0018u, 0x00100010u);
 
-    (void)programSensorStreamOn(rear, gCam.streamExpLines, gCam.streamGainCode);
-    if (rear && gCam.vcmPresent && __atomic_load_n(&gCam.afMode, __ATOMIC_RELAXED) != 0) {
-        startRearAfCoarse();
+    // Set the scan target before initGt9772bFocus programs the actuator.
+    if (automatic) __atomic_store_n(&gCam.focusPos, gCam.settings.focus.target(), __ATOMIC_RELAXED);
+    const auto &image = gCam.settings.image;
+    const uint32_t failures = programSensorStreamOn(rear, image.exposure, image.analogGain);
+    if (failures) {
+        __atomic_add_fetch(&gCam.streamWriteFails, failures, __ATOMIC_RELAXED);
+        stopCaptureHardware(rear);
+        return EIO;
     }
+    gCam.firstUsableSeq = gCam.settings.firstSequence(rear, resume != nullptr, gCam.vcmPresent);
 
     __atomic_store_n(&gCam.streamStopReq, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gCam.streamThreadExited, false, __ATOMIC_RELEASE);
-    gCam.streamActive = true;
     thread_t thr = nullptr;
-    if (kernel_thread_start(streamCaptureLoop, nullptr, &thr) == KERN_SUCCESS) {
-        thread_deallocate(thr);
-    } else {
+    if (kernel_thread_start(streamCaptureLoop, nullptr, &thr) != KERN_SUCCESS) {
+        stopCaptureHardware(rear);
         __atomic_store_n(&gCam.streamThreadExited, true, __ATOMIC_RELEASE);
+        return EAGAIN;
     }
-    IOLockUnlock(gCam.lock);
+    thread_deallocate(thr);
+    gCam.streamActive = true;
     return 0;
+}
+
+static int streamGrabLocked(uint32_t camIdx, uint8_t *dstYuy2, uint32_t *outSeq,
+                            tb710fu_camera_cancel_fn cancelled = nullptr, void *context = nullptr)
+{
+    if (!gCam.streamActive || gCam.streamCamIdx != camIdx) return ENODEV;
+    if (!gCam.dmaVa[0] || !gCam.dmaVa[1]) return EIO;
+
+    const uint32_t previous = outSeq ? *outSeq : 0u;
+    // Allow longer for the first sensor exposure. Never report a placeholder
+    // or a repeated sequence as a completed frame on a stalled sensor.
+    uint64_t deadline;
+    clock_interval_to_deadline(previous ? 80u : 500u, kMillisecondScale, &deadline);
+    for (;;) {
+        if (cancelled && cancelled(context)) return ECANCELED;
+        const uint32_t seq = __atomic_load_n(&gCam.streamSeq, __ATOMIC_ACQUIRE);
+        if (tb710fu_camera::frameReady(seq, previous, gCam.firstUsableSeq)) {
+            uint8_t *raw = gCam.dmaVa[(seq - 1u) & 1u];
+            const auto crop = tb710fu_raw::visibleRows(gCam.streamW, gCam.streamH);
+            cacheInvalidate(raw + crop.offset(gCam.streamStride), crop.bytes(gCam.streamStride));
+            if (debayerRaw10ToYuy2(raw, gCam.streamW, gCam.streamH, gCam.streamStride,
+                                   camIdx == kTbCamRear, dstYuy2, seq)) {
+                if (camIdx == kTbCamRear) updateRearAfFromYuy2(dstYuy2);
+                if (outSeq) *outSeq = seq;
+                return 0;
+            }
+        }
+        if (mach_absolute_time() >= deadline) break;
+        IOSleep(2);
+    }
+    __atomic_add_fetch(&gCam.streamTimeouts, 1u, __ATOMIC_RELAXED);
+    return ETIMEDOUT;
+}
+
+static int streamCloseLocked()
+{
+    gCam.streamActive = false;
+    __atomic_store_n(&gCam.streamStopReq, true, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 200; ++i) {
+        if (__atomic_load_n(&gCam.streamThreadExited, __ATOMIC_ACQUIRE))
+            return __atomic_load_n(&gCam.stopRc, __ATOMIC_ACQUIRE);
+        IOSleep(2);
+    }
+    if (__atomic_load_n(&gCam.streamThreadExited, __ATOMIC_ACQUIRE))
+        return __atomic_load_n(&gCam.stopRc, __ATOMIC_ACQUIRE);
+    // A slow capture thread still owns the hardware and powers it down.
+    // captureBusyLocked() prevents a new open from clearing its stop flag.
+    __atomic_add_fetch(&gCam.streamTimeouts, 1u, __ATOMIC_RELAXED);
+    return ETIMEDOUT;
+}
+
+extern "C" int tb710fu_camera_stream_open(uint32_t camIdx)
+{
+    return tb710fu_camera::openStream(camIdx, nullptr);
+}
+
+int tb710fu_camera::openStream(uint32_t camIdx, const StreamSettings *resume)
+{
+    if (!gCam.lock || camIdx >= kTbCamCount) return EINVAL;
+    IOLockLock(gCam.lock);
+    const int rc = streamOpenLocked(camIdx, resume);
+    IOLockUnlock(gCam.lock);
+    return rc;
 }
 
 extern "C" int tb710fu_camera_stream_grab_yuy2(uint32_t camIdx, uint8_t *dstYuy2, uint32_t *outSeq)
 {
-    if (!dstYuy2 || camIdx >= kTbCamCount) return EINVAL;
-    if (!gCam.streamActive || gCam.streamCamIdx != camIdx) return ENODEV;
+    return tb710fu_camera_stream_grab_until_cancel(camIdx, dstYuy2, outSeq, nullptr, nullptr);
+}
 
-    const uint32_t wantPrev = outSeq ? *outSeq : 0u;
-    uint32_t seq = __atomic_load_n(&gCam.streamSeq, __ATOMIC_ACQUIRE);
-    for (unsigned wait = 0; wait < 40 && seq == wantPrev && gCam.streamActive; ++wait) {
-        IOSleep(2);
-        seq = __atomic_load_n(&gCam.streamSeq, __ATOMIC_ACQUIRE);
-    }
-    if (outSeq) *outSeq = seq;
-
-    if (seq == 0u || !gCam.dmaVa[0] || !gCam.dmaVa[1]) {
-        for (size_t i = 0; i < kTbCamOutYuy2Bytes; i += 2) {
-            dstYuy2[i] = 0x18u;
-            dstYuy2[i + 1] = 0x80u;
-        }
-        return 0;
-    }
-
-    const uint32_t slot = __atomic_load_n(&gCam.streamReadySlot, __ATOMIC_ACQUIRE) & 1u;
-    uint8_t *raw = gCam.dmaVa[slot];
-    cacheInvalidate(raw, gCam.streamFrameBytes);
-    debayerRaw10ToYuy2(raw, gCam.streamW, gCam.streamH, gCam.streamStride, camIdx == kTbCamRear, dstYuy2);
-    if (camIdx == kTbCamRear) updateRearAfFromYuy2(dstYuy2);
-    return 0;
+extern "C" int tb710fu_camera_stream_grab_until_cancel(uint32_t camIdx, uint8_t *dstYuy2, uint32_t *outSeq,
+                                                       tb710fu_camera_cancel_fn cancelled, void *context)
+{
+    if (!gCam.lock || !dstYuy2 || camIdx >= kTbCamCount) return EINVAL;
+    IOLockLock(gCam.lock);
+    const int rc = streamGrabLocked(camIdx, dstYuy2, outSeq, cancelled, context);
+    IOLockUnlock(gCam.lock);
+    return rc;
 }
 
 extern "C" void tb710fu_camera_stream_close(uint32_t camIdx)
 {
-    if (!gCam.lock) return;
-    IOLockLock(gCam.lock);
-    if (!gCam.streamActive || (camIdx < kTbCamCount && gCam.streamCamIdx != camIdx)) {
-        IOLockUnlock(gCam.lock);
-        return;
-    }
-    __atomic_store_n(&gCam.streamStopReq, true, __ATOMIC_RELEASE);
-    for (unsigned i = 0; i < 200; ++i) {
-        if (__atomic_load_n(&gCam.streamThreadExited, __ATOMIC_ACQUIRE)) break;
-        IOSleep(2);
-    }
-    const bool rear = (gCam.streamCamIdx == kTbCamRear);
-    const Window &phy = rear ? gCam.csiphy4 : gCam.csiphy1;
-    const Window &ife = gCam.ifeLite0;
+    (void)tb710fu_camera_stream_close_checked(camIdx);
+}
 
-    programSensorStreamOff(rear);
-    IOSleep(2);
-    wr(ife, 0x1400u, 0u);
-    wr(ife, 0x0200u, 0u);
-    wr(ife, 0x0500u, 0u);
-    csiphyStop(phy);
-    (void)powerSensors(false, true, rear, !rear);
-    gCam.streamActive = false;
+extern "C" int tb710fu_camera_stream_close_checked(uint32_t camIdx)
+{
+    return tb710fu_camera::closeStream(camIdx, nullptr);
+}
+
+int tb710fu_camera::closeStream(uint32_t camIdx, StreamSettings *save)
+{
+    if (!gCam.lock) return ENODEV;
+    IOLockLock(gCam.lock);
+    int rc = ENODEV;
+    if (gCam.streamActive && (camIdx >= kTbCamCount || gCam.streamCamIdx == camIdx)) {
+        rc = streamCloseLocked();
+        if (!rc && save) *save = gCam.settings;
+    }
     IOLockUnlock(gCam.lock);
+    return rc;
 }
 
 extern "C" int tb710fu_camera_capture_test(int sensorSel)
@@ -2026,26 +1926,26 @@ extern "C" int tb710fu_camera_capture_test(int sensorSel)
     if (!gCam.lock) return EINVAL;
     if (sensorSel == 10 || sensorSel == 11) {
         const uint32_t camIdx = (sensorSel == 10) ? kTbCamRear : kTbCamFront;
-        if (!gCam.snapYuy2) {
-            gCam.snapYuy2 = static_cast<uint8_t *>(IOMallocData(kTbCamOutYuy2Bytes));
-            if (!gCam.snapYuy2) return ENOMEM;
+        IOLockLock(gCam.lock);
+        if (captureBusyLocked()) { IOLockUnlock(gCam.lock); return EBUSY; }
+        auto *snap = static_cast<uint8_t *>(IOMallocData(kTbCamOutYuy2Bytes));
+        if (!snap) { IOLockUnlock(gCam.lock); return ENOMEM; }
+        int rc = streamOpenLocked(camIdx);
+        if (rc == 0) {
+            uint32_t seq = 0;
+            for (unsigned f = 0; f < 20 && rc == 0; ++f)
+                rc = streamGrabLocked(camIdx, snap, &seq);
+            const int closeRc = streamCloseLocked();
+            if (!rc) rc = closeRc;
         }
-        gCam.snapBytes = 0;
-        int rc = tb710fu_camera_stream_open(camIdx);
-        if (rc != 0) return rc;
-        uint32_t seq = 0;
-        for (int f = 0; f < 20; ++f) {
-            rc = tb710fu_camera_stream_grab_yuy2(camIdx, gCam.snapYuy2, &seq);
-            if (rc != 0) break;
-        }
-        if (rc == 0) gCam.snapBytes = kTbCamOutYuy2Bytes;
-        tb710fu_camera_stream_close(camIdx);
+        IOFreeData(snap, kTbCamOutYuy2Bytes);
+        IOLockUnlock(gCam.lock);
         return rc;
     }
     if (sensorSel < 1 || sensorSel > 2) return EINVAL;
-    if (gCam.streamActive) tb710fu_camera_stream_close(gCam.streamCamIdx);
-    (void)runCaptureTest(uint32_t(sensorSel));
-    return 0;
+    const int rc = runCaptureTest(uint32_t(sensorSel));
+    if (rc == -EBUSY || rc == -ENODEV) return -rc;
+    return rc ? EIO : 0;
 }
 
 extern "C" int tb710fu_camera_get_focus(void)
@@ -2056,9 +1956,13 @@ extern "C" int tb710fu_camera_get_focus(void)
 extern "C" int tb710fu_camera_set_focus(int pos)
 {
     if (pos < 0 || pos > 1023) return EINVAL;
+    if (!ensureCameraLock()) return ENOMEM;
+    IOLockLock(gCam.lock);
+    ++gCam.settings.focusRevision;
     __atomic_store_n(&gCam.afMode, 0, __ATOMIC_RELAXED);
-    gCam.afState = 0u;
+    gCam.settings.focus.state = 0u;
     __atomic_store_n(&gCam.focusPos, pos, __ATOMIC_RELAXED);
+    IOLockUnlock(gCam.lock);
     return 0;
 }
 
@@ -2070,13 +1974,18 @@ extern "C" int tb710fu_camera_get_af(void)
 extern "C" int tb710fu_camera_set_af(int mode)
 {
     if (mode < 0 || mode > 2) return EINVAL;
+    if (!ensureCameraLock()) return ENOMEM;
+    IOLockLock(gCam.lock);
+    // Invalidate an older lane snapshot only for an actual focus command.
+    if (mode != 1 || gCam.settings.focus.state == 0u) ++gCam.settings.focusRevision;
     if (mode == 0) {
         __atomic_store_n(&gCam.afMode, 0, __ATOMIC_RELAXED);
-        gCam.afState = 0u;
+        gCam.settings.focus.state = 0u;
     } else {
         __atomic_store_n(&gCam.afMode, 1, __ATOMIC_RELAXED);
-        if (mode == 2 || gCam.afState == 0u) startRearAfCoarse();
+        if (mode == 2 || gCam.settings.focus.state == 0u) startRearAfCoarse();
     }
+    IOLockUnlock(gCam.lock);
     return 0;
 }
 
@@ -2100,7 +2009,8 @@ extern "C" size_t tb710fu_camera_report(char *dst, size_t cap)
         "cpas=0x%x cci0=0x%x csid=0x%x vfe=0x%x "
         "front_gc13a2=(rc=%d sid=0x%02x id=0x%04x irq=0x%x present=%u) "
         "rear_ov13b10=(rc=%d sid=0x%02x id=0x%06x irq=0x%x present=%u vcm=%u focus=%d af=(m=%d st=%u sh=%u best=%d))\n"
-        "stream: active=%u cam=%u seq=%u ok=%u exp=%u gain=0x%x awb=(%u,%u) rgb=(%u,%u,%u) y=(%u..%u) orient=0x%x\n"
+        "stream: active=%u cam=%u seq=%u ok=%u wr_fail=%u timeouts=%u exp=%u gain=0x%x awb=(%u,%u) rgb=(%u,%u,%u) y=(%u..%u) orient=0x%x "
+        "starting=%u stopping=%u stop_rc=%d stop_errors=%u focus_applied=%d focus_errors=%u\n"
         "capture: rc=%d sens=%u %ux%u/%u pa=0x%llx wr_fail=%u sof=%u eof=%u bd=%u pkts=%u "
         "irq=(rx=0x%x rdi=0x%x bus=0x%x) meas=(0x%x,0x%x) vfe=(addr=0x%x ovf=0x%x vio=0x%x) "
         "smmu=(gfsr=0x%x cbfsr=0x%x) phy=(0x%x,0x%x,0x%x clk=0x%x) pix=(chg=%u min=%u max=%u avg=%u csum=0x%08x)\n",
@@ -2109,11 +2019,19 @@ extern "C" size_t tb710fu_camera_report(char *dst, size_t cap)
         gCam.frontRc, unsigned(gCam.frontSid), gCam.frontId, gCam.frontIrq, unsigned(gCam.frontPresent),
         gCam.rearRc, unsigned(gCam.rearSid), gCam.rearId, gCam.rearIrq, unsigned(gCam.rearPresent),
         unsigned(gCam.vcmPresent), int(__atomic_load_n(&gCam.focusPos, __ATOMIC_RELAXED)),
-        int(__atomic_load_n(&gCam.afMode, __ATOMIC_RELAXED)), gCam.afState, gCam.afLastSharp, gCam.afBestPos,
-        unsigned(gCam.streamActive), gCam.streamCamIdx, gCam.streamSeq, gCam.streamFramesOk,
-        gCam.streamExpLines, gCam.streamGainCode, gCam.awbRGain, gCam.awbBGain,
+        int(__atomic_load_n(&gCam.afMode, __ATOMIC_RELAXED)), gCam.settings.focus.state, gCam.settings.focus.lastSharp, gCam.settings.focus.bestPos,
+        unsigned(gCam.streamActive), gCam.streamCamIdx,
+        __atomic_load_n(&gCam.streamSeq, __ATOMIC_ACQUIRE), __atomic_load_n(&gCam.streamFramesOk, __ATOMIC_RELAXED),
+        __atomic_load_n(&gCam.streamWriteFails, __ATOMIC_RELAXED), __atomic_load_n(&gCam.streamTimeouts, __ATOMIC_RELAXED),
+        __atomic_load_n(&gCam.settings.image.exposure, __ATOMIC_RELAXED),
+        __atomic_load_n(&gCam.settings.image.analogGain, __ATOMIC_RELAXED), gCam.settings.image.awbRGain, gCam.settings.image.awbBGain,
         gCam.streamMeanR, gCam.streamMeanG, gCam.streamMeanB, gCam.streamYMin, gCam.streamYMax,
         unsigned(__atomic_load_n(&gCam.orientMask, __ATOMIC_RELAXED)),
+        unsigned(__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) == kCameraStarting),
+        unsigned(__atomic_load_n(&gCam.streamStopReq, __ATOMIC_ACQUIRE) &&
+                 !__atomic_load_n(&gCam.streamThreadExited, __ATOMIC_ACQUIRE)),
+        __atomic_load_n(&gCam.stopRc, __ATOMIC_ACQUIRE), __atomic_load_n(&gCam.stopErrors, __ATOMIC_RELAXED),
+        __atomic_load_n(&gCam.focusApplied, __ATOMIC_ACQUIRE), __atomic_load_n(&gCam.focusErrors, __ATOMIC_RELAXED),
         c.rc, c.sensor, c.width, c.height, c.stride, (unsigned long long)c.dmaPa,
         c.writeFails, c.sofCnt, c.eofCnt, c.bufDoneCnt, c.pktsRcvd,
         c.rxIrqSeen, c.rdiIrqSeen, c.busIrqSeen, c.meas0, c.meas1,
