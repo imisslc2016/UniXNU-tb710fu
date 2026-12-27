@@ -173,6 +173,20 @@ inline void expandDepth(uint8_t *dst, const uint8_t *src, uint64_t samples) {
             dst += 8;
             samples -= 4;
         }
+    } else if (samples >= 64 && !(uintptr_t(src) & 1) && !(uintptr_t(dst) & 3)) {
+        // Mixed pitches such as 866 -> 896 can align two samples but never
+        // four. Use half-width lanes without crossing either row boundary.
+        using Half = uint16_t __attribute__((may_alias));
+#if defined(__clang__)
+#pragma clang loop unroll_count(16)
+#endif
+        while (samples >= 2) {
+            const uint32_t x = *reinterpret_cast<const volatile Half *>(src);
+            *reinterpret_cast<volatile Slim *>(dst) = ((x & 255u) << 8) | ((x & 0xff00u) << 16);
+            src += 2;
+            dst += 4;
+            samples -= 2;
+        }
     }
     const volatile uint8_t *p = src;
     volatile uint8_t *q = dst;

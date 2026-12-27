@@ -6,7 +6,11 @@ The wide conversion loops require naturally aligned reads and writes on
 device mappings. A pitch of 866 samples gives successive rows different
 byte offsets. On sufficiently long rows the conversion handles up to three
 NV12 or seven P010 input samples using individual bytes when that brings
-both addresses into alignment. Incompatible offsets keep the scalar path.
+both addresses into alignment. Mixed pitches such as 866 to 896 samples
+can leave the NV12 row aligned to two bytes and the P010 row to four.
+For at least 64 samples in this case, expansion reads a halfword and
+writes a word per pair. Other incompatible offsets keep the byte loop.
+Reduction retains the original byte loop for incompatible offsets.
 The code never reads before the row or uses padding as scratch storage.
 
 Run the correctness tests and benchmark from the repository root on an Arm64 Mac.
@@ -20,11 +24,37 @@ xcrun clang++ -std=c++17 -O2 -mgeneral-regs-only \
 "$out/iris-bench"
 ```
 
-The benchmark exercises both directions, odd widths, 866-sample pitch
+The benchmark exercises both directions, odd widths, mixed pitches
 and aligned controls. The correctness test checks each offset pair against
 scalar results with guard bytes. These are copy microbenchmarks.
 Playback throughput also depends on decode,
 synchronization, display and the memory attributes of the real surface.
+
+### Mixed-pitch trade-off
+
+The following user-space results compare the mixed-pitch change alone
+with its parent on a 12 GiB TB710FU running macOS 27.3. For NV12 to P010,
+each entry is the median of three paired time savings. Pitches are in
+samples. Negative values mean the candidate took longer.
+
+| Frame | Input to output pitch | Time saved |
+| --- | --- | ---: |
+| 854 × 512 | 866 → 896 | 28.00% |
+| 854 × 512 | 896 → 866 | 27.21% |
+| 513 × 511 | 514 → 544 | 32.08% |
+| 886 × 664 | 890 → 896 | 21.60% |
+| 1918 × 1080 | 1920 → 1918 | 23.60% |
+| 1920 × 1080 | 1920 → 1920 | −2.39% |
+
+A separate order check rotated AA, BB, AB and BA, using eight conversions
+per segment. A is the parent and B the candidate. The tight 1080p result
+was +4.39% in AB and −10.00% in BA, normalized to the same direction.
+Pooling the 32 pairs gave **−2.85%**, with B faster in 13 pairs. The
+854 × 512 case (896 → 866) saved 22.76% over the same order check.
+The order sensitivity leaves a regression risk for tight 1080p.
+The included benchmark is a smoke test. To compare two revisions, build
+the same benchmark source against each header separately, compare all
+checksums and alternate the execution order on the target tablet.
 
 ## Runtime on macOS 27.3
 

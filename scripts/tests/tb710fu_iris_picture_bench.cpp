@@ -13,8 +13,10 @@ static uint64_t nowNs() {
     return uint64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
 }
 __attribute__((noinline)) static void bench(const char *name, unsigned w, unsigned h,
-                                            unsigned stride, bool wideIn, bool wideOut) {
-    const uint64_t pitch1 = stride * (wideIn ? 2 : 1), pitch2 = stride * (wideOut ? 2 : 1);
+                                            unsigned stride, bool wideIn, bool wideOut,
+                                            unsigned outputStride = 0) {
+    const uint64_t pitch1 = stride * (wideIn ? 2 : 1);
+    const uint64_t pitch2 = (outputStride ? outputStride : stride) * (wideOut ? 2 : 1);
     auto frame = [=](uint64_t pitch, bool wide) {
         return iris::Picture{pitch*(h+h/2),{0,pitch,h},{pitch*h,pitch,h/2},wide};
     };
@@ -54,6 +56,8 @@ int main() {
     bench("p010_nv12_hd",1920,1080,1920,true,false);
     bench("nv12_p010_pitch866",854,512,866,false,true);
     bench("p010_nv12_pitch866",854,512,866,true,false);
+    bench("nv12_p010_mix",854,512,866,false,true,896);
+    bench("p010_nv12_mix",854,512,866,true,false,896);
     bench("nv12_p010_odd",513,512,519,false,true);
     bench("p010_nv12_odd",513,512,519,true,false);
 }
