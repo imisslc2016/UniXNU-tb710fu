@@ -75,8 +75,39 @@ static void check_timing_and_lag(void)
     puts("PASS period estimator, lag bins and 2-frame latch-up escape");
 }
 
+static void check_desktop_inset(void)
+{
+    uint32_t src[4] = {0, 0, 3200, 2000};
+    uint32_t dst[4] = {66, 41, 3068, 1917};
+    uint32_t opt[3] = {0};
+    assert(tb710fu_gop_desktop_inset(3200, 2000, src, dst, opt));
+    assert(!tb710fu_gop_desktop_inset(2000, 3200, src, dst, opt));
+    for (unsigned i = 0; i < 3; ++i) {
+        opt[i] = 1;
+        assert(!tb710fu_gop_desktop_inset(3200, 2000, src, dst, opt));
+        opt[i] = 0;
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        ++src[i];
+        assert(!tb710fu_gop_desktop_inset(3200, 2000, src, dst, opt));
+        --src[i];
+        uint32_t saved = dst[i];
+        dst[i] = i < 2 ? UINT32_MAX : saved - 1;
+        assert(!tb710fu_gop_desktop_inset(3200, 2000, src, dst, opt));
+        dst[i] = saved;
+    }
+    src[2] = 2048; src[3] = 1280;
+    assert(tb710fu_gop_desktop_inset(3200, 2000, src, dst, opt));
+    src[2] = 1920; src[3] = 1200;
+    assert(tb710fu_gop_desktop_inset(3200, 2000, src, dst, opt));
+    dst[0] = dst[1] = 0; dst[2] = 3200; dst[3] = 2000;
+    assert(!tb710fu_gop_desktop_inset(3200, 2000, src, dst, opt));
+    puts("PASS built-in desktop aperture, mode, bounds and transform guards");
+}
+
 int main(void)
 {
+    check_desktop_inset();
     check_vsync();
     check_timing_and_lag();
     uint64_t offset = UINT64_MAX;
