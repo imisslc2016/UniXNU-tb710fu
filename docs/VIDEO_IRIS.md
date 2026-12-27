@@ -9,10 +9,21 @@ NV12 or seven P010 input samples using individual bytes when that brings
 both addresses into alignment. Incompatible offsets keep the scalar path.
 The code never reads before the row or uses padding as scratch storage.
 
-`python3 scripts/check-tb710fu-tablet-host.py --bench` exercises the two
-directions, odd widths, 866-sample pitch and aligned controls. The correctness
-test checks each offset pair against scalar results with guard bytes. These
-are copy microbenchmarks. Playback throughput also depends on decode,
+Run the correctness tests and benchmark from the repository root on an Arm64 Mac.
+
+```sh
+python3 scripts/run-host-tests.py
+out=$(mktemp -d)
+xcrun clang++ -std=c++17 -O2 -mgeneral-regs-only \
+  -Ipackage/Tb710fuIris/qcom-iris/kernel \
+  scripts/tests/tb710fu_iris_picture_bench.cpp -o "$out/iris-bench"
+"$out/iris-bench"
+```
+
+The benchmark exercises both directions, odd widths, 866-sample pitch
+and aligned controls. The correctness test checks each offset pair against
+scalar results with guard bytes. These are copy microbenchmarks.
+Playback throughput also depends on decode,
 synchronization, display and the memory attributes of the real surface.
 
 ## Runtime on macOS 27.3
