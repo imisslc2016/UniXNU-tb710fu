@@ -56,6 +56,53 @@ The included benchmark is a smoke test. To compare two revisions, build
 the same benchmark source against each header separately, compare all
 checksums and alternate the execution order on the target tablet.
 
+### Follow-up for tight NV12 expansion
+
+The aligned four-sample path now positions the low 16-bit half at bit 8
+and the high half at bit 40. The second mask keeps bytes 1, 3, 5 and 7.
+The shifts use unsigned 64-bit operands. Each 16-bit output component
+has a zero low byte and the original sample in its high byte. The two-sample path, byte tail,
+load/store widths and alignment checks are unchanged.
+
+We ran three rounds per comparison, during one 4 KiB boot of the tablet.
+The table shows the median of **paired** time savings in each round.
+Each round interleaves 16 AA, 16 BB and 32 cross-version pairs.
+
+| Baseline on the left, new shifts on the right | Round 1 | Round 2 | Round 3 | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| `c51ffca`, tight 1920 × 1080 | 4.00% | 4.99% | 5.47% | 88/96 |
+| `4bab50a`, tight 1920 × 1080 | 4.87% | 5.34% | 4.13% | 84/96 |
+| `4bab50a`, 854 × 512, 896 → 866 | 30.84% | 30.56% | 29.79% | 90/96 |
+
+A second, shorter sweep exercised 21 layouts and directions with 16 cross-version
+pairs per round. Against `4bab50a`, the five mixed pitches above saved 29.32%,
+29.29%, 30.18%, 29.16% and 25.66% respectively, taking the median across three
+rounds. Equal pitches of 866 samples took 0.78% longer. Against `c51ffca`, the
+tight 1080p sweep showed +3.85%, −7.81% and +1.92%. Keep the outlier in mind
+when applying these synthetic results to real workloads. The tests ran in
+user space on synthetic pixels. No playback or battery improvement was measured.
+
+To reproduce the order check with either baseline, run the following from
+the updated branch. Keep assertions enabled. Use the same arm64 binary
+for all three rounds on the tablet.
+
+```sh
+out=$(mktemp -d)
+iris=package/Tb710fuIris/qcom-iris/kernel
+base=c51ffca  # or 4bab50a
+git show "$base:$iris/IrisPicture.h" > "$out/IrisBaseline.h"
+xcrun clang++ -std=c++17 -O2 -arch arm64 -mmacosx-version-min=26.0 \
+  -mgeneral-regs-only -I"$out" -I"$iris" scripts/tests/tb710fu_iris_order_bench.cpp \
+  -o "$out/iris-order"
+"$out/iris-order"
+```
+
+Each line gives the case, round, version pair, execution order, four wall
+times and four thread CPU times in ns per conversion. Average the two X
+times and the two Y times. For BA, X denotes the candidate. For AB, Y
+denotes the candidate. Compute `100 * (1 - candidate / baseline)` for
+each pair before taking the median. AA and BB check same-code variation.
+
 ## Runtime on macOS 27.3
 
 Iris33 opens `/private/var/firmware/qcom/sm8650/xiaoxin/gt/vpu33_4v.mbn`

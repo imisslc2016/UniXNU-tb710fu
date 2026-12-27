@@ -5,6 +5,23 @@
 #include <initializer_list>
 
 int main() {
+    // Exercise every source bit and its complement in an aligned word.
+    // Catch leakage across the middle pair as well as nonzero low bytes.
+    for (unsigned bit = 0; bit < 32; ++bit) {
+        for (uint32_t mask : {0u, UINT32_MAX}) {
+            alignas(4) uint8_t input[4];
+            alignas(8) uint8_t output[8];
+            const uint32_t bits = (uint32_t(1) << bit) ^ mask;
+            for (unsigned i = 0; i < 4; ++i) input[i] = uint8_t(bits >> (8*i));
+            memset(output, 0xcd, sizeof output);
+            iris::expandDepth(output, input, 4);
+            for (unsigned i = 0; i < 4; ++i) {
+                assert(output[2*i] == 0);
+                assert(output[2*i+1] == input[i]);
+            }
+        }
+    }
+
     // First and last group boundaries, all relative alignments. Test
     // low bytes with nonzero data and compare every guard byte as well.
     for (unsigned i = 0; i < 8; ++i) for (unsigned j = 0; j < 8; ++j) {

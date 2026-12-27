@@ -161,8 +161,8 @@ inline void expandDepth(uint8_t *dst, const uint8_t *src, uint64_t samples) {
         // Insert zero bytes in two independent shift/mask steps, leaving
         // the active eight bits in the high byte of each P010 component.
         const auto spread = [](uint32_t x) -> uint64_t {
-            const uint64_t y = (uint64_t(x) | (uint64_t(x) << 16)) & 0x0000ffff0000ffffull;
-            return ((y | (y << 8)) & 0x00ff00ff00ff00ffull) << 8;
+            const uint64_t y = ((uint64_t(x) << 8) | (uint64_t(x) << 24)) & 0x00ffff0000ffff00ull;
+            return (y | (y << 8)) & 0xff00ff00ff00ff00ull;
         };
 #if defined(__clang__)
 #pragma clang loop unroll_count(32)
