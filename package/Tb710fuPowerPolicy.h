@@ -168,24 +168,31 @@ struct SubmitWindow {
     }
 };
 
-// Count consecutive busy samples across any performance domain (d1..d3) so a
-// genuine 1T compute workload that briefly migrates between X4 and A720 still
-// unlocks full L3 / DDR bandwidth, while 1-3 tick background spikes stay capped.
+// L3 and DDR follow a busy thread across performance domains. An extra CPU
+// vote requires a sustained load on one domain, even if the thread migrates.
 struct SustainedLoad {
+    static constexpr unsigned memorySamples = 2;
+    static constexpr unsigned peerSamples = 6;
     unsigned ticks[4];
     unsigned anyPTicks;
+
     bool update(const uint64_t busy[4]) {
-        bool hot = false;
-        uint64_t maxP = 0;
+        bool any = false;
         for (unsigned d = 1; d < 4; ++d) {
-            if (busy[d] > maxP) maxP = busy[d];
-            if (busy[d] < 800) ticks[d] = 0;
-            else if (ticks[d] < 2) ++ticks[d];
-            hot |= ticks[d] == 2;
+            if (busy[d] < 800) {
+                ticks[d] = 0;
+            } else {
+                any = true;
+                if (ticks[d] < peerSamples) ++ticks[d];
+            }
         }
-        if (maxP < 800) anyPTicks = 0;
-        else if (anyPTicks < 2) ++anyPTicks;
-        return hot || anyPTicks == 2;
+        if (!any) anyPTicks = 0;
+        else if (anyPTicks < memorySamples) ++anyPTicks;
+        return anyPTicks == memorySamples;
+    }
+
+    bool peerReady() const {
+        return ticks[1] == peerSamples || ticks[2] == peerSamples || ticks[3] == peerSamples;
     }
 };
 } // namespace TbPower

@@ -61,25 +61,44 @@ int main() {
     for (unsigned i = 0; i < 36; ++i) {
         busy[1 + i % 3] = 1000;
         assert(load.update(busy) == (i >= 1));
+        assert(!load.peerReady());
         busy[1 + i % 3] = 0;
     }
-    assert(!load.update(busy)); // Idle sample resets anyPTicks and per-domain ticks.
+    assert(!load.update(busy) && !load.peerReady()); // A520 alone resets both histories.
     busy[2] = 800;
-    for (unsigned i = 1; i <= 12; ++i) assert(load.update(busy) == (i >= 2));
+    for (unsigned i = 1; i <= 12; ++i) {
+        assert(load.update(busy) == (i >= 2));
+        assert(load.peerReady() == (i >= 6));
+    }
     busy[2] = 799;
-    assert(!load.update(busy));
+    assert(!load.update(busy) && !load.peerReady());
 
-    // A520 activity alone cannot arm the load tracker; a P domain saturated for
-    // two consecutive samples arms it while d1 stays quiet and ready to borrow.
+    // A hand-off at sample six keeps bandwidth high but resets CPU eligibility.
+    busy[1] = 800;
+    for (unsigned i = 0; i < 5; ++i) {
+        assert(load.update(busy) == (i > 0));
+        assert(!load.peerReady());
+    }
+    busy[1] = 799;
+    busy[2] = 800;
+    for (unsigned i = 1; i <= 6; ++i) {
+        assert(load.update(busy));
+        assert(load.peerReady() == (i == 6));
+    }
+
+    // d3 arms the memory vote after two samples and the CPU vote after six.
     CpuDomainActivity d1 = {};
+    busy[1] = 0;
     busy[2] = 0;
     for (unsigned i = 0; i < 16; ++i) {
         busy[3] = i >= 11 ? 1000 : 0;
         assert(load.update(busy) == (i >= 12));
+        assert(!load.peerReady());
         assert(!d1.update(Balanced, 1, 249, false, true, false));
     }
     busy[1] = 300;
-    assert(d1.update(Balanced, 1, busy[1], load.update(busy), true, false) == normal.cpuFloorKHz[1]);
+    assert(load.update(busy) && load.peerReady());
+    assert(d1.update(Balanced, 1, busy[1], load.peerReady(), true, false) == normal.cpuFloorKHz[1]);
     assert(!d1.update(Balanced, 1, 300, true, true, false));
     for (unsigned i = 0; i < 15; ++i) assert(!d1.update(Balanced, 1, 0, true, true, false));
     assert(!d1.update(Balanced, 1, 300, true, true, false));
