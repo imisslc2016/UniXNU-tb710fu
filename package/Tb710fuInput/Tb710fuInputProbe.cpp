@@ -162,13 +162,13 @@ Region gCoverPin;
 Region gFlashCh;
 int gFlashApid = -1;
 int gRtcApid = -1;
-char gRtcStatus[224] = "rtc: uninit";
 uint8_t gRtcCtrl = 0u;
 uint8_t gRtcOwner = 0xFFu;
-uint32_t gRtcAnchorRaw = 0u;
-uint64_t gRtcAnchorSec = 0u;
-uint64_t gRtcAnchorUsec = 0u;
-int gRtcAnchorValid = 0;
+Tb710fuWakeClock gRtcAnchor = {};
+bool gRtcArmed = false;
+bool gRtcBusy = false;
+enum RtcResult : uint32_t { RtcUnavailable, RtcReady, RtcReadFail, RtcClockInvalid, RtcArmed, RtcRange, RtcOk };
+uint64_t gRtcReport = 0;
 struct sysctl_oid gRtcStatusOid;
 IOLock *gTorchLock = nullptr;
 Region gQupVote;
@@ -184,7 +184,6 @@ struct tb710fu_keys gKeys;
 struct tb710fu_key_filter gKeyFilter;
 struct tb710fu_input_options gOptions;
 
-bool rtc_read_counter(uint32_t *out);
 void rtc_update_anchor(void);
 
 enum HidDeviceKind {
@@ -3370,6 +3369,12 @@ const armcpu_sleep_board gStandbyBoard = {
 
 IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *, vm_size_t)
 {
+    if (message == kIOMessageSystemWillSleep) {
+        rtc_update_anchor();
+    } else if (message == kIOMessageSystemWillNotSleep || message == kIOMessageSystemHasPoweredOn) {
+        __atomic_store_n(&gRtcArmed, false, __ATOMIC_RELEASE);
+    }
+
     auto *root = ::IOService::getPMRootDomain();
     const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE);
     const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
@@ -3500,16 +3505,9 @@ void keys_loop(void)
     bool releasingWake = false;
     uint64_t holdUntilNs = 0;
 
-    static uint64_t nextRtcAnchorNs = 0u;
-
     while (!gStop) {
         uint8_t pressed = 0u;
         const uint64_t now = now_ns();
-
-        if (now >= nextRtcAnchorNs) {
-            nextRtcAnchorNs = now + 1000000000ull;
-            rtc_update_anchor();
-        }
 
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
             tb710fu_pen_dock_suspend(0);
@@ -3729,80 +3727,53 @@ void keys_loop(void)
     thread_terminate(current_thread());
 }
 
-/* PMK8550 RTC through the SPMI observer reader: 32-bit LE seconds at
- * register 0x48 (PPID SID=0/PID=0x061, see Opd2515AuxProto.h). XNU's
- * clock_wakeup_calendar_legacy() needs this UTC time at wake because the
- * SoC generic counter stops during platform sleep. */
-bool rtc_read_counter(uint32_t *out)
+// All observer reads of PPID 0x061 and all anchor accesses share a
+// non-waiting gate. On contention let XNU use the native platform fallback.
+void rtc_report(RtcResult result, uint32_t raw)
+{
+    __atomic_store_n(&gRtcReport, ((uint64_t)result << 32) | raw, __ATOMIC_RELEASE);
+}
+
+bool rtc_read_counter(uint32_t &raw)
 {
     const int apid = __atomic_load_n(&gRtcApid, __ATOMIC_ACQUIRE);
-    if (!out || apid < 0 || !gSpmi.core) {
-        snprintf(gRtcStatus, sizeof(gRtcStatus), "rtc: apid=%d unavailable", apid);
-        return false;
-    }
-    uint32_t first = 0u;
-    uint32_t lastLe = 0u, lastBe = 0u;
-    int lastRc = 0;
-    bool haveFirst = false;
-    for (unsigned attempt = 0u; attempt < 4u; ++attempt) {
-        uint8_t b[4] = {0u, 0u, 0u, 0u};
-        int rc = 0;
-        for (unsigned i = 0u; i < 4u; ++i) {
-            rc = tb710fu_spmi_read8(&gSpmi, apid, (uint8_t)(0x48u + i), &b[i]);
-            if (rc != 0) break;
-        }
-        lastRc = rc;
-        if (rc == 0) {
-            lastLe = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
-                     ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
-            lastBe = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
-                     ((uint32_t)b[2] << 8) | ((uint32_t)b[3]);
-            if (haveFirst) {
-                if (lastLe == first || lastLe == first + 1u) {
-                    *out = lastLe;
-                    return true;
-                }
-            } else {
-                first = lastLe;
-                haveFirst = true;
-            }
-        }
-        IOSleep(1);
-    }
-    snprintf(gRtcStatus, sizeof(gRtcStatus),
-             "rtc: apid=%d owner=%u ctrl=0x%02x raw=%u be=%u rc=%d attempts=%u result=read_fail",
-             apid, (unsigned)gRtcOwner, (unsigned)gRtcCtrl, (unsigned)lastLe, (unsigned)lastBe,
-             lastRc, 4u);
-    return false;
+    return apid >= 0 && Tb710fuWakeClock::sample([apid](uint8_t reg, uint8_t &byte) {
+        return tb710fu_spmi_read8(&gSpmi, apid, reg, &byte) == 0;
+    }, raw);
 }
 
 void rtc_update_anchor(void)
 {
-    uint32_t raw = 0u;
-    if (!rtc_read_counter(&raw)) return;
-    clock_sec_t sec = 0;
-    clock_usec_t usec = 0u;
-    clock_get_calendar_microtime(&sec, &usec);
-    if (sec < 1704067200 || sec > 2524608000) {
-        snprintf(gRtcStatus, sizeof(gRtcStatus),
-                 "rtc: apid=%d raw=%u wall=%llu result=waiting_clock",
-                 __atomic_load_n(&gRtcApid, __ATOMIC_ACQUIRE), (unsigned)raw,
-                 (unsigned long long)sec);
-        return;
+    // Discard the previous cycle even if the new sample fails.
+    __atomic_store_n(&gRtcArmed, false, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&gRtcBusy, true, __ATOMIC_ACQUIRE)) return;
+    uint32_t raw = 0;
+    if (rtc_read_counter(raw)) {
+        clock_sec_t sec = 0;
+        clock_usec_t usec = 0;
+        clock_get_calendar_microtime(&sec, &usec);
+        gRtcAnchor = {raw, sec, usec};
+        uint64_t wall;
+        uint32_t fraction;
+        const bool valid = gRtcAnchor.utc(raw, wall, fraction);
+        rtc_report(valid ? RtcArmed : RtcClockInvalid, raw);
+        __atomic_store_n(&gRtcArmed, valid, __ATOMIC_RELEASE);
+    } else {
+        rtc_report(RtcReadFail, 0);
     }
-    __atomic_store_n(&gRtcAnchorRaw, raw, __ATOMIC_RELAXED);
-    __atomic_store_n(&gRtcAnchorSec, (uint64_t)sec, __ATOMIC_RELAXED);
-    __atomic_store_n(&gRtcAnchorUsec, (uint64_t)usec, __ATOMIC_RELAXED);
-    __atomic_store_n(&gRtcAnchorValid, 1, __ATOMIC_RELEASE);
-    snprintf(gRtcStatus, sizeof(gRtcStatus),
-             "rtc: apid=%d owner=%u ctrl=0x%02x raw=%u anchor_raw=%u anchor_wall=%llu result=anchor_ok",
-             __atomic_load_n(&gRtcApid, __ATOMIC_ACQUIRE), (unsigned)gRtcOwner,
-             (unsigned)gRtcCtrl, (unsigned)raw, (unsigned)raw, (unsigned long long)sec);
+    __atomic_store_n(&gRtcBusy, false, __ATOMIC_RELEASE);
 }
 
 int rtcStatusControl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-    return SYSCTL_OUT(req, gRtcStatus, (int)strlen(gRtcStatus) + 1);
+    static const char *const labels[] = {"unavailable", "ready", "read_fail", "waiting_clock",
+                                          "anchor_ok", "delta_range", "ok"};
+    const uint64_t report = __atomic_load_n(&gRtcReport, __ATOMIC_ACQUIRE);
+    char text[144];
+    snprintf(text, sizeof(text), "rtc: apid=%d owner=%u ctrl=0x%02x raw=%u result=%s",
+             __atomic_load_n(&gRtcApid, __ATOMIC_ACQUIRE), (unsigned)gRtcOwner,
+             (unsigned)gRtcCtrl, (unsigned)report, labels[report >> 32]);
+    return SYSCTL_OUT(req, text, (int)strlen(text) + 1);
 }
 
 void registerRtcStatusSysctl(void)
@@ -3856,20 +3827,20 @@ void keys_start(void)
     }
     TB710FU_LOG("keys: PON apid=%d PM8550-GPIO6 apid=%d\n", gKeys.pon_apid, gKeys.gpio_apid);
 
-    /* PMK8550 RTC: publish its 1 Hz wall time to XNU's PEGetUTCTimeOfDay. */
+    /* PMK8550 RTC: a free-running 1 Hz counter, not Unix time. */
     {
         int rApid = -1;
         const uint32_t rtcPpid = (TB710FU_PMIC_SID_PMK8550 << 8) | 0x061u;
         if (tb710fu_spmi_find_apid(&gSpmi, rtcPpid, &rApid) == 0 && rApid >= 0) {
-            __atomic_store_n(&gRtcApid, rApid, __ATOMIC_RELEASE);
             gRtcOwner = (uint8_t)(rd32(gSpmiCnfg, TB710FU_SPMI_CNFG_OWNER + 4u * (uint32_t)rApid) & 7u);
             if (tb710fu_spmi_read8(&gSpmi, rApid, 0x46u, &gRtcCtrl) != 0) gRtcCtrl = 0u;
             uint32_t rsec = 0u;
-            const bool ok = rtc_read_counter(&rsec);
+            __atomic_store_n(&gRtcApid, rApid, __ATOMIC_RELEASE);
+            const bool ok = rtc_read_counter(rsec);
+            rtc_report(ok ? RtcReady : RtcReadFail, rsec);
             TB710FU_LOG("rtc: PMK8550 apid=%d ctrl=0x%02x read=%s raw=%u\n", rApid,
                         (unsigned)gRtcCtrl, ok ? "ok" : "fail", (unsigned)rsec);
         } else {
-            snprintf(gRtcStatus, sizeof(gRtcStatus), "rtc: PMK8550 APID 0x%03x not found", rtcPpid);
             TB710FU_LOG("rtc: PMK8550 RTC APID not found\n");
         }
         registerRtcStatusSysctl();
@@ -4316,37 +4287,20 @@ void keys_start(void)
 
 extern "C" int tb710fu_rtc_get_utctime(uint64_t *sec, uint32_t *usec)
 {
-    uint32_t raw = 0u;
-    if (!sec || !usec || !rtc_read_counter(&raw)) return 0;
-    if (__atomic_load_n(&gRtcAnchorValid, __ATOMIC_ACQUIRE) == 0) {
-        snprintf(gRtcStatus, sizeof(gRtcStatus),
-                 "rtc: raw=%u result=no_anchor", (unsigned)raw);
-        return 0;
+    if (!sec || !usec || !__atomic_load_n(&gRtcArmed, __ATOMIC_ACQUIRE) ||
+        __atomic_exchange_n(&gRtcBusy, true, __ATOMIC_ACQUIRE)) return 0;
+    uint32_t raw = 0;
+    bool ok = false;
+    if (__atomic_load_n(&gRtcArmed, __ATOMIC_ACQUIRE)) {
+        if (rtc_read_counter(raw)) {
+            ok = gRtcAnchor.utc(raw, *sec, *usec);
+            rtc_report(ok ? RtcOk : RtcRange, raw);
+        } else {
+            rtc_report(RtcReadFail, 0);
+        }
     }
-    const uint32_t anchorRaw = __atomic_load_n(&gRtcAnchorRaw, __ATOMIC_RELAXED);
-    const uint64_t anchorSec = __atomic_load_n(&gRtcAnchorSec, __ATOMIC_RELAXED);
-    const uint32_t anchorUsec = (uint32_t)__atomic_load_n(&gRtcAnchorUsec, __ATOMIC_RELAXED);
-    const uint32_t delta = raw - anchorRaw;
-    if (delta > 30u * 86400u) {
-        snprintf(gRtcStatus, sizeof(gRtcStatus),
-                 "rtc: raw=%u anchor_raw=%u delta=%u result=delta_range",
-                 (unsigned)raw, (unsigned)anchorRaw, (unsigned)delta);
-        return 0;
-    }
-    const uint64_t wall = anchorSec + (uint64_t)delta;
-    if (wall < 1704067200ull || wall > 2524608000ull) {
-        snprintf(gRtcStatus, sizeof(gRtcStatus),
-                 "rtc: raw=%u anchor_raw=%u delta=%u wall=%llu result=wall_range",
-                 (unsigned)raw, (unsigned)anchorRaw, (unsigned)delta, (unsigned long long)wall);
-        return 0;
-    }
-    snprintf(gRtcStatus, sizeof(gRtcStatus),
-             "rtc: raw=%u anchor_raw=%u anchor_wall=%llu delta=%u utc=%llu result=ok",
-             (unsigned)raw, (unsigned)anchorRaw, (unsigned long long)anchorSec,
-             (unsigned)delta, (unsigned long long)wall);
-    *sec = wall;
-    *usec = anchorUsec;
-    return 1;
+    __atomic_store_n(&gRtcBusy, false, __ATOMIC_RELEASE);
+    return ok ? 1 : 0;
 }
 
 extern "C" uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value)

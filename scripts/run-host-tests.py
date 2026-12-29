@@ -66,6 +66,13 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         ["-std=c++17"],
     ),
     (
+        "tb710fu_wake_clock",
+        "c++",
+        ["tests/tb710fu_wake_clock.cpp"],
+        [],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
         "tb710fu_ucsi",
         "c++",
         ["tests/tb710fu_ucsi_test.cpp"],

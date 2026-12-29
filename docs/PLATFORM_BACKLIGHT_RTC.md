@@ -48,11 +48,10 @@ Two facts matter because they are *absences*:
   tree has one; this board does not. On live TB710FU hardware the PMK8550 RTC
   `0x48..0x4B` counter is a free-running 1 Hz counter (observed around
   `493487`), not Unix seconds, so it cannot be used directly as wall time.
-  XNU wake-clock catch-up uses a kernel anchor instead: the input worker records
-  `(RTC counter, calendar wall time)` while awake and `PEGetUTCTimeOfDay()`
-  returns `anchor_wall + (RTC_now - anchor_raw)` on wake (see
-  `patches/xnu/platform/0052-tb710fu-rtc-utc-provider.patch` and
-  `docs/POWER_BATTERY.md`).
+  On `kIOMessageSystemWillSleep`, the input driver samples the RTC and the
+  current calendar. `PEGetUTCTimeOfDay()` adds the elapsed counter seconds to
+  this anchor on wake. The key poller can run before calendar correction and
+  never changes the anchor. See `patches/xnu/platform/0052-tb710fu-rtc-utc-provider.patch`.
 
 ## 2. How the panel is actually lit
 
@@ -151,6 +150,17 @@ Register layout is `pmk8350_regs` from `drivers/rtc/rtc-pm8xxx.c:440-446`:
 | `0x40` | write base (four bytes) |
 | `0x48` | counter read (four bytes) |
 | `0x6200` block | alarm: `0x46` control, `0x48` control2, `0x40` data — untouched |
+
+The wake hook uses at most three full samples of the unlatched counter, requiring
+two consecutive values that agree or differ by one tick. It preserves the
+pre-sleep fractional second. Unavailable, unstable or out-of-range readings
+fall back to the platform clock. The hook never writes a PMIC offset.
+`sysctl kern.tb710fu_rtc_status` shows the last counter and result. A successful
+sleep/wake should change `ready` to `ok`. Check the elapsed time independently
+before network time synchronisation. The host test covers counter rollover
+and rejected samples, and cannot establish the accuracy of a hardware wake.
+
+### Separate platform RTC service
 
 Reads follow `rtc-pm8xxx.c:121-149`: the counter is not latched, so the four bytes
 are read and the LSB is re-read; a smaller second LSB means a carry straddled the
