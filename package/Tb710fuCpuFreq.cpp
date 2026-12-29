@@ -47,10 +47,15 @@ namespace {
 int gPowerMode = TbPower::Balanced;
 uint64_t gInteractionStart = 0;
 struct sysctl_oid gPowerModeOid;
-uint32_t gSleeping = 0;
+// DDR initialization/votes and both sleep callbacks share this lock.
+// The governor releases gLock before taking it. Transitions take gLock
+// only for L3 and never hold it across an RPMh/TCS transaction.
+IOLock *gDdrLock = nullptr;
+bool gSleeping = false; // writes hold both locks; readers hold either
 int gSleepSavedDdr = -1;
 int gSleepSavedL3 = -1;
-int gSleepDdrRc = -1;
+int gL3Logical = -1;
+bool gDdrRetry = false;
 char gSleepCpuReport[160] = "cpu_sleep: init";
 struct sysctl_oid gSleepCpuOid;
 
@@ -76,10 +81,14 @@ void registerPowerMode() {
     sysctl_register_oid(&oid);
 }
 
-int sleepCpuSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+int sleepCpuSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    IOLock *lock = __atomic_load_n(&gDdrLock, __ATOMIC_ACQUIRE);
+    if (!lock || !IOLockTryLock(lock)) return EAGAIN;
     char buf[160];
-    snprintf(buf, sizeof(buf), "%s", gSleepCpuReport);
-    return sysctl_handle_string(oid, buf, sizeof(buf), req);
+    const int n = snprintf(buf, sizeof(buf), "%s", gSleepCpuReport);
+    IOLockUnlock(lock);
+    if (n < 0 || size_t(n) >= sizeof(buf)) return EOVERFLOW;
+    return SYSCTL_OUT(req, buf, size_t(n) + 1u);
 }
 
 void registerSleepCpuReport() {
@@ -896,6 +905,8 @@ void registerPerfControl() {
 
 void setL3Level(unsigned at) {
     if (!gL3.va || at >= gL3Levels.count) return;
+    // The filtered LUT can skip rows: .voted is not a setL3Level argument.
+    gL3Logical = static_cast<int>(at);
     const uint32_t level = gL3Levels.index[at];
     if (gL3.voted == static_cast<int>(level)) return;
     wr32(gL3.va, kRegL3Vote, level);
@@ -999,7 +1010,11 @@ void governorThread(void *, wait_result_t) {
     nanoseconds_to_absolutetime(128000000ull, &peerMaxAge);
     registerPowerMode();
     registerPerfStatus();
-    registerSleepCpuReport();
+    IOLock *const ddrLock = IOLockAlloc();
+    if (ddrLock) {
+        __atomic_store_n(&gDdrLock, ddrLock, __ATOMIC_RELEASE);
+        registerSleepCpuReport();
+    }
     registerPerfControl();
     bool advertised = false;
     uint64_t lastIdle[kCpus] = {};
@@ -1068,7 +1083,6 @@ void governorThread(void *, wait_result_t) {
                                     : (fastPoll ? 6u : policy.idleCpuMs);
         tb710fu_governor_wait(waitMs, lastT);
         const bool screenOff = tb710fu_backlight_is_off();
-        const bool sleeping = __atomic_load_n(&gSleeping, __ATOMIC_ACQUIRE) != 0u;
         __atomic_store_n(&gScreenOffCached, screenOff ? 1u : 0u, __ATOMIC_RELAXED);
         const uint64_t t = mach_absolute_time();
         const uint64_t dt = t - lastT;
@@ -1288,7 +1302,8 @@ void governorThread(void *, wait_result_t) {
 
         fastPoll = !screenOff && (highFps || framing || maxPBusy >= 350);
 
-        if (gL3.va && (l3Ready || (rd32(gL3.va, kRegEnable) & 1))) {
+        // Preserve the governor's logical curL3 until the saved level is restored.
+        if (!gSleeping && gL3.va && (l3Ready || (rd32(gL3.va, kRegEnable) & 1))) {
             if (!l3Ready) {
                 if (!gL3.usableRows) buildLevels(gL3, gL3Levels, false);
                 if (gL3Levels.count) {
@@ -1335,7 +1350,7 @@ void governorThread(void *, wait_result_t) {
                     }
                 }
                 if (screenOff) {
-                    const unsigned offL3 = sleeping ? 0u : (gL3Levels.count - 1) / 4u;
+                    const unsigned offL3 = (gL3Levels.count - 1) / 4u;
                     if (wantL3 > offL3) wantL3 = offL3;
                 }
                 if ((mode != TbPower::Performance || !hotGaming) && thermalTaperPm >= 750u) {
@@ -1385,6 +1400,11 @@ void governorThread(void *, wait_result_t) {
 
         // CPU-side LLCC (SH0) + LPDDR5X (MC0) + ACV RPMh BCM dynamic voting (after WCN rails settle).
         if (gDdrEnable) {
+            if (ddrLock) IOLockLock(ddrLock);
+            if (ddrLock && gSleeping) {
+                IOLockUnlock(ddrLock);
+                continue;
+            }
             if (!ddrInitTried) {
                 ddrDelayNs += ns;
                 if (ddrDelayNs >= 15000000000ull) {
@@ -1427,17 +1447,16 @@ void governorThread(void *, wait_result_t) {
                     }
                 }
                 if (mode == TbPower::Saver && wantDdr > 6u) wantDdr = 6u;
-                if (sleeping) wantDdr = 0u;
-                else if (screenOff && wantDdr > 2u) wantDdr = 2u;
+                if (screenOff && wantDdr > 2u) wantDdr = 2u;
                 if ((mode != TbPower::Performance || !hotGaming) && thermalTaperPm >= 875u && wantDdr > 8u) {
                     wantDdr = 8u;
                 }
                 // Never leave a framing window on a reduced tier: if the previous
                 // static window had already dropped the vote, framing must be able
                 // to climb back immediately (upgrade path is unconditional below).
-                if (wantDdr > gDdr.curLevel) {
+                if (gDdrRetry || wantDdr > gDdr.curLevel) {
                     downDdr = 0u;
-                    sendCpuDdrVote(wantDdr);
+                    gDdrRetry = !sendCpuDdrVote(wantDdr);
                 } else if (wantDdr < gDdr.curLevel) {
                     // About 192 ms during interaction and 64 ms on a quiet desktop.
                     const unsigned holdDdr = screenOff ? 1u : (fastPoll ? 32u : 4u);
@@ -1449,6 +1468,7 @@ void governorThread(void *, wait_result_t) {
                     downDdr = 0u;
                 }
             }
+            if (ddrLock) IOLockUnlock(ddrLock);
         }
     }
 }
@@ -1459,42 +1479,49 @@ extern "C" int tb710fu_power_mode(void) {
 }
 
 extern "C" void tb710fu_cpu_sleep_prepare(void) {
-    if (__atomic_exchange_n(&gSleeping, 1u, __ATOMIC_ACQ_REL) != 0u) return;
-    if (!gLock) {
-        __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
-        return;
-    }
-    const int savedL3 = (gL3.va && gL3Levels.count && gL3.voted >= 0) ? gL3.voted : -1;
-    if (savedL3 > 0) {
+    IOLock *lock = __atomic_load_n(&gDdrLock, __ATOMIC_ACQUIRE);
+    if (!lock) return; // No adaptive governor or not initialized yet.
+    IOLockLock(lock);
+    if (!gSleeping) {
         IOLockLock(gLock);
-        setL3Level(0);
+        gSleeping = true;
+        gSleepSavedL3 = gL3Logical;
+        if (gSleepSavedL3 > 0) setL3Level(0);
         IOLockUnlock(gLock);
+        gSleepSavedDdr = gDdr.ready ? static_cast<int>(gDdr.curLevel) : -1;
+        const bool ok = gDdr.ready && sendCpuDdrVote(0u);
+        snprintf(gSleepCpuReport, sizeof(gSleepCpuReport),
+                 "cpu_sleep: prepare ddr=%d->0 ok=%u l3=%d->0",
+                 gSleepSavedDdr, ok ? 1u : 0u, gSleepSavedL3);
     }
-    const int savedDdr = gDdr.ready ? static_cast<int>(gDdr.curLevel) : -1;
-    bool ok = false;
-    if (gDdr.ready) ok = sendCpuDdrVote(0u);
-    gSleepSavedL3 = savedL3;
-    gSleepSavedDdr = savedDdr;
-    gSleepDdrRc = ok ? 0 : -1;
-    snprintf(gSleepCpuReport, sizeof(gSleepCpuReport),
-             "cpu_sleep: prepare ddr=%d->0 ok=%u l3=%d->0", savedDdr, ok ? 1u : 0u, savedL3);
+    IOLockUnlock(lock);
 }
 
 extern "C" void tb710fu_cpu_sleep_resume(void) {
-    if (__atomic_exchange_n(&gSleeping, 0u, __ATOMIC_ACQ_REL) == 0u) return;
-    bool ddrOk = false;
-    if (gDdr.ready && gSleepSavedDdr >= 0)
-        ddrOk = sendCpuDdrVote(static_cast<unsigned>(gSleepSavedDdr));
-    bool l3Ok = false;
-    if (gLock && gL3.va && gL3Levels.count && gSleepSavedL3 >= 0) {
-        IOLockLock(gLock);
-        setL3Level(static_cast<unsigned>(gSleepSavedL3));
-        IOLockUnlock(gLock);
-        l3Ok = true;
+    IOLock *lock = __atomic_load_n(&gDdrLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    if (!gSleeping) {
+        IOLockUnlock(lock);
+        return;
     }
+    // Even a timed-out park vote may have landed. Replay the saved vote
+    // and force a governor update if both bounded restore attempts fail.
+    bool ddrOk = false;
+    if (gSleepSavedDdr >= 0) {
+        for (unsigned attempt = 0; attempt < 2u && !ddrOk; ++attempt)
+            ddrOk = sendCpuDdrVote(static_cast<unsigned>(gSleepSavedDdr));
+        gDdrRetry = !ddrOk;
+    }
+    IOLockLock(gLock);
+    if (gSleepSavedL3 >= 0) setL3Level(static_cast<unsigned>(gSleepSavedL3));
+    const bool l3Ok = gSleepSavedL3 >= 0 && gL3Logical == gSleepSavedL3;
+    gSleeping = false;
+    IOLockUnlock(gLock);
     snprintf(gSleepCpuReport, sizeof(gSleepCpuReport),
              "cpu_sleep: resume ddr=%d restore=%u l3=%d restore=%u",
              gSleepSavedDdr, ddrOk ? 1u : 0u, gSleepSavedL3, l3Ok ? 1u : 0u);
+    IOLockUnlock(lock);
     tb710fu_interaction_started(mach_absolute_time());
 }
 

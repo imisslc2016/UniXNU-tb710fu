@@ -30,9 +30,41 @@ static void panelPower()
     assert(panel.resume(ok, mask) == 1 && panel.canSwitch());
 }
 
+static void scanoutRecovery()
+{
+    Tb710fuPanelPower panel{};
+    bool masked = false;
+    unsigned on = 0, attempts = 0;
+    auto mask = [&](bool quiet) { assert(masked != quiet); masked = quiet; };
+    auto send = [&](unsigned cmd) {
+        assert(masked && !panel.canSwitch());
+        if (cmd == 0x29u) ++on;
+        else assert(cmd == 0x28u);
+        return 1u;
+    };
+    auto start = [&] {
+        assert(masked && !panel.canSwitch() && attempts == on);
+        return ++attempts != 1u;
+    };
+    assert(panel.suspend(send, mask) == 1u);
+    assert(panel.resume(send, mask, start) == 1u);
+    assert(!masked && !panel.canSwitch() && panel.pendingOn);
+    assert(panel.resume(send, mask, start) == 1u);
+    assert(!masked && panel.canSwitch() && on == 2u && attempts == 2u);
+    assert(panel.resume(send, mask, start) == 0u && attempts == 2u);
+    // A second suspend can arrive before the previous failure was retried.
+    assert(panel.suspend(send, mask) == 1u);
+    assert(panel.resume(send, mask, [] { return false; }) == 1u);
+    assert(panel.suspend(send, mask) == 1u);
+    assert(panel.suspend(send, mask) == 0u);
+    assert(panel.resume(send, mask, [] { return true; }) == 1u);
+    assert(!masked && panel.canSwitch());
+}
+
 int main()
 {
     panelPower();
+    scanoutRecovery();
     Tb710fuWakeFilter key{};
     for (int n = 0; n != 50; ++n) assert(!key.sample(true, true));
     assert(!key.sample(false, false));

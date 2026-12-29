@@ -3823,6 +3823,7 @@ uint32_t gWakeByPower;
 uint32_t gWakeByCover;
 bool gStandbyCoverClosed;
 uint32_t gStandbyCoverOpenCnt;
+bool gRelightOnCancel; // owned by the blocking standby notifier
 
 void prepareStandby()
 {
@@ -3879,7 +3880,8 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
         tb710fu_pen_pairing_set(0);
         tb710fu_pen_dock_suspend(1);
-        (void)tb710fu_backlight_power(false);
+        if (!tb710fu_backlight_is_off() && tb710fu_backlight_power(false))
+            gRelightOnCancel = true;
         if (tb710fu_gop_sleep_suspend) tb710fu_gop_sleep_suspend();
         if (tb710fu_cdc_sleep_suspend) tb710fu_cdc_sleep_suspend();
         if (tb710fu_cpu_sleep_prepare) tb710fu_cpu_sleep_prepare();
@@ -3891,9 +3893,12 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         torchResume();
         __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
         tb710fu_pen_dock_suspend(0);
+        if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
-        if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
+        if (gRelightOnCancel && __atomic_load_n(&gCoverClosed, __ATOMIC_ACQUIRE) != 1)
+            (void)tb710fu_backlight_power(true);
+        gRelightOnCancel = false;
     } else if (message == kIOMessageSystemWillPowerOn && root) {
         const char *why = cover ? "TB710FU hall cover"
                                 : (power ? "TB710FU power key" : "TB710FU standby wake");
@@ -3902,10 +3907,11 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         kbd_set_sleeping(false);
         torchResume();
         tb710fu_pen_dock_suspend(0);
+        gRelightOnCancel = false;
+        if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
         __atomic_store_n(&gPogoLedResyncPending, 1u, __ATOMIC_RELEASE);
-        if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
         const auto &st = armcpu_sleep_stats;
         uint64_t hz = 0;
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
@@ -4021,9 +4027,9 @@ void keys_loop(void)
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
             kbd_set_sleeping(false);
             tb710fu_pen_dock_suspend(0);
+            if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
             if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
             if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
-            if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
             pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
             wakePromoteRetryNs = 0u;
             wakePromoteReason = nullptr;
