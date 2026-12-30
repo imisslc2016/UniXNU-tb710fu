@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Tb710fuTouchRouting.h"
+#include "Tb710fuNvt.h"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -490,7 +491,44 @@ static void config() {
     assert(c.request(pkt) && c.cfg.displayRotation == 3 && c.cfg.enableTapToClick == cfg.enableTapToClick);
 }
 
+static void wakeHealth() {
+    using W = Tb710fuNvtWakeHealth;
+    W w{};
+    assert(!w.due(1000000000, false));
+    assert(W::classify(false, 0, 0, 0) == W::Unknown);
+    assert(W::classify(true, 0, 0, 0) == W::Invalid);
+    assert(W::classify(true, 0xff, 0xff, 0xff) == W::Invalid);
+    assert(W::classify(true, 0xa1, 0, 0) == W::Inconclusive);
+    assert(W::classify(true, 0xa1, 0x45, 0xba) == W::Ready);
+    w.arm(0, 7);
+    assert(!w.due(219999999, false) && w.due(220000000, false));
+    assert(!w.observe(220000000, W::Ready) && !w.due(500000000, false));
+    w.arm(0, 7);
+    assert(!w.due(1000, true) && !w.due(220000000, false));
+    w.arm(0, 7);
+    assert(!w.observe(220000000, W::Invalid));
+    assert(!w.observe(300000000, W::Unknown));
+    assert(!w.observe(380000000, W::Invalid));
+    assert(!w.observe(460000000, W::Invalid) && !w.remaining);
+    w.arm(0, 7);
+    assert(w.progress(W::Ready, false, 7, true, true, false, 0) == W::Ready);
+    assert(w.progress(W::Ready, true, 8, true, true, false, 0) == W::Ready);
+    assert(w.progress(W::Ready, true, 7, false, true, false, 0) == W::Inconclusive);
+    assert(w.progress(W::Ready, true, 7, true, false, false, 0) == W::Inconclusive);
+    assert(w.progress(W::Ready, true, 7, true, false, true, 12) == W::Stalled);
+    assert(w.progress(W::Ready, true, 7, true, false, true, 13) == W::Ready);
+    for (auto reason : {W::Invalid, W::Stalled}) {
+        w.arm(0, 7);
+        for (unsigned i = 0; i != 4; ++i) {
+            auto status = reason == W::Stalled ?
+                w.progress(W::Ready, true, 7, true, true, false, 0) : reason;
+            assert(w.observe(220000000 + i * 80000000, status) == (i == 2));
+        }
+    }
+}
+
 int main() {
+    wakeHealth();
     nativeFive();
     mixed(kModeTouch);
     mixed(kModeTrackpad);

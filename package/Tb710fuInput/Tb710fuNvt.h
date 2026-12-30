@@ -181,6 +181,57 @@ int tb710fu_nvt_write_byte(struct tb710fu_nvt_chip *chip, uint32_t address, uint
 #define TB710FU_NVT_PEN_TAIL_NS      40000000ull
 #define TB710FU_NVT_RESET_STATE_INIT 0xA0u
 #define TB710FU_NVT_RESET_STATE_MAX  0xAFu
+#ifdef __cplusplus
+// A successful SPI read can still return an empty event buffer. Only check
+// after a system power transition, never as an idle or pen-ACK watchdog.
+struct Tb710fuNvtWakeHealth {
+    uint64_t next;
+    unsigned remaining, bad;
+    uint32_t irq;
+    uint16_t counter;
+    bool haveCounter;
+
+    void arm(uint64_t now, uint32_t edges) {
+        next = now + 220000000ull;
+        remaining = 4;
+        bad = 0;
+        irq = edges;
+        haveCounter = false;
+    }
+    bool due(uint64_t now, bool activity) {
+        if (activity) remaining = 0;
+        return remaining && now >= next;
+    }
+    enum Result { Unknown, Ready, Inconclusive, Invalid, Stalled };
+    static Result classify(bool readOk, uint8_t state, uint8_t version, uint8_t inverse) {
+        if (!readOk) return Unknown;
+        const bool reset = state >= TB710FU_NVT_RESET_STATE_INIT && state <= TB710FU_NVT_RESET_STATE_MAX;
+        const bool info = version && version != 0xffu && (version + inverse == 0xffu);
+        if (reset && info) return Ready;
+        return (reset || info) ? Inconclusive : Invalid;
+    }
+    Result progress(Result state, bool echoed, uint32_t edges, bool irqLive,
+                    bool blank, bool validCounter, uint16_t value) {
+        if (state == Unknown || !echoed || edges != irq) return state;
+        if (validCounter) {
+            if (haveCounter && value != counter) return Ready;
+            haveCounter = true;
+            counter = value;
+        } else if (haveCounter || !irqLive || !blank) return Inconclusive;
+        return Stalled;
+    }
+    bool observe(uint64_t now, Result result) {
+        if (!remaining || now < next) return false;
+        --remaining;
+        next = now + 80000000ull;
+        if (result == Ready) remaining = 0;
+        bad = result == Invalid || result == Stalled ? bad + 1 : 0;
+        if (bad < 3) return false;
+        remaining = 0;
+        return true;
+    }
+};
+#endif
 #define TB710FU_NVT_MAX_PARTITIONS   64u
 #define TB710FU_NVT_BULK_WRITE_CHUNK 2048u
 
