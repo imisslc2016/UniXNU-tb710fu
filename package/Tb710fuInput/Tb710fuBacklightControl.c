@@ -112,6 +112,22 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_no_sleep,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, no_sleep_sysctl, "I", "TB710FU keep-awake mode (1=screen-off only, skip deep standby)");
 
+static int standby_status_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (req->newptr) return EPERM;
+    char status[448];
+    const size_t length = tb710fu_standby_status(status, sizeof(status));
+    if (!length) return EAGAIN;
+    return SYSCTL_OUT(req, status, length + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_standby_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, standby_status_sysctl, "A", "TB710FU backlight uptime and standby transitions");
+
 static int pen_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)oidp;

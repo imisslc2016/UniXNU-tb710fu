@@ -923,6 +923,41 @@ extern "C" void tb710fu_backlight_init(void)
 
 extern "C" volatile uint32_t native_legacy_panel_off = 0u;
 
+// Under the backlight lock. Count successful hardware transitions only.
+// Mach uptime excludes platform sleep. No timer, display query or I2C read.
+static uint64_t gBlDarkStart, gBlDarkTotal;
+static uint32_t gBlFailures;
+
+static void accountPanelEdge(bool on)
+{
+    const uint64_t now = mach_absolute_time();
+    if (!on) gBlDarkStart = now;
+    else if (now >= gBlDarkStart) gBlDarkTotal += now - gBlDarkStart;
+    else ++gBlFailures;
+    __atomic_add_fetch(&gBlPowerGen, 1u, __ATOMIC_ACQ_REL);
+}
+
+extern "C" int tb710fu_backlight_snapshot(uint32_t *edges, uint64_t *awakeMs,
+                                           uint64_t *darkMs, uint32_t *failures)
+{
+    IOLock *lock = ensure_bl_lock();
+    if (!lock || !IOLockTryLock(lock)) return -1;
+    const uint64_t now = mach_absolute_time();
+    const bool dark = tb710fu_backlight_is_off();
+    const bool valid = gBlEnabled && !gBlLastResult && (!dark || now >= gBlDarkStart);
+    const uint64_t total = gBlDarkTotal + (dark && valid ? now - gBlDarkStart : 0);
+    *edges = __atomic_load_n(&gBlPowerGen, __ATOMIC_ACQUIRE);
+    *failures = gBlFailures;
+    IOLockUnlock(lock);
+    if (!valid || total > now) return -1;
+    uint64_t a = 0, d = 0;
+    absolutetime_to_nanoseconds(now, &a);
+    absolutetime_to_nanoseconds(total, &d);
+    *awakeMs = a / 1000000ull;
+    *darkMs = d / 1000000ull;
+    return dark ? 1 : 0;
+}
+
 extern "C" bool tb710fu_backlight_power(bool on)
 {
     IOLock *lock = ensure_bl_lock();
@@ -955,7 +990,7 @@ extern "C" bool tb710fu_backlight_power(bool on)
      * waking then shows the frame immediately without a lit-black flash. */
     gBlLastResult = run_backlight_op(on ? kOpPowerOn : kOpPowerOff, 0u);
     if (gBlLastResult == 0) {
-        __atomic_add_fetch(&gBlPowerGen, 1u, __ATOMIC_ACQ_REL);
+        accountPanelEdge(on);
         __atomic_store_n(&gBlPanelOff, on ? 0u : 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&native_legacy_panel_off, on ? 0u : 1u, __ATOMIC_RELEASE);
         if (on) {
@@ -969,6 +1004,7 @@ extern "C" bool tb710fu_backlight_power(bool on)
         BL_LOG("power %s ok (sleeps=%u wakes=%u level=%u/%u)\n",
                on ? "ON" : "OFF", gBlSleeps, gBlWakes, gEngines[0].curLevel, gEngines[1].curLevel);
     } else {
+        ++gBlFailures;
         BL_LOG("power %s FAILED rc=%d (err=%x/%x)\n",
                on ? "ON" : "OFF", gBlLastResult, gEngines[0].failure, gEngines[1].failure);
     }
@@ -1004,9 +1040,7 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     gBlLastResult = run_backlight_op(kOpSetLevel, level);
     if (gBlLastResult == 0) {
         ++gBlSets;
-        if (waking || sleeping) {
-            __atomic_add_fetch(&gBlPowerGen, 1u, __ATOMIC_ACQ_REL);
-        }
+        if (waking || sleeping) accountPanelEdge(waking);
         __atomic_store_n(&gBlPanelOff, level == 0u ? 1u : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&native_legacy_panel_off, level == 0u ? 1u : 0u, __ATOMIC_RELEASE);
         if (waking) {
@@ -1015,6 +1049,7 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
             __atomic_store_n(&gBlNativeZero, 0u, __ATOMIC_RELEASE);
         }
     }
+    if (gBlLastResult != 0) ++gBlFailures;
     const int rc = gBlLastResult;
     IOLockUnlock(lock);
     if (!rc && waking) tb710fu_interaction_started(mach_absolute_time());

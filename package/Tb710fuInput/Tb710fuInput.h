@@ -36,6 +36,8 @@ void tb710fu_backlight_init(void);
 bool tb710fu_backlight_power(bool on);
 bool tb710fu_backlight_is_off(void);
 uint32_t tb710fu_backlight_power_gen(void);
+/* Returns 1 for dark, 0 for lit, -1 for a busy or unavailable controller. */
+int tb710fu_backlight_snapshot(uint32_t *edges, uint64_t *awakeMs, uint64_t *darkMs, uint32_t *failures);
 bool tb710fu_backlight_native_is_zero(void);
 int tb710fu_backlight_set_level(uint32_t level);
 void tb710fu_backlight_report(void);
@@ -90,6 +92,7 @@ struct tb710fu_pen_dock_snapshot {
 };
 struct tb710fu_pen_dock_snapshot tb710fu_pen_dock_read(uint64_t now_ms);
 size_t tb710fu_torch_status(char *dst, size_t capacity);
+size_t tb710fu_standby_status(char *dst, size_t capacity);
 size_t tb710fu_pen_status(char *dst, size_t capacity);
 size_t tb710fu_touch_status(char *dst, size_t capacity);
 void tb710fu_pen_set(int enabled);
