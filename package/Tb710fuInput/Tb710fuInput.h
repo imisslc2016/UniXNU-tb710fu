@@ -40,6 +40,7 @@ bool tb710fu_backlight_is_off(void);
 uint32_t tb710fu_backlight_power_gen(void);
 /* Returns 1 for dark, 0 for lit, -1 for a busy or unavailable controller. */
 int tb710fu_backlight_snapshot(uint32_t *edges, uint64_t *awakeMs, uint64_t *darkMs, uint32_t *failures);
+void tb710fu_touch_panel_changed(void);
 bool tb710fu_backlight_native_is_zero(void);
 int tb710fu_backlight_set_level(uint32_t level);
 void tb710fu_backlight_report(void);
@@ -59,7 +60,10 @@ void tb710fu_backlight_auto_get_info(uint32_t *out_mlux, int32_t *out_trim,
 /* Native IOHIDDevice sensor bridges (AppleUSBALSService for CoreBrightness
  * System Settings auto-brightness toggle + 3D Accelerometer HID sensor). */
 bool tb710fu_hid_als_ready(void);
-void tb710fu_hid_als_report(uint32_t milli_lux);
+/* Publish the raw GetReport value even when a push is deferred. Returns
+ * the host's current HID Report Interval in milliseconds. */
+uint32_t tb710fu_hid_als_cache(uint32_t milli_lux);
+bool tb710fu_hid_als_report(uint32_t milli_lux);
 bool tb710fu_hid_accel_ready(void);
 void tb710fu_hid_accel_report(int16_t gx_mg, int16_t gy_mg, int16_t gz_mg);
 
@@ -79,7 +83,6 @@ void tb710fu_no_sleep_set(int enabled);
 /* NT36532 active stylus and CPS8601 magnetic charging dock. */
 int tb710fu_pen_get(void);
 int tb710fu_pen_sleep_get(void);
-void tb710fu_pen_sleep_relit(void);
 void tb710fu_pen_sleep_set(int enabled);
 size_t tb710fu_pen_sleep_status(char *dst, size_t capacity);
 size_t tb710fu_pen_sleep_detail(char *dst, size_t capacity);

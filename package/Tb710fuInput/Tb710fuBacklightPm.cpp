@@ -923,6 +923,20 @@ extern "C" void tb710fu_backlight_init(void)
 
 extern "C" volatile uint32_t native_legacy_panel_off = 0u;
 
+extern "C" void tb710fu_sensors_panel_changed(void) __attribute__((weak_import));
+// The CPU governor may still be the pre-notification version.
+extern "C" void tb710fu_governor_policy_changed(void) __attribute__((weak_import));
+
+// Notifications are hints, delivered after dropping the backlight lock.
+// Workers re-read the final state, including a rapid reversal.
+static void notifyPanelChange(bool on)
+{
+    if (on) tb710fu_interaction_started(mach_absolute_time());
+    else if (tb710fu_governor_policy_changed) tb710fu_governor_policy_changed();
+    tb710fu_touch_panel_changed();
+    if (tb710fu_sensors_panel_changed) tb710fu_sensors_panel_changed();
+}
+
 // Under the backlight lock. Count successful hardware transitions only.
 // Mach uptime excludes platform sleep. No timer, display query or I2C read.
 static uint64_t gBlDarkStart, gBlDarkTotal;
@@ -1018,11 +1032,7 @@ static bool changeBacklightPower(bool on, uint32_t *ticket)
     }
     const bool ok = (gBlLastResult == 0);
     IOLockUnlock(lock);
-    // Wake the dark-panel CPU/GPU governor waits before the first UI frame.
-    if (ok && on) {
-        tb710fu_interaction_started(mach_absolute_time());
-        tb710fu_pen_sleep_relit();
-    }
+    if (ok) notifyPanelChange(on);
     return ok;
 }
 
@@ -1078,10 +1088,7 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     if (gBlLastResult != 0) ++gBlFailures;
     const int rc = gBlLastResult;
     IOLockUnlock(lock);
-    if (!rc && waking) {
-        tb710fu_interaction_started(mach_absolute_time());
-        tb710fu_pen_sleep_relit();
-    }
+    if (!rc && (waking || sleeping)) notifyPanelChange(waking);
     return rc;
 }
 

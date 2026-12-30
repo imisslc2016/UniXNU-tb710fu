@@ -143,7 +143,7 @@ RAM-only profiles must retain their own storage policy.
 | `tb710fu-bt-bdaddr` | `string` | *(unset)* | L1.5 | no | `Tb710fuBluetooth` | Override WCN7850 Bluetooth MAC address (XX:XX:XX:XX:XX:XX). |
 | `tb710fu-bt-fw` | `string` | *(unset)* | L1.5 | no | `Tb710fuBluetooth` | Override WCN7850 Bluetooth firmware image selection. |
 | `tb710fu-bt-log` | `u32` | `0` | L1.5 | yes | `Tb710fuBluetooth` | Verbose Bluetooth HCI/UART diagnostic logging (disabled in release). |
-| `tb710fu-bt-sleep` | `u32` | `1` | L1.5 | no | `Tb710fuBluetooth` | Enable QCA IBS Bluetooth UART low-power sleep protocol. |
+| `tb710fu-bt-sleep` | `u32` | `0` | L1.5 | no | `Tb710fuBluetooth` | Allow firmware IBS and deep sleep tags. Unrelated to the Tab Pen Pro HID guard. |
 | `tb710fu-bt-speed` | `u32` | `3000000` | L1.5 | no | `Tb710fuBluetooth` | Bluetooth GENI UART baud rate override. |
 | `tb710fu-bwmon` | `u32` | `1` | L1.5 | no | `Tb710fuCpuFreq.cpp` | Enable SM8650 hardware BWMON-LLCC/DDR memlat bandwidth voting. |
 | `tb710fu-cam` | `u32` | `1` | L1.5 | no | `Tb710fuCamera` | Enable GC13A2/OV13B10 + Virtual UVC 1.1 camera service (0 disables). |

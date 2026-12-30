@@ -27,7 +27,7 @@ static uint64_t ticks;
 static bool busy, locked, panelOff, gBlEnabled;
 static int gBlLastResult, gNoSleepEnabled, gStandbyFail;
 static uint32_t gBlPowerGen, gKeepChanges, tb710fu_wake_ready;
-static uint32_t gStandbyRequests, gStandbyWill, gStandbyCancelled, gStandbyRestored, gStandbyPowered;
+static uint32_t gPogoDarkWaits, gStandbyRequests, gStandbyWill, gStandbyCancelled, gStandbyRestored, gStandbyPowered;
 static struct { uint32_t entries, phase, last_reason; } armcpu_sleep_stats;
 struct IOLock {} lock;
 static IOLock *ensure_bl_lock() { return &lock; }
@@ -102,8 +102,7 @@ unsigned run_backlight_op(int, unsigned) { assert(held); return fail; }
 void PE_parse_boot_argn(const char *, int *, unsigned) { assert(false); }
 #define BL_LOG(...) ((void)0)
 uint64_t mach_absolute_time() { return 5; }
-void tb710fu_interaction_started(uint64_t) { assert(!held); }
-void tb710fu_pen_sleep_relit() { assert(!held); }
+void notifyPanelChange(bool) { assert(!held); }
 Tb710fuWakeCycle gWakeCycle{};
 Tb710fuEntryKey gEntryKey{};
 bool gRelightOnCancel;

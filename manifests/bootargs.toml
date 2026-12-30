@@ -68,11 +68,11 @@ description = "Verbose Bluetooth HCI/UART diagnostic logging (disabled in releas
 [[bootarg]]
 name = "tb710fu-bt-sleep"
 type = "u32"
-default = "1"
+default = "0"
 driver = "Tb710fuBluetooth"
 layer = "L1.5"
 diagnostic = false
-description = "Enable QCA IBS Bluetooth UART low-power sleep protocol."
+description = "Allow firmware IBS and deep sleep tags. Unrelated to the Tab Pen Pro HID guard."
 
 [[bootarg]]
 name = "tb710fu-bt-speed"
