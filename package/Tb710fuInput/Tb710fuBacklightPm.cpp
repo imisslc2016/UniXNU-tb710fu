@@ -1011,7 +1011,10 @@ extern "C" bool tb710fu_backlight_power(bool on)
     const bool ok = (gBlLastResult == 0);
     IOLockUnlock(lock);
     // Wake the dark-panel CPU/GPU governor waits before the first UI frame.
-    if (ok && on) tb710fu_interaction_started(mach_absolute_time());
+    if (ok && on) {
+        tb710fu_interaction_started(mach_absolute_time());
+        tb710fu_pen_sleep_relit();
+    }
     return ok;
 }
 
@@ -1052,7 +1055,10 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     if (gBlLastResult != 0) ++gBlFailures;
     const int rc = gBlLastResult;
     IOLockUnlock(lock);
-    if (!rc && waking) tb710fu_interaction_started(mach_absolute_time());
+    if (!rc && waking) {
+        tb710fu_interaction_started(mach_absolute_time());
+        tb710fu_pen_sleep_relit();
+    }
     return rc;
 }
 

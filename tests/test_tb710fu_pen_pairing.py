@@ -96,7 +96,15 @@ class PenPairing(unittest.TestCase):
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 #include "Tb710fuNvt.h"
+#include "Tb710fuPenSleep.h"
+struct IOService { uint64_t getRegistryEntryID() { return 1; } };
+Tb710fuPenSleep gPenSleep{};
+uint32_t gKeysReady = 1, gStop = 0, workCalls = 0;
+bool gPenSleepWork = true;
+void thread_call_enter(bool work) { assert(work); ++workCalls; }
+int tb710fu_pen_sleep_get(void);
 static bool off, gUseGpioSpi, gPenActive;
 static uint64_t ns = 123;
 static unsigned failStart, failStop, failHaptics, logs;
@@ -127,8 +135,10 @@ void tb710fu_nvt_pen_step(tb710fu_nvt_chip*, tb710fu_nvt_pen_cmd *cmd, uint64_t 
     }
 }
 """,
+            driver[driver.index("int gPenSleepEnabled ="):driver.index("void applyPenSleep(")],
+            driver[driver.index("void endPenSleep("):driver.index("void prepareStandby()")],
             driver[driver.index("volatile int32_t gPenEnabled"):driver.index("volatile uint32_t gPenHidReady")],
-            driver[driver.index("void apply_pen_mode()"):driver.index("static int pen_write(")],
+            driver[driver.index("void apply_pen_mode()"):driver.index("static uint16_t pen_report_word(")],
             driver[driver.index('extern "C" int tb710fu_pen_get('):driver.index('extern "C" size_t tb710fu_touch_status(')].replace('extern "C" ', ''),
             r"""
 void complete() {
@@ -186,7 +196,39 @@ void test_manual_profile() {
     cycle();
     assert(!strcmp(events, "1HhHh") && gPenProAck == -1);
     tb710fu_pen_profile_set(1);
+    char status[384];
+    // The default only arms the entry path. A second notice shares its deadline.
+    assert(tb710fu_pen_sleep_get() && tb710fu_pen_get() && tb710fu_pen_profile_get());
+    assert(!gPenSleep.token() && !workCalls && !gPenSleep.starts);
+    assert(tb710fu_pen_sleep_status(status, sizeof status));
+    assert(!strcmp(status, "v=1 enabled=1 ready=1 pending=0 active=0 starts=0 attempts=0 missing=0 "
+                           "rejected=0 busy=0 acquired=0 released=0 expired=0 tickles=0 last=0 latency_us=0 "
+                           "changes=0 pen=1"));
+    tb710fu_pen_sleep_set(1);
+    beginPenSleep();
+    const uint64_t deadline = gPenSleep.token();
+    assert(deadline == ns + 4000000000ull && workCalls == 1);
+    ++ns;
+    beginPenSleep();
+    assert(gPenSleep.token() == deadline && workCalls == 1 && gPenSleep.coalesced == 1);
+    tb710fu_pen_sleep_set(0);
+    tb710fu_pen_sleep_set(0);
+    beginPenSleep();
+    beginPenSleep();
+    assert(!tb710fu_pen_sleep_get() && gPenSleep.starts == 1);
+    assert(!gPenSleep.token() && tb710fu_pen_get() && tb710fu_pen_profile_get() && workCalls == 2);
+    assert(tb710fu_pen_sleep_status(status,sizeof status) &&
+           strstr(status,"enabled=0 ready=1 pending=0 active=0") && strstr(status,"changes=1 pen=1"));
+    assert(!tb710fu_pen_sleep_status(status, 8));
+    tb710fu_pen_sleep_set(1);
+    beginPenSleep();
     tb710fu_pen_set(0);
+    beginPenSleep();
+    assert(!gPenSleep.token() && gPenSleepChanges == 2 && tb710fu_pen_sleep_get() && workCalls == 4);
+    assert(tb710fu_pen_sleep_detail(status, sizeof status));
+    assert(!strcmp(status, "v=1 starts=2 coalesced=1 acquired=0 released=0 filtered=0 last_held_us=0 "
+                           "timeout=0 cancelled=0 refused=0 waking=0 relit=0 disabled=1 pen_off=1 stopped=0"));
+    assert(!tb710fu_pen_sleep_detail(status, 8) && !tb710fu_pen_sleep_detail(nullptr, sizeof status));
     assert(!tb710fu_pen_profile_get());
 }
 void test_pro_link() {

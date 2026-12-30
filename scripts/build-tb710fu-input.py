@@ -66,7 +66,8 @@ HEADERS = [PACKAGE / name for name in (
     'Tb710fuTracker.h', 'Tb710fuHid.h', 'Tb710fuSpmi.h', 'Tb710fuKeys.h',
     'Opd2515TouchProto.h', 'Opd2515TouchGesture.h', 'Opd2515KbdProto.h',
     'Tb710fuPogoGestures.h', 'Tb710fuKeyboard.h', 'Tb710fuVirtualKeyboard.h',
-    'Tb710fuTouchRouting.h', 'Tb710fuTorch.h',
+    'Tb710fuTouchRouting.h', 'Tb710fuTorch.h', 'Tb710fuTouchPacing.h',
+    'Tb710fuPenSleep.h', 'Tb710fuPenSleepPort.h',
 )]
 
 # The table is generated from this image; check-tb710fu-input-host.py re-proves it.

@@ -36,6 +36,7 @@
 #include <sys/sysctl.h>
 #include "ArmCpuSleep.h"
 #include "Tb710fuStandby.h"
+#include "Tb710fuPenSleep.h"
 #include "Tb710fuTouchPacing.h"
 #include "../Tb710fuPowerPolicy.h"
 #include "Tb710fuPogoTrackpad.h"
@@ -65,10 +66,13 @@ extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t address, uint32_t mask, ui
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOWorkLoop.h>
+#include <libkern/c++/OSArray.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
@@ -4025,6 +4029,43 @@ uint32_t gStandbyCoverOpenCnt;
 uint32_t gStandbyRequests, gStandbyWill, gStandbyCancelled, gStandbyRestored, gStandbyPowered;
 uint32_t gKeepChanges;
 
+#include "Tb710fuPenSleepPort.h"
+
+Tb710fuPenSleep gPenSleep;
+Tb710fuPenSleepPort gPenPort;
+thread_call_t gPenSleepWork;
+// Only the identified Pro BLE pointer is eligible, and only during
+// sleep entry. Keep the independent SPI pen and pressure path live.
+int gPenSleepEnabled = 1;
+uint32_t gPenSleepChanges;
+
+void applyPenSleep(thread_call_param_t, thread_call_param_t)
+{
+    gPenSleep.apply(gPenPort);
+}
+
+// The no-argument call comes from the existing successful relight hook.
+void endPenSleep(Tb710fuPenSleep::End cause = Tb710fuPenSleep::Relit)
+{
+    if (gPenSleep.end(cause)) thread_call_enter(gPenSleepWork);
+}
+
+bool canParkPen()
+{
+    return __atomic_load_n(&gKeysReady, __ATOMIC_ACQUIRE) && gPenSleepWork &&
+           !__atomic_load_n(&gStop, __ATOMIC_ACQUIRE) &&
+           tb710fu_pen_sleep_get() && tb710fu_pen_get();
+}
+
+void beginPenSleep()
+{
+    if (!canParkPen() || !gPenSleep.begin(now_ns())) return;
+    // Handle a concurrent disable/stop that beat publication of the token.
+    if (!canParkPen()) endPenSleep(__atomic_load_n(&gStop, __ATOMIC_ACQUIRE) ? Tb710fuPenSleep::Stopped :
+        (!tb710fu_pen_get() ? Tb710fuPenSleep::PenOff : Tb710fuPenSleep::Disabled));
+    else thread_call_enter(gPenSleepWork);
+}
+
 void prepareStandby()
 {
     gWakeFilter = {};
@@ -4076,7 +4117,10 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     const bool restored = gWakeCycle.restored(restores);
     const bool power = restored && __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE);
     const bool cover = restored && __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
+    if (message == kIOMessageSystemWillPowerOn || message == kIOMessageSystemHasPoweredOn)
+        endPenSleep(Tb710fuPenSleep::Waking);
     if (message == kIOMessageSystemWillSleep) {
+        beginPenSleep();
         gWakeCycle.begin(restores);
         __atomic_add_fetch(&gStandbyWill, 1u, __ATOMIC_RELAXED);
         kbd_set_sleeping(true);
@@ -4094,6 +4138,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
                     (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
     } else if (message == kIOMessageSystemWillNotSleep) {
         gWakeCycle.finish();
+        endPenSleep(Tb710fuPenSleep::Cancelled);
         __atomic_add_fetch(&gStandbyCancelled, 1u, __ATOMIC_RELAXED);
         kbd_set_sleeping(false);
         torchResume();
@@ -4178,6 +4223,19 @@ void registerStandby()
         TB710FU_LOG("standby unavailable (interest failed), retaining sleep-disabled\n");
         return;
     }
+    // Allocate once, before the key poller is marked ready. No registry scans,
+    // HID arbitration or thread-call allocation in the PM callback.
+    auto *client = new IOService;
+    if (client && client->init()) {
+        client->setName("TB710FU Pen Sleep");
+        gPenPort.client = client;
+        gPenSleepWork = thread_call_allocate_with_options(applyPenSleep, nullptr,
+            THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    }
+    if (!gPenSleepWork && client) {
+        client->release();
+        gPenPort.client = nullptr;
+    }
     __atomic_store_n(&gStandbyFail, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&tb710fu_wake_ready, 1u, __ATOMIC_RELEASE);
     TB710FU_LOG("standby ready: PON + Hall cover (platform-sleep=1)\n");
@@ -4236,6 +4294,7 @@ void keys_loop(void)
         }
 
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
+            endPenSleep(Tb710fuPenSleep::Waking); // Dark wake can lack HasPoweredOn.
             kbd_set_sleeping(false);
             tb710fu_pen_dock_suspend(0);
             if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
@@ -4278,6 +4337,9 @@ void keys_loop(void)
                 wakePromoteRetryNs = now + 200000000ull;
             }
         }
+        // Existing key poller is the deadline fallback. Do not add a timer
+        // to normal screen-off idle or call IOKit from masked board restore.
+        if (gPenSleep.timeout(now)) thread_call_enter(gPenSleepWork);
         if (wakePromoteRetryNs != 0u && now >= wakePromoteRetryNs) {
             wakePromoteRetryNs = 0u;
             const char *reason = wakePromoteReason ? wakePromoteReason : "PowerButton";
@@ -4312,7 +4374,9 @@ void keys_loop(void)
                 if (auto *root = ::IOService::getPMRootDomain()) {
                     TB710FU_LOG("standby: requesting IOPMrootDomain sleep (kIOPMSleepNow)\n");
                     __atomic_add_fetch(&gStandbyRequests, 1u, __ATOMIC_RELAXED);
-                    (void)root->receivePowerNotification(kIOPMSleepNow);
+                    beginPenSleep();
+                    if (root->receivePowerNotification(kIOPMSleepNow) != kIOReturnSuccess)
+                        endPenSleep(Tb710fuPenSleep::Refused);
                 }
             }
         }
@@ -5229,6 +5293,12 @@ extern "C" int tb710fu_double_tap_wake_get(void)
     return __atomic_load_n(&gDtwEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
 
+extern "C" void tb710fu_pen_sleep_relit(void)
+{
+    // A sleep request may have failed before a PM notification arrived.
+    if (gPenSleep.token() && !tb710fu_backlight_is_off()) endPenSleep();
+}
+
 extern "C" void tb710fu_double_tap_wake_set(int enabled)
 {
     __atomic_store_n(&gDtwEnabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
@@ -5282,6 +5352,60 @@ extern "C" int tb710fu_pen_get(void)
     return __atomic_load_n(&gPenEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
 
+extern "C" int tb710fu_pen_sleep_get(void)
+{
+    return __atomic_load_n(&gPenSleepEnabled, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void tb710fu_pen_sleep_set(int enabled)
+{
+    const int val = enabled == 1;
+    if (__atomic_exchange_n(&gPenSleepEnabled, val, __ATOMIC_ACQ_REL) != val)
+        __atomic_add_fetch(&gPenSleepChanges, 1u, __ATOMIC_RELEASE);
+    if (enabled != 1) endPenSleep(Tb710fuPenSleep::Disabled);
+}
+
+extern "C" bool tb710fu_pen_sleep_tickle(IOService *device, const char *reason)
+{
+    return gPenSleep.owner() && device &&
+           gPenSleep.displayTickle(device->getRegistryEntryID(), reason, now_ns());
+}
+
+extern "C" size_t tb710fu_pen_sleep_status(char *dst, size_t capacity)
+{
+    if (!dst || !capacity) return 0;
+    auto &s = gPenSleep;
+    const int n = snprintf(dst, capacity,
+        "v=1 enabled=%d ready=%d pending=%d active=%d starts=%u attempts=%u missing=%u "
+        "rejected=%u busy=%u acquired=%u released=%u expired=%u tickles=%u last=%u latency_us=%u "
+        "changes=%u pen=%d",
+        tb710fu_pen_sleep_get(), __atomic_load_n(&gKeysReady, __ATOMIC_ACQUIRE) && gPenSleepWork,
+        s.token() != 0, s.owner() != 0, s.read(s.starts), s.read(s.attempts), s.read(s.missing),
+        s.read(s.rejected), s.read(s.busy), s.read(s.acquired), s.read(s.released),
+        s.read(s.expired), s.read(s.tickles), s.read(s.last), s.read(s.latencyUs),
+        __atomic_load_n(&gPenSleepChanges, __ATOMIC_ACQUIRE), tb710fu_pen_get());
+    return n > 0 && (size_t)n < capacity ? (size_t)n : 0;
+}
+
+// Separate from the fixed v1 field record. End counts describe windows,
+// including failed matches. Filtered counts only accepted fallback tickles,
+// never raw pen activity. Hold time uses awake time at actual open and close.
+extern "C" size_t tb710fu_pen_sleep_detail(char *dst, size_t capacity)
+{
+    if (!dst || !capacity) return 0;
+    using S = Tb710fuPenSleep;
+    auto &s = gPenSleep;
+    const int n = snprintf(dst, capacity,
+        "v=1 starts=%u coalesced=%u acquired=%u released=%u filtered=%u last_held_us=%llu "
+        "timeout=%u cancelled=%u refused=%u waking=%u relit=%u disabled=%u pen_off=%u stopped=%u",
+        s.read(s.starts), s.read(s.coalesced), s.read(s.acquired), s.read(s.released), s.read(s.tickles),
+        (unsigned long long)__atomic_load_n(&s.lastHeldUs, __ATOMIC_ACQUIRE), s.read(s.expired),
+        s.read(s.ended[S::Cancelled]), s.read(s.ended[S::Refused]), s.read(s.ended[S::Waking]),
+        s.read(s.ended[S::Relit]), s.read(s.ended[S::Disabled]), s.read(s.ended[S::PenOff]),
+        s.read(s.ended[S::Stopped]));
+    return n > 0 && (size_t)n < capacity ? (size_t)n : 0;
+}
+
 extern "C" void tb710fu_pen_set(int enabled)
 {
     const int val = enabled ? 1 : 0;
@@ -5290,6 +5414,7 @@ extern "C" void tb710fu_pen_set(int enabled)
                         __atomic_load_n(&gPenLastCmdRc, __ATOMIC_ACQUIRE) != TB710FU_NVT_OK))
         apply_pen_mode();
     if (!val) {
+        endPenSleep(Tb710fuPenSleep::PenOff);
         __atomic_store_n(&gPenProUntilNs, 0ull, __ATOMIC_RELEASE);
         __atomic_store_n(&gPenProManual, 0, __ATOMIC_RELEASE);
         tb710fu_pen_pairing_set(0);
@@ -5892,6 +6017,7 @@ extern "C" void tb710fu_input_stop(void)
 {
     __atomic_store_n(&tb710fu_wake_ready, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gStop, 1, __ATOMIC_RELEASE);
+    endPenSleep(Tb710fuPenSleep::Stopped);
     forget_pen_service();
     torchPark(true);
     tb710fu_pen_dock_suspend(1);

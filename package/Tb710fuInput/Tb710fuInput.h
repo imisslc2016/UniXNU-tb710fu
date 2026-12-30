@@ -76,6 +76,11 @@ void tb710fu_no_sleep_set(int enabled);
 
 /* NT36532 active stylus and CPS8601 magnetic charging dock. */
 int tb710fu_pen_get(void);
+int tb710fu_pen_sleep_get(void);
+void tb710fu_pen_sleep_relit(void);
+void tb710fu_pen_sleep_set(int enabled);
+size_t tb710fu_pen_sleep_status(char *dst, size_t capacity);
+size_t tb710fu_pen_sleep_detail(char *dst, size_t capacity);
 uint32_t tb710fu_pen_activity(void);
 uint32_t tb710fu_pen_dock_state(void);
 // Internal HCI matching only. +/-1 is the dock, +/-2 is an off-dock

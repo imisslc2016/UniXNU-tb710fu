@@ -1,0 +1,17 @@
+Subject: [PATCH] tb710fu: account for the Pro BLE device's fallback null tickle
+
+The HID family may post a display tickle in place of a seized device's
+normal event stream. Let the board check the exact retained sender and the
+null-event reason. Do not change reportUserInput, assertions or the generic
+policy for accepting activity during a software sleep.
+
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -7723,4 +7723,7 @@
++extern "C" bool tb710fu_pen_sleep_tickle(IOService *, const char *);
+ void
+ IOPMrootDomain::requestUserActive(IOService *device, const char *reason)
+ {
++	if (tb710fu_pen_sleep_tickle(device, reason))
++		return;
+ #if DISPLAY_WRANGLER_PRESENT

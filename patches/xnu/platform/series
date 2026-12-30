@@ -43,3 +43,4 @@
 0052-tb710fu-csr-and-fairplay.patch
 0053-tb710fu-exec-inject.patch
 0054-tb710fu-rtc-utc-provider.patch
+0055-tb710fu-pen-sleep-display-tickle.patch

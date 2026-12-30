@@ -128,6 +128,54 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_standby_status,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, standby_status_sysctl, "A", "TB710FU backlight uptime and standby transitions");
 
+static int pen_sleep_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)arg1;
+    (void)arg2;
+    int val = tb710fu_pen_sleep_get();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    tb710fu_pen_sleep_set(val);
+    return 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen_sleep,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pen_sleep_sysctl, "I", "TB710FU Pro BLE pointer parking during sleep entry (1 default, 0 off)");
+
+static int pen_sleep_status_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (req->newptr) return EPERM;
+    char status[384];
+    const size_t n = tb710fu_pen_sleep_status(status, sizeof(status));
+    if (!n) return EAGAIN;
+    return SYSCTL_OUT(req, status, n + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen_sleep_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pen_sleep_status_sysctl, "A", "TB710FU Pro BLE sleep transitions");
+
+static int pen_sleep_detail_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    if (req->newptr) return EPERM;
+    char detail[384];
+    const size_t n = tb710fu_pen_sleep_detail(detail, sizeof(detail));
+    if (!n) return EAGAIN;
+    return SYSCTL_OUT(req, detail, n + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pen_sleep_detail,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pen_sleep_detail_sysctl, "A", "TB710FU Pro BLE sleep end reasons and hold duration");
+
 static int pen_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)oidp;
