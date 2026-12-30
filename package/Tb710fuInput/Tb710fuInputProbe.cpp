@@ -4020,6 +4020,13 @@ void touch_start(void)
 // Only the boot CPU runs in the wait. Use the bounded SPMI observer
 // already mapped for keys. No sleeping, logging or HID calls in this path.
 Tb710fuWakeFilter gWakeFilter;
+bool sampleStandbyPower()
+{
+    uint8_t value = 0;
+    const int rc = tb710fu_spmi_read8(&gSpmi, gKeys.pon_apid, TB710FU_PON_RT_STS, &value);
+    return gWakeFilter.sample(rc == 0, (value & TB710FU_PON_GEN3_KPDPWR) != 0);
+}
+
 Tb710fuWakeCycle gWakeCycle; // serialized root-domain notices only
 uint32_t gKeyResume;
 uint32_t gWakeByPower;
@@ -4069,6 +4076,9 @@ void beginPenSleep()
 void prepareStandby()
 {
     gWakeFilter = {};
+    // Same masked boot CPU and observer as the timer. Arm only on a real
+    // release so a fresh press before tick one need not be held twice.
+    (void)sampleStandbyPower();
     __atomic_store_n(&gWakeByPower, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gWakeByCover, 0u, __ATOMIC_RELEASE);
     gStandbyCoverOpenCnt = 0u;
@@ -4079,7 +4089,7 @@ void prepareStandby()
 int checkStandbyPower(uint32_t intid)
 {
     if (intid != 27u) return 0; // ArmCpu virtual timer PPI
-    if (gStandbyCoverClosed && gCoverPin.va != 0u) {
+    if (gWakeFilter.coverDue() && gStandbyCoverClosed && gCoverPin.va != 0u) {
         if ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) != 0u) {
             if (++gStandbyCoverOpenCnt >= 2u) {
                 __atomic_store_n(&gWakeByCover, 1u, __ATOMIC_RELEASE);
@@ -4089,9 +4099,7 @@ int checkStandbyPower(uint32_t intid)
             gStandbyCoverOpenCnt = 0u;
         }
     }
-    uint8_t value = 0;
-    const int rc = tb710fu_spmi_read8(&gSpmi, gKeys.pon_apid, TB710FU_PON_RT_STS, &value);
-    if (!gWakeFilter.sample(rc == 0, (value & TB710FU_PON_GEN3_KPDPWR) != 0)) return 0;
+    if (!sampleStandbyPower()) return 0;
     __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
     return 1;
 }
@@ -4279,7 +4287,7 @@ void keys_loop(void)
     uint64_t wakePromoteRetryNs = 0u;
     const char *wakePromoteReason = nullptr;
     bool pwrSwallowed = false;
-    bool releasingWake = false;
+    Tb710fuWakeRelease releasingWake{};
     uint64_t holdUntilNs = 0;
 
     static uint64_t nextRtcAnchorNs = 0u;
@@ -4309,7 +4317,6 @@ void keys_loop(void)
             volume = {};
             shortcut = {};
             pwrSwallowed = false;
-            releasingWake = true;
             tb710fu_key_filter_reset(&gKeyFilter);
             keys_submit(0);
             /* IOPMrootDomain resumes from SLEEP_STATE into DarkWake (0->9) and
@@ -4318,6 +4325,7 @@ void keys_loop(void)
              * immediately on a user wake (PON key or Hall cover) so one press wakes. */
             const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE) != 0u;
             const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE) != 0u;
+            releasingWake = {power || cover, false};
             const auto &st = armcpu_sleep_stats;
             const bool coverClosedNow = (gCoverPin.va != 0u) &&
                                         ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
@@ -4382,13 +4390,13 @@ void keys_loop(void)
         }
 
         const bool keysSampled = tb710fu_keys_sample(&gSpmi, &gKeys, &pressed) == 0;
+        const bool consumeWake = releasingWake.consume(keysSampled, (pressed & TB710FU_KEY_SAMPLE_POWER) != 0);
         // An invalid volume GPIO must cancel a chord without masking PON.
         const bool chordSample = keysSampled && !(pressed & TB710FU_KEY_VOLUP_UNAVAILABLE);
         if (!chordSample) shortcut.cancel();
         if (keysSampled) {
             const uint8_t physical = pressed;
-            if (releasingWake) {
-                releasingWake = (pressed & TB710FU_KEY_SAMPLE_POWER) != 0;
+            if (consumeWake) {
                 pressed &= (uint8_t)~TB710FU_KEY_SAMPLE_POWER;
             }
             /* Two identical 10 ms samples cover the 15 ms debounce the board
@@ -4519,7 +4527,7 @@ void keys_loop(void)
         // A 100 ms dark wait could lose an entire press or miss two Hall
         // samples. Poll at half rate when idle and return to 10 ms as soon
         // as a key, a cover transition or a bounded torch pulse is pending.
-        const bool keyActive = !keysSampled || pressed || prevStable || releasingWake ||
+        const bool keyActive = !keysSampled || pressed || prevStable || releasingWake.active ||
                                pwrSleepDeadlineNs || sysSleepDeadlineNs || wakePromoteRetryNs ||
                                (coverCount > 0 && coverCount < TB710FU_COVER_DEBOUNCE_TICKS) ||
                                __atomic_load_n(&gTorchDeadlineNs, __ATOMIC_ACQUIRE);
@@ -5113,6 +5121,13 @@ void keys_start(void)
 }
 
 } /* namespace */
+
+// Called immediately after should_wake() on the same masked boot CPU.
+// No ABI changes to ArmCpu's boolean board callback or to real IRQs.
+extern "C" bool tb710fu_pon_confirm_pending(void)
+{
+    return gWakeFilter.previousDown;
+}
 
 extern "C" int tb710fu_rtc_get_utctime(uint64_t *sec, uint32_t *usec)
 {

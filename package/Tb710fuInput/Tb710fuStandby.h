@@ -20,11 +20,21 @@ struct Tb710fuWakeCycle {
 };
 
 // The key that put us to sleep may still be held. Wait for release, then
-// require two consecutive pressed samples at 20 ms intervals. A failed
+// require a second pressed sample on the short confirmation tick. A failed
 // observer transaction cannot be interpreted as a release or a press.
 struct Tb710fuWakeFilter {
     bool released;
     bool previousDown;
+    bool halfCoverPeriod;
+
+    // Hall stays on the previous 100 ms cadence. A PON confirmation is
+    // extra and must not also count as a second reading of an open cover.
+    bool coverDue()
+    {
+        if (previousDown) return false;
+        halfCoverPeriod = !halfCoverPeriod;
+        return !halfCoverPeriod;
+    }
 
     bool sample(bool valid, bool down)
     {
@@ -36,6 +46,22 @@ struct Tb710fuWakeFilter {
         const bool wake = released && previousDown && down;
         previousDown = released && down;
         return wake;
+    }
+};
+
+// Keep the wake press out of the running key filter through a bounced
+// release. A failed read breaks the consecutive-up run, never the guard.
+struct Tb710fuWakeRelease {
+    bool active;
+    bool previousUp;
+
+    bool consume(bool valid, bool down)
+    {
+        if (!active) return false;
+        const bool up = valid && !down;
+        if (up && previousUp) active = false;
+        previousUp = up;
+        return true;
     }
 };
 

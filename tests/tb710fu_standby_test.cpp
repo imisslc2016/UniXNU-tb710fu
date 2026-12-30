@@ -30,8 +30,58 @@ static void panelPower()
     assert(panel.resume(ok, mask) == 1 && panel.canSwitch());
 }
 
+// Ideal timer grid. The first sample is taken at prepare, and every
+// proposed press must survive an independent 20 ms verification.
+static int phases(int width)
+{
+    int hits = 0;
+    for (int start = 1; start <= 50; ++start) {
+        Tb710fuWakeFilter key{};
+        assert(!key.sample(true, false));
+        for (int t = 50; t <= 350; t += key.previousDown ? 20 : 50) {
+            if (key.sample(true, t >= start && t < start + width)) {
+                ++hits;
+                assert(t == 70);
+                break;
+            }
+        }
+    }
+    return hits;
+}
+
+static void shortPress()
+{
+    assert(phases(20) == 0 && phases(50) == 30 && phases(69) == 49);
+    assert(phases(70) == 50 && phases(80) == 50 && phases(400) == 50);
+    Tb710fuWakeFilter key{};
+    assert(!key.sample(false, false)); // observer unavailable at prepare
+    assert(!key.sample(true, true) && !key.previousDown);
+    assert(!key.sample(true, false));
+    for (int tick = 1; tick <= 100; ++tick) {
+        assert(key.coverDue() == (tick % 2 == 0));
+        assert(!key.sample(true, tick == 8 || tick == 15));
+        if (key.previousDown) {
+            assert(!key.coverDue()); // confirmation cannot accelerate Hall
+            assert(!key.sample(tick == 8, false) && !key.previousDown);
+        }
+    }
+    Tb710fuWakeRelease release{true, false};
+    assert(release.consume(true, true));
+    assert(release.consume(true, false));
+    assert(release.consume(true, true) && release.active); // contact bounced
+    assert(release.consume(true, true));
+    assert(release.consume(true, false));
+    assert(release.consume(false, false)); // invalid does not confirm release
+    assert(release.consume(true, false) && release.active);
+    assert(release.consume(true, false) && !release.active);
+    assert(!release.consume(true, true)); // next real press reaches HID
+    release = {};
+    assert(!release.consume(true, true)); // don't swallow the first press after RTC
+}
+
 int main()
 {
+    shortPress();
     Tb710fuWakeCycle cycle{};
     assert(!cycle.restored(9));
     cycle.begin(9);
