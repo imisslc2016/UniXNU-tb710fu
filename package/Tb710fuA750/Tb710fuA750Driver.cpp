@@ -367,8 +367,10 @@ uint32_t gCoherenceStage = 0;
 uint32_t gCoherenceCounts[2][3] = {};
 uint32_t gDcvsState = 0, gDcvsPeakMHz = 0, gDcvsBusy = 0, gDcvsEwmaBusy = 0;
 volatile uint32_t gDcvsActiveRender = 0;
+uint32_t gDcvsSparseSamples = 0, gDcvsDisplayRises = 0, gDcvsDarkWaits = 0;
 uint32_t gGpuActiveOpps = 13u, gGpuSpeedBin = 0xffu;
 uint64_t gDcvsDisplayWaitMach = 0;
+uint32_t gDcvsIdleArmed = 0;
 int gDcvsTempDeciC = 0;
 TbPower::CpuPeerThermal gDcvsPeerThermal = {};
 TbPower::GpuSample gDcvsSample = {};
@@ -383,9 +385,9 @@ struct GpuLlccSliceState {
 GpuLlccSliceState gLlccGfx{}, gLlccHtw{};
 
 volatile uint32_t gGpuIrqReady = 0;
-volatile uint32_t gGpuIdleEvent = 0;
-volatile uint32_t gGpuIdleWaiters = 0;
-volatile uint32_t gGpuIdleWakeGen = 0;
+// High word: completion generation. Low word: registered waiters. One
+// operation both samples the generation and makes the waiter visible.
+volatile uint64_t gGpuIdleEvent = 0;
 
 // Diagnostic report strings (printed live and dumped on COM5 "gpu")
 char gRepFw[192] = "not-prepared";
@@ -487,15 +489,23 @@ int hfiCoreWrite32(uint32_t reg, uint32_t value)
            io.barrier(io.cookie);
 }
 
-bool hfiHealthy()
+// Interpret ACK and CM3 fault bits from one read. A second read could
+// accept an ACK that arrived together with an unchecked fatal interrupt.
+bool hfiHealthy(uint32_t &cm3)
 {
-    uint32_t reset = 0, ready = 0, ao = 0, cm3 = 0;
+    uint32_t reset = 0, ready = 0, ao = 0;
     return !__atomic_load_n(&gSmmuGlobalFault, __ATOMIC_ACQUIRE) &&
            !__atomic_load_n(&gSmmuGmuFault, __ATOMIC_ACQUIRE) &&
            !hfiCoreRead32(REG_GMU_CM3_SYSRESET, reset) && reset == 0 &&
            !hfiCoreRead32(REG_GMU_HFI_CTRL_STATUS, ready) && (ready & 1u) &&
            !hfiCoreRead32(REG_GMU_AO_HOST_INTERRUPT_STATUS, ao) && !(ao & SHENG_GMU_AO_FATAL_MASK) &&
            !hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, cm3) && !(cm3 & SHENG_GMU_CM3_FATAL_MASK);
+}
+
+bool hfiHealthy()
+{
+    uint32_t cm3 = 0;
+    return hfiHealthy(cm3);
 }
 
 const NativeAdrenoRingClock kRingClock{
@@ -508,16 +518,15 @@ const NativeAdrenoRingClock kRingClock{
     [](void *) -> int {
         if (__atomic_load_n(&gGpuIrqReady, __ATOMIC_ACQUIRE) &&
             ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0) {
-            const uint32_t gen = __atomic_load_n(&gGpuIdleWakeGen, __ATOMIC_ACQUIRE);
-            __atomic_add_fetch(&gGpuIdleWaiters, 1u, __ATOMIC_ACQ_REL);
+            const uint64_t gen = __atomic_fetch_add(&gGpuIdleEvent, 1ull, __ATOMIC_ACQ_REL) >> 32;
             if (assert_wait_timeout(event_t(&gGpuIdleEvent), THREAD_UNINT, 1000, NSEC_PER_USEC) == THREAD_WAITING) {
-                if (__atomic_load_n(&gGpuIdleWakeGen, __ATOMIC_ACQUIRE) != gen) {
+                if ((__atomic_load_n(&gGpuIdleEvent, __ATOMIC_ACQUIRE) >> 32) != gen) {
                     clear_wait(current_thread(), THREAD_AWAKENED);
                 } else {
                     (void)thread_block(THREAD_CONTINUE_NULL);
                 }
             }
-            __atomic_sub_fetch(&gGpuIdleWaiters, 1u, __ATOMIC_ACQ_REL);
+            __atomic_fetch_sub(&gGpuIdleEvent, 1ull, __ATOMIC_RELEASE);
             return 0;
         }
         IODelay(100);
@@ -904,8 +913,7 @@ AdrenoHfiStatus hfiExchange(unsigned id, const uint32_t *data, size_t words,
     size_t replyWords = 0;
     for (unsigned poll = 0; poll < 1005 && mach_absolute_time() < deadline; ++poll) {
         uint32_t intr = 0;
-        if (!hfiHealthy() || hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, intr))
-            return AdrenoHfiWaitError;
+        if (!hfiHealthy(intr)) return AdrenoHfiWaitError;
         if (intr & 1u) {
             if (hfiCoreWrite32(REG_GMU_GMU2HOST_INTR_CLR, 1u)) return AdrenoHfiWaitError;
             st = AdrenoHfiPoll(&gGmuDevice.hfi, reply, 16, &replyWords, &error);
@@ -1108,7 +1116,7 @@ IOReturn stageGxPowerUp()
         return kIOReturnIOError;
     }
     uint32_t intr = 0;
-    if (hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, intr) || (intr & kOobAck) ||
+    if (hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, intr) || (intr & (kOobAck | SHENG_GMU_CM3_FATAL_MASK)) ||
         hfiCoreWrite32(REG_GMU_HOST2GMU_INTR_SET, kOobSet)) {
         cc->release();
         return kIOReturnIOError;
@@ -1118,7 +1126,7 @@ IOReturn stageGxPowerUp()
     uint64_t deadline = 0;
     clock_interval_to_deadline(20, NSEC_PER_MSEC, &deadline);
     for (unsigned poll = 0; poll < 200 && mach_absolute_time() < deadline; ++poll) {
-        if (!hfiHealthy() || hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, intr)) {
+        if (!hfiHealthy(intr)) {
             kr = kIOReturnIOError;
             break;
         }
@@ -1740,10 +1748,8 @@ void gpuInterruptHandler(void *cookie)
     }
     native_adreno_gpu_interrupt(st);
     if (st & (1u << 20)) {
-        if (__atomic_load_n(&gGpuIdleWaiters, __ATOMIC_ACQUIRE)) {
-            __atomic_add_fetch(&gGpuIdleWakeGen, 1u, __ATOMIC_RELEASE);
-            thread_wakeup(event_t(&gGpuIdleEvent));
-        }
+        const uint64_t before = __atomic_fetch_add(&gGpuIdleEvent, 1ull << 32, __ATOMIC_ACQ_REL);
+        if (static_cast<uint32_t>(before)) thread_wakeup(event_t(&gGpuIdleEvent));
     }
 }
 
@@ -1821,6 +1827,17 @@ extern "C" bool sheng_sched_has_active_gpu_render(void)
 extern "C" uint64_t tb710fu_touch_last_mach(void);
 extern "C" bool tb710fu_backlight_is_off(void);
 
+static void wakeIdleDcvs(bool submission = false)
+{
+    // This event also wakes the CPU governor. Keep dark-panel background
+    // jobs on the existing busy/fence sampling path, even if the panel
+    // turned off between arming and submission. Controls can always wake.
+    if (__atomic_load_n(&gDcvsIdleArmed, __ATOMIC_ACQUIRE) &&
+        (!submission || !tb710fu_backlight_is_off()) &&
+        __atomic_exchange_n(&gDcvsIdleArmed, 0u, __ATOMIC_ACQ_REL))
+        tb710fu_interaction_started(mach_absolute_time());
+}
+
 void dcvsWorker(void *, wait_result_t)
 {
     constexpr uint32_t kBusyMask = 0x23b0eu, kCtrSel = 0x1f841u, kCtrEn = 0x1f840u, kBusyLo = 0x1f844u;
@@ -1866,10 +1883,15 @@ void dcvsWorker(void *, wait_result_t)
     __atomic_store_n(&gDcvsPeakMHz, kTbGpuMHz[level], __ATOMIC_RELAXED);
 
     uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
+    bool watching = false;
     for (;;) {
+        if (idleSleepMs == 1000u) __atomic_fetch_add(&gDcvsDarkWaits, 1u, __ATOMIC_RELAXED);
         tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime);
+        const bool idleKick = watching && !__atomic_exchange_n(&gDcvsIdleArmed, 0u, __ATOMIC_ACQ_REL);
+        watching = false;
         if (__atomic_load_n(&gGpuResetting, __ATOMIC_ACQUIRE) != 0u) {
             prevTime = mach_absolute_time();
+            idleSleepMs = 16u;
             continue;
         }
         uint32_t ticks = 0;
@@ -1885,8 +1907,8 @@ void dcvsWorker(void *, wait_result_t)
         const int kSoftTemp = thermalPol.gpuSoftTemp;
         const int kCoolTemp = thermalPol.gpuCoolTemp;
         const int kResumeTemp = thermalPol.gpuResumeTemp;
-        /* Sample all 8 TSENS registers every ~48 ms below soft taper approach, or
-         * every tick once approaching thermal taper, cutting 120/144 Hz MMIO polling ~8x. */
+        /* Check TSENS on the first tick after 48 ms, or every tick near
+         * thermal taper. A lit-panel idle wait accounts for the sample age. */
         tempAgeNs += ns;
         const bool sampled = !tempValid || cooling || temp >= (kSoftTemp - 30) || tempAgeNs >= 48000000ull;
         if (sampled) {
@@ -1914,8 +1936,25 @@ void dcvsWorker(void *, wait_result_t)
             printf("TB710FU A750: hfi_ctrl feat=%u en=0 rc=%u hdr=%08x err=%08x\n", feat, r, hdr, err);
             if (pendCtrl == 2u && r == AdrenoHfiSuccess && !err) gDcvsBcl = 3u;
         }
+        const bool screenOn = !tb710fu_backlight_is_off();
+        const auto &policy = TbPower::policies[mode];
+        const bool extended = stockDvfs == 1u && gDcvsBcl == 1u;
+        const unsigned ceiling = TbPower::gpuCeiling(kTop, extended);
+        const auto timing = TbPower::gpuTiming(mode, screenOn, extended, cooling);
+        const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
+        const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
+        uint64_t fenceAgeNs = 1000000000ull;
+        if (lastFenceTime && now >= lastFenceTime)
+            absolutetime_to_nanoseconds(now - lastFenceTime, &fenceAgeNs);
+        // Arm before taking the submission lock's nonblocking snapshot.
+        // A concurrent submit either invalidates it or wakes the governor.
+        const bool arm = ok && !cooling && temp < kSoftTemp - 30 && !pendCtrl &&
+                         !idleKick && pct < 3u && ewmaPct < 3u &&
+                         level == timing.idleFloor && fenceAgeNs >= timing.idlePollNs;
+        if (arm) __atomic_store_n(&gDcvsIdleArmed, 1u, __ATOMIC_RELEASE);
         uint32_t curSub = 0, curRet = 0;
-        if (native_adreno_fences(&curSub, &curRet) && curSub != prevSub) {
+        const bool known = native_adreno_fences(&curSub, &curRet);
+        if (known && curSub != prevSub) {
             const uint32_t subDelta = curSub - prevSub;
             prevSub = curSub;
             uint64_t gapNs = 0;
@@ -1923,13 +1962,10 @@ void dcvsWorker(void *, wait_result_t)
                 absolutetime_to_nanoseconds(now - lastFenceTime, &gapNs);
             const bool consecutiveFrame = gapNs && gapNs <= 20000000ull;
             lastFenceTime = now;
+            fenceAgeNs = 0;
             // At 120/144 Hz a short sampling window can see just one submit per
             // tick. Count consecutive frames too, without boosting an isolated job.
             if (subDelta >= 2u || consecutiveFrame) highRateTime = now;
-        }
-        uint64_t fenceAgeNs = 1000000000ull;
-        if (lastFenceTime && now >= lastFenceTime) {
-            absolutetime_to_nanoseconds(now - lastFenceTime, &fenceAgeNs);
         }
         uint64_t highRateAgeNs = 1000000000ull;
         if (highRateTime && now >= highRateTime) {
@@ -1940,11 +1976,6 @@ void dcvsWorker(void *, wait_result_t)
         if (lastTouch && now >= lastTouch) {
             absolutetime_to_nanoseconds(now - lastTouch, &touchAgeNs);
         }
-        const bool screenOn = !tb710fu_backlight_is_off();
-        const auto &policy = TbPower::policies[mode];
-        const bool extended = stockDvfs == 1u && gDcvsBcl == 1u;
-        const unsigned ceiling = TbPower::gpuCeiling(kTop, extended);
-        const auto timing = TbPower::gpuTiming(mode, screenOn, extended, cooling);
         const bool touchBoost = screenOn && touchAgeNs <= timing.touchNs;
         uint64_t displayWaitAgeNs = 1000000000ull;
         const uint64_t lastDispWait = __atomic_load_n(&gDcvsDisplayWaitMach, __ATOMIC_RELAXED);
@@ -1953,8 +1984,6 @@ void dcvsWorker(void *, wait_result_t)
         }
         const bool dispBoost = screenOn && (displayWaitAgeNs <= timing.displayWaitNs ||
                                              highRateAgeNs <= timing.highRateNs);
-        const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
-        const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
         // 4-sample (~24 ms, ~2-frame) EWMA prevents 6 ms single-tick aliasing from
         // pinning GPU at 903 MHz during moderate 3D loads, while >=2 consecutive
         // >=90% ticks (~12 ms) jump straight to 903 MHz ceiling for heavy scenes.
@@ -1963,21 +1992,28 @@ void dcvsWorker(void *, wait_result_t)
         const unsigned effPct = (highTicks >= 2u) ? pct : ewmaPct;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
         __atomic_store_n(&gDcvsEwmaBusy, ewmaPct, __ATOMIC_RELAXED);
-        const bool activeRender = (pct >= 5u) || (ewmaPct >= 5u) || (fenceAgeNs <= 150000000ull);
+        // A retired, light submission (e.g. an occasional cursor repaint)
+        // is not sustained rendering. Keep two 60 Hz frames of protection.
+        // Only shorten the CPU frequency tail. The PSCI gate must cover a
+        // second submit arriving before idle submission wakeups are armed.
+        const uint32_t forced = __atomic_load_n(&gDcvsForceLevel, __ATOMIC_ACQUIRE);
+        const bool overrideLevel = forced >= 1u && forced <= kTop;
+        const bool sparse = screenOn && mode != TbPower::Performance && extended && ok &&
+                            !overrideLevel && !pendCtrl &&
+                            !cooling && !touchBoost && !dispBoost && known && curSub == curRet &&
+                            pct < 5u && ewmaPct < 5u && fenceAgeNs > 34000000ull &&
+                            fenceAgeNs <= 150000000ull;
+        const bool activeRender = pct >= 5u || ewmaPct >= 5u || fenceAgeNs <= 150000000ull;
+        if (sparse) __atomic_fetch_add(&gDcvsSparseSamples, 1u, __ATOMIC_RELAXED);
         __atomic_store_n(&gDcvsActiveRender, activeRender ? 1u : 0u, __ATOMIC_RELAXED);
         // The vote which applied during the measured interval, before the next decision.
-        gDcvsSample.publish(now, kTbGpuMHz[level], pct, temp, ok);
+        gDcvsSample.publish(now, kTbGpuMHz[level], pct, temp, ok, sparse);
 
         // UI floors only apply with a lit panel and a successful BCL handshake.
         // Background compute still scales on real GPU busy time.
         const unsigned uiFloor = (extended && ok && (dispBoost || touchBoost))
                                      ? policy.gpuFloor
                                      : ((screenOn && extended && ok && fenceAgeNs <= timing.fenceNs) ? 4u : timing.idleFloor);
-        idleSleepMs = (extended && (dispBoost || touchBoost) && !cooling)
-                          ? 6u
-                          : ((level <= timing.idleFloor && !cooling && !touchBoost && !dispBoost && effPct < 3u && fenceAgeNs >= timing.idlePollNs)
-                                 ? (!screenOn ? 1000u : (extended ? policy.idleGpuMs : 40u))
-                                 : ((stockDvfs == 1u) ? 16u : 32u));
         // Dynamically glide into the 680-770 MHz sweet spot (lvl 8-10) during
         // active 3D gaming so GPU never drops to 578-629 MHz (>8 ms frame misses)
         // while staying below 903 MHz waste heat unless real GPU load >= 72%.
@@ -2033,14 +2069,31 @@ void dcvsWorker(void *, wait_result_t)
         // Apply the interaction floor even when the proportional ramp starts
         // at level 1. Thermal limits below always have the final vote.
         if (!cooling && target < uiFloor) target = uiFloor;
-        const uint32_t forced = __atomic_load_n(&gDcvsForceLevel, __ATOMIC_RELAXED);
-        if (forced >= 1u && forced <= kTop) {
-            target = forced;
-            idleSleepMs = 16u;
-        }
+        // A new compositor wait in a full, busy sample is stronger than a
+        // generic submit. At most two steps above the UI floor, and only
+        // while the display is still behind work. Do not bypass BCL or TSENS.
+        const bool displayRise = screenOn && mode != TbPower::Saver && extended && ok &&
+                                 !overrideLevel && !pendCtrl && ceiling >= 8u &&
+                                 !cooling && temp < kSoftTemp - 30 && known && curSub != curRet &&
+                                 ns >= 5000000ull && ns <= 20000000ull && pct > 85u &&
+                                 displayWaitAgeNs < ns && level <= kMediumLevel && target < 8u;
+        if (displayRise) target = 8u; // 680 MHz
+        if (overrideLevel) target = forced;
         target = TbPower::limitGpuVote(mode, target, level, ceiling, ok, cooling, temp);
+        // Never park on unknown or outstanding fences. The first sample
+        // after a kick may race the submitter or include a long idle gap.
+        watching = arm && !overrideLevel && known && curSub == curRet &&
+                   !touchBoost && !dispBoost && fenceAgeNs >= timing.idlePollNs &&
+                   target == level && !__atomic_load_n(&gDcvsPendingCtrl, __ATOMIC_ACQUIRE);
+        if (arm && !watching) __atomic_store_n(&gDcvsIdleArmed, 0u, __ATOMIC_RELEASE);
+        if (overrideLevel) idleSleepMs = 16u;
+        else if (watching) idleSleepMs = screenOn ? TbPower::gpuIdleWaitMs(mode, tempAgeNs) : 1000u;
+        else if (!cooling && (idleKick || (extended && (dispBoost || touchBoost)))) idleSleepMs = 6u;
+        else idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
         if (target != level) {
             if (!sendDcvsVote(target)) { native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u; break; }
+            if (displayRise && target == 8u)
+                __atomic_fetch_add(&gDcvsDisplayRises, 1u, __ATOMIC_RELAXED);
             level = target;
             downshiftNs = 0;
         }
@@ -2268,8 +2321,15 @@ extern "C" void tb710fu_a750_start(void)
     printf("TB710FU A750: GRAPHICS %s (AGXAccelerator live, chip=0x43051401 gmem=0x01000000/3MiB)\n", gRepGraphics);
 }
 
+extern "C" void tb710fu_a750_job_submitted(void)
+{
+    wakeIdleDcvs(true);
+}
+
 extern "C" void native_adreno_display_fence_wait(void)
 {
+    // Do not turn a background display wait into a UI edge after blanking.
+    if (tb710fu_backlight_is_off()) return;
     const uint64_t now = mach_absolute_time();
     const uint64_t prev = __atomic_exchange_n(&gDcvsDisplayWaitMach, now, __ATOMIC_RELAXED);
     uint64_t gapNs = 0;
@@ -2278,6 +2338,13 @@ extern "C" void native_adreno_display_fence_wait(void)
 }
 
 const TbPower::GpuSample *tb710fu_dcvs_sample() { return &gDcvsSample; }
+
+extern "C" void tb710fu_a750_idle_counts(uint32_t *light, uint32_t *display, uint32_t *dark)
+{
+    *light = __atomic_load_n(&gDcvsSparseSamples, __ATOMIC_RELAXED);
+    *display = __atomic_load_n(&gDcvsDisplayRises, __ATOMIC_RELAXED);
+    *dark = __atomic_load_n(&gDcvsDarkWaits, __ATOMIC_RELAXED);
+}
 
 extern "C" int tb710fu_a750_temp_deci_c(void)
 {
@@ -2361,6 +2428,9 @@ extern "C" void tb710fu_a750_report(void)
            native_gpu_dcvs[1] < (sizeof(kTbGpuMHz) / sizeof(kTbGpuMHz[0])) ? kTbGpuMHz[native_gpu_dcvs[1]] : 0u,
            gDcvsPeakMHz, gDcvsBusy, gDcvsTempDeciC / 10,
            gDcvsTempDeciC >= 0 ? (gDcvsTempDeciC % 10) : ((-gDcvsTempDeciC) % 10), gDcvsBcl);
+    printf("TB710FU A750: sparse_samples=%u display_rises=%u\n",
+           __atomic_load_n(&gDcvsSparseSamples, __ATOMIC_RELAXED),
+           __atomic_load_n(&gDcvsDisplayRises, __ATOMIC_RELAXED));
     printf("TB710FU A750: job_time n=%u st=%u >8=%u >16=%u >33=%u >100=%u max_us=%u slow=%u\n",
            native_adreno_job_time[0], native_adreno_job_time[1], native_adreno_job_time[2],
            native_adreno_job_time[3], native_adreno_job_time[4], native_adreno_job_time[5],
@@ -2436,11 +2506,13 @@ extern "C" void tb710fu_a750_cmd(const char *arg)
     }
     if (strcmp(arg, "acd0") == 0) {
         __atomic_store_n(&gDcvsPendingCtrl, 1u, __ATOMIC_RELEASE);
+        wakeIdleDcvs();
         printf("TB710FU A750: queued acd0\n");
         return;
     }
     if (strcmp(arg, "bcl0") == 0) {
         __atomic_store_n(&gDcvsPendingCtrl, 2u, __ATOMIC_RELEASE);
+        wakeIdleDcvs();
         printf("TB710FU A750: queued bcl0\n");
         return;
     }
@@ -2451,6 +2523,7 @@ extern "C" void tb710fu_a750_cmd(const char *arg)
             if (lvl > 32u) lvl = 32u;
         }
         __atomic_store_n(&gDcvsForceLevel, lvl, __ATOMIC_RELEASE);
+        wakeIdleDcvs();
         printf("TB710FU A750: force_opp=%u (active_opps=%u)\n", lvl, gGpuActiveOpps);
         return;
     }

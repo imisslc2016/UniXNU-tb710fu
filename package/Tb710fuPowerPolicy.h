@@ -16,13 +16,28 @@ struct Policy {
 };
 
 constexpr Policy policies[] = {
-    {{1459200, 1920000, 2169600, 1920000}, 1344000, 6, 300, 16, 16},
-    {{ 998400, 1344000, 1555200, 1344000},  960000, 4, 120, 40, 16},
-    {{1459200, 2112000, 2419200, 2112000}, 1536000, 6, 400, 24, 24},
+    // A first submission interrupts these GPU waits. Keep even the
+    // longest lit-panel interval within the 128 ms thermal freshness bound.
+    {{1459200, 1920000, 2169600, 1920000}, 1344000, 6, 300, 48, 16},
+    {{ 998400, 1344000, 1555200, 1344000},  960000, 4, 120, 80, 16},
+    {{1459200, 2112000, 2419200, 2112000}, 1536000, 6, 400, 48, 24},
 };
 constexpr unsigned saverCapKHz[] = {1689600, 2112000, 2419200, 2112000};
 
 constexpr bool valid(int mode) { return mode >= Balanced && mode <= Performance; }
+
+// Only for a cool, idle GPU with the panel lit. The old 40 ms Saver
+// cadence sampled TSENS on every second tick. Match that 80 ms period
+// with one wait. Charge any time since the last reading to this budget,
+// including a transition from the short polling path.
+constexpr unsigned gpuIdleWaitMs(int mode, uint64_t sampleAgeNs) {
+    const unsigned interval = policies[valid(mode) ? mode : Balanced].idleGpuMs;
+    const uint64_t budgetNs = (mode == Saver ? 80u : 64u) * 1000000ull;
+    if (sampleAgeNs >= budgetNs) return 1u;
+    const unsigned left = static_cast<unsigned>((budgetNs - sampleAgeNs) / 1000000ull);
+    if (!left) return 1u;
+    return left < interval ? left : interval;
+}
 
 // SM8650Q-AB fuses off 2 of 8 physical cores per unit (binning varies per device).
 // Map physical MPIDR Aff1 ((mpidr >> 8) & 0xff) to the SM8650 EPSS domain:
@@ -96,6 +111,27 @@ constexpr unsigned limitGpuVote(int mode, unsigned requested, unsigned current,
 
 constexpr unsigned cpuQuietPm = 250, cpuTopPm = 720, cpuQuietFastTicks = 16;
 constexpr unsigned cpuIdlePm = 40;
+
+// Only stretch a fully settled, lit desktop. Use elapsed time, not the
+// number of governor ticks: a short interaction tick or a long suspend
+// must not by itself qualify a window. Dark-panel cadence is independent.
+struct CpuQuiet {
+    uint64_t quietNs;
+    static constexpr uint64_t qualifyNs = 1000000000ull;
+
+    void observe(uint64_t elapsedNs, bool settled) {
+        if (!settled || !elapsedNs || elapsedNs >= 100000000ull) quietNs = 0;
+        else if (quietNs < qualifyNs) quietNs += elapsedNs;
+    }
+
+    unsigned waitMs(int mode, bool dark, bool deepIdle, bool fast) const {
+        if (dark) return deepIdle ? 1000u : 250u;
+        if (fast) return 6u;
+        if (deepIdle && quietNs >= qualifyNs && mode != Performance)
+            return mode == Saver ? 32u : 24u;
+        return policies[mode].idleCpuMs;
+    }
+};
 
 constexpr unsigned cpuDownHold(int mode, bool screenOff, bool fastPoll, bool d1Idle) {
     if (screenOff) return 1u;
@@ -243,11 +279,14 @@ struct SustainedLoad {
 struct GpuSample {
     uint64_t stamp;
     uint32_t packed;
-    void publish(uint64_t now, unsigned mhz, unsigned pct, int tempDeciC, bool valid) {
+    static constexpr uint32_t sparseBit = 1u << 31;
+    void publish(uint64_t now, unsigned mhz, unsigned pct, int tempDeciC, bool valid,
+                 bool sparse = false) {
         __atomic_store_n(&stamp, 0ull, __ATOMIC_RELAXED);
         if (!valid || !now || !mhz || mhz > 4095 || pct > 100 ||
             tempDeciC <= 0 || tempDeciC >= 1500) return;
-        const uint32_t word = mhz | (pct << 12) | (static_cast<unsigned>(tempDeciC) << 19);
+        const uint32_t word = mhz | (pct << 12) | (static_cast<unsigned>(tempDeciC) << 19) |
+                              (sparse ? sparseBit : 0u);
         __atomic_store_n(&packed, word, __ATOMIC_RELEASE);
         __atomic_store_n(&stamp, now, __ATOMIC_RELEASE);
     }
@@ -259,8 +298,18 @@ struct GpuSample {
         if (t != __atomic_load_n(&stamp, __ATOMIC_ACQUIRE)) return false;
         mhz = word & 4095u;
         pct = (word >> 12) & 127u;
-        tempDeciC = word >> 19;
+        tempDeciC = (word & ~sparseBit) >> 19;
         return true;
+    }
+
+    // Require a *later* completed A750 sample for this submission. A sample
+    // from a previous frame, a stalled GPU or a concurrent replacement cannot
+    // release the regular CPU frame floor.
+    bool sparseAfter(uint64_t submitted, uint64_t now, uint64_t maxAge) const {
+        const uint64_t t = __atomic_load_n(&stamp, __ATOMIC_ACQUIRE);
+        if (!submitted || t <= submitted || t > now || now - t > maxAge) return false;
+        return (__atomic_load_n(&packed, __ATOMIC_ACQUIRE) & sparseBit) &&
+               t == __atomic_load_n(&stamp, __ATOMIC_ACQUIRE);
     }
 };
 } // namespace TbPower
@@ -270,4 +319,5 @@ extern const TbPower::GpuSample *tb710fu_dcvs_sample();
 extern "C" int tb710fu_power_mode(void);
 extern "C" bool tb710fu_a750_cpu_peer_ready(uint64_t now, uint64_t maxAge);
 extern "C" void tb710fu_interaction_started(uint64_t now);
+extern "C" void tb710fu_governor_policy_changed(void);
 extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t lastSample);

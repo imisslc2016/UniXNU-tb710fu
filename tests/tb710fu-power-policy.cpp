@@ -48,6 +48,33 @@ int main() {
         assert(sample.read(151, 25, mhz, pct, dc) && mhz == 4095 && pct == 100 && dc == 1499);
         sample.publish(152, 1, 101, 550, true);
         assert(!sample.read(153, 25, mhz, pct, dc));
+        sample.publish(160, 422, 1, 631, true, true);
+        assert(sample.read(163, 32, mhz, pct, dc) && mhz == 422 && pct == 1 && dc == 631);
+        assert(!sample.sparseAfter(0, 161, 32) && !sample.sparseAfter(160, 161, 32));
+        assert(!sample.sparseAfter(130, 159, 32) && !sample.sparseAfter(130, 193, 32));
+        assert(sample.sparseAfter(130, 192, 32));
+        sample.publish(161, 422, 1, 631, false, true);
+        assert(!sample.sparseAfter(130, 162, 32));
+        sample.publish(163, 422, 1, 631, true);
+        assert(!sample.sparseAfter(130, 163, 32));
+    }
+    {
+        CpuQuiet quiet{};
+        for (int i = 0; i < 62; ++i) quiet.observe(16000000, true);
+        assert(quiet.waitMs(Balanced, false, true, false) == 16);
+        quiet.observe(8000000, true);
+        assert(quiet.waitMs(Balanced, false, true, false) == 24);
+        assert(quiet.waitMs(Saver, false, true, false) == 32);
+        assert(quiet.waitMs(Performance, false, true, false) == 24);
+        assert(quiet.waitMs(Saver, false, true, true) == 6);
+        assert(quiet.waitMs(Balanced, false, false, false) == 16);
+        assert(quiet.waitMs(Saver, true, false, true) == 250);
+        assert(quiet.waitMs(Balanced, true, true, false) == 1000);
+        quiet.observe(UINT64_MAX, true);
+        assert(quiet.waitMs(Saver, false, true, false) == 16);
+        quiet.observe(1000000, true);
+        quiet.observe(30000000, false);
+        assert(quiet.quietNs == 0);
     }
     assert(!valid(-1) && valid(0) && valid(1) && valid(2) && !valid(3));
     const auto &low = policies[Saver], &normal = policies[Balanced], &high = policies[Performance];
@@ -57,7 +84,17 @@ int main() {
         assert(normal.cpuFloorKHz[i] <= high.cpuFloorKHz[i]);
     }
     assert(low.interactionMs < normal.interactionMs && normal.interactionMs < high.interactionMs);
-    assert(low.idleGpuMs == 40 && normal.idleGpuMs == 16 && high.idleGpuMs == 24);
+    assert(low.idleGpuMs == 80 && normal.idleGpuMs == 48 && high.idleGpuMs == 48);
+    for (int mode = Balanced; mode <= Performance; ++mode) {
+        for (uint64_t age = 0; age < 48000000ull; age += 31337u) {
+            unsigned delay = gpuIdleWaitMs(mode, age);
+            assert(delay >= 16u && delay <= policies[mode].idleGpuMs);
+            assert(age + delay * 1000000ull <= (mode == Saver ? 80000000ull : 64000000ull));
+        }
+    }
+    assert(gpuIdleWaitMs(Saver, 47999999) == 32);
+    assert(gpuIdleWaitMs(Saver, UINT64_MAX) == 1);
+    assert(gpuIdleWaitMs(Balanced, 63999999) == 1);
     assert(low.gpuFloor < normal.gpuFloor && normal.gpuFloor <= high.gpuFloor);
     assert(low.l3FloorKHz < normal.l3FloorKHz && normal.l3FloorKHz < high.l3FloorKHz);
     const auto automatic = gpuTiming(Balanced, true, true, false);

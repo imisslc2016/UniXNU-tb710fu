@@ -1,5 +1,7 @@
 # TB710FU Clean-Room Status
 
+See [CPU and GPU idle policy](docs/PERFORMANCE_IDLE.md) for the X4 dispatch, A750 wake path and per-domain EPSS arbitration tests.
+
 > Authoritative compact status (hard limit: <= 80 lines; enforced by `.githooks/pre-commit`).
 > `main` and `dev` are synced at the hardware-verified `d661a7b` baseline (`F6C3D9FA-8F8A-327F-8A48-F005B344B0E7`).
 

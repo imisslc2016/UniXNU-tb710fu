@@ -4,6 +4,9 @@ Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) port bringing native **mac
 
 > **Status**: [`STATUS.md`](STATUS.md) · **Build & Flash Skill (中文)**: [`docs/skills/tb710fu-build-flash/SKILL.md`](docs/skills/tb710fu-build-flash/SKILL.md) · **Sponsor**: [赞赏码](assets/sponsor/reward-qrcode.png) · [说明](docs/SPONSOR.md)
 
+See [CPU and GPU idle policy](docs/PERFORMANCE_IDLE.md) for the automatic
+mode, thermal limits and the read-only counters.
+
 ## Hardware Target
 
 | Component | Lenovo TB710FU Specification |

@@ -19,6 +19,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <sys/errno.h>
@@ -38,6 +39,10 @@ extern bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 extern uint64_t tb710fu_touch_last_mach(void);
 extern bool tb710fu_backlight_is_off(void);
 extern int tb710fu_a750_temp_deci_c(void);
+extern void tb710fu_a750_idle_counts(uint32_t *, uint32_t *, uint32_t *);
+extern void tb710fu_wifi_idle_counts(uint32_t *, uint32_t *, uint32_t *) __attribute__((weak_import));
+extern void tb710fu_ssc_idle_counts(uint32_t *, uint32_t *) __attribute__((weak_import));
+extern uint32_t tb710fu_cdc_dark_waits(void) __attribute__((weak_import));
 }
 
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void);
@@ -45,8 +50,10 @@ extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t);
 
 namespace {
 int gPowerMode = TbPower::Balanced;
+int gAutoShortTail = 0;
 uint64_t gInteractionStart = 0;
-struct sysctl_oid gPowerModeOid;
+uint64_t gPolicyChanged = 0;
+struct sysctl_oid gPowerModeOid, gAutoShortTailOid;
 uint32_t gSleeping = 0;
 int gSleepSavedDdr = -1;
 int gSleepSavedL3 = -1;
@@ -59,7 +66,19 @@ int powerModeControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req
     const int err = sysctl_handle_int(oid, &mode, 0, req);
     if (err || !req->newptr) return err;
     if (!TbPower::valid(mode)) return EINVAL;
-    __atomic_store_n(&gPowerMode, mode, __ATOMIC_RELAXED);
+    if (__atomic_exchange_n(&gPowerMode, mode, __ATOMIC_RELEASE) != mode)
+        tb710fu_governor_policy_changed();
+    return 0;
+}
+
+int autoShortTailControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int enabled = __atomic_load_n(&gAutoShortTail, __ATOMIC_RELAXED);
+    const int err = sysctl_handle_int(oid, &enabled, 0, req);
+    if (err || !req->newptr) return err;
+    if (enabled != 0 && enabled != 1) return EINVAL;
+    // Sampled by the governor. A switch must not wake a dark panel or
+    // manufacture an interaction, extend a vote or restart an expired one.
+    __atomic_store_n(&gAutoShortTail, enabled, __ATOMIC_RELAXED);
     return 0;
 }
 
@@ -74,6 +93,17 @@ void registerPowerMode() {
     oid.oid_descr = "SM8650 energy mode: 0 automatic, 1 low, 2 high";
     oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&oid);
+
+    auto &tail = gAutoShortTailOid;
+    tail.oid_parent = &sysctl__kern_children;
+    tail.oid_number = OID_AUTO;
+    tail.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    tail.oid_name = "tb710fu_auto_short_tail";
+    tail.oid_handler = autoShortTailControl;
+    tail.oid_fmt = "I";
+    tail.oid_descr = "Allow early CPU frame release in Automatic after a sparse GPU sample";
+    tail.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&tail);
 }
 
 int sleepCpuSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
@@ -234,11 +264,15 @@ uint32_t gPeerRise[kDomains]; // Cumulative additional CPU votes since boot.
 uint32_t gGovMeanMHz[kDomains];
 uint32_t gGovMeanBusy[kDomains];
 volatile uint32_t gFrameWindows = 0;
+uint32_t gLitQuietWaits = 0, gShortFrameTails = 0;
+uint32_t gDarkLongWaits = 0, gDarkShortWaits = 0;
 volatile uint32_t gCurBusyPm[kDomains];
 
-// Event-driven sched_perfcontrol (CLPC-lite) state — lock-free & interrupt-safe.
+// Scheduler callbacks never wait. Only EPSS writers for the same domain
+// serialize, and callbacks skip an update if a writer is already active.
 unsigned gPerfCtlEnabled = 1;
 unsigned gPerfCtlRegistered = 0;
+IOSimpleLock *gPerfVoteLock[kDomains] = {};
 uint32_t gPerfDomainReady[kDomains] = {};
 uint32_t gCurLevelIdx[kDomains] = {};
 uint32_t gPerfCapLevel[kDomains] = {};
@@ -249,11 +283,17 @@ uint32_t gPerfIdleKnee[kDomains] = {};
 uint32_t gScreenOffCached = 0;
 uint32_t gFramingCached = 0;
 uint64_t gWiActiveEnd = 0;
+uint32_t gLitQuietArmed = 0;
 uint64_t gWiMaxHoldAbs = 0;
-struct alignas(64) PerfCswCounter {
-    uint64_t value;
+uint64_t gQuietIdleAbs = 0;
+uint64_t gSustainedRunAbs = 0;
+struct alignas(64) PerfCpuState {
+    uint64_t switches, idleFiltered, quantumRises, initiatedRises;
+    // Only this CPU's scheduler callbacks access the current run.
+    uint64_t started, threadId;
+    bool evaluated;
 };
-PerfCswCounter gPerfCswCount[kCpus] = {};
+PerfCpuState gPerfCpu[kCpus] = {};
 uint64_t gPerfWiNotifyCount = 0;
 uint64_t gPerfWiCtlCount = 0;
 uint32_t gPerfFastUps[kDomains] = {};
@@ -299,9 +339,10 @@ int readTsensBankMaxDeciC(uintptr_t va, unsigned firstSensor, unsigned lastSenso
     return maxDeciC;
 }
 
-int readCpuTsensDeciC() {
+int readCpuTsensDeciC(bool *bothBanks = nullptr) {
     const int t0 = readTsensBankMaxDeciC(gCpuTsens0.va, 1u, 14u);
     const int t1 = readTsensBankMaxDeciC(gCpuTsens1.va, 1u, 5u);
+    if (bothBanks) *bothBanks = t0 > 0 && t1 > 0;
     const int cpuMax = (t0 > t1) ? t0 : t1;
     return (cpuMax > 0) ? cpuMax : tb710fu_a750_temp_deci_c();
 }
@@ -792,7 +833,65 @@ void setDomainLevel(unsigned d, unsigned at) {
     __atomic_store_n(&gCurLevelIdx[d], at, __ATOMIC_RELEASE);
 }
 
-void updateWiActiveEnd(uint64_t deadline) {
+// The published index must describe the whole hardware vote, not an intent
+// to write it. Otherwise a preempted fast path can overwrite a later cap on
+// one or more slots, with no change in the governor's view of the level.
+bool perfctlRaise(unsigned d, unsigned want) {
+    // A hot or capped domain often receives identical requests at every
+    // context switch. Avoid touching the lock in this steady state.
+    const unsigned limit = __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED);
+    if (want > limit) want = limit;
+    if (want <= __atomic_load_n(&gCurLevelIdx[d], __ATOMIC_RELAXED) ||
+        !IOSimpleLockTryLock(gPerfVoteLock[d])) return false;
+    const unsigned cap = __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED);
+    if (want > cap) want = cap;
+    const bool raise = !__atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED) &&
+                       want < gLevels[d].count &&
+                       want > __atomic_load_n(&gCurLevelIdx[d], __ATOMIC_RELAXED);
+    if (raise) {
+        setDomainLevel(d, want);
+        __atomic_fetch_add(&gPerfFastUps[d], 1u, __ATOMIC_RELAXED);
+    }
+    IOSimpleLockUnlock(gPerfVoteLock[d]);
+    return raise;
+}
+
+// The governor holds gLock. Take the domain lock only for the final
+// arbitration and writes. No RPMh, sensor or sleep operations under it.
+bool commitDomainVote(unsigned d, unsigned want, unsigned capIdx,
+                      unsigned downHold, bool gradual, unsigned peerFloor,
+                      unsigned &cur, unsigned &down) {
+    const Levels &l = gLevels[d];
+    IOSimpleLock *lock = gPerfVoteLock[d];
+    IOInterruptState state{};
+    if (lock) state = IOSimpleLockLockDisableInterrupt(lock);
+    __atomic_store_n(&gPerfCapLevel[d], capIdx, __ATOMIC_RELAXED);
+    const unsigned fastIdx = __atomic_load_n(&gCurLevelIdx[d], __ATOMIC_RELAXED);
+    if (fastIdx > cur && fastIdx < l.count) {
+        cur = fastIdx;
+        down = 0;
+    }
+    if (want > capIdx) want = capIdx;
+    if (want >= cur) {
+        cur = want;
+        down = 0;
+    } else if (cur > capIdx || ++down >= downHold) {
+        // Smooth frame downshifts, but never delay a tighter cap.
+        cur = cur <= capIdx && gradual && cur > want + 2u ? cur - 2u : want;
+        down = 0;
+    }
+    unsigned vote = cur;
+    while (vote < capIdx && l.khz[vote] < peerFloor) ++vote;
+    const bool changed = __atomic_load_n(&gDomain[d].voted, __ATOMIC_RELAXED) != l.index[vote];
+    if (changed) {
+        if (vote > cur) __atomic_fetch_add(&gPeerRise[d], 1u, __ATOMIC_RELAXED);
+        setDomainLevel(d, vote);
+    }
+    if (lock) IOSimpleLockUnlockEnableInterrupt(lock, state);
+    return changed;
+}
+
+void updateWiActiveEnd(uint64_t deadline, bool starting) {
     const uint64_t now = mach_absolute_time();
     if (deadline <= now) return;
     const uint64_t maxEnd = now + gWiMaxHoldAbs;
@@ -804,29 +903,40 @@ void updateWiActiveEnd(uint64_t deadline) {
             break;
         }
     }
+    // An ordinary work_interval_notify reports completed work. Retain
+    // its deadline hint, but only interrupt an extended wait on a real
+    // START or UPDATE, even if an earlier hint had a later deadline.
+    if (starting && __atomic_load_n(&gLitQuietArmed, __ATOMIC_ACQUIRE) &&
+        __atomic_exchange_n(&gLitQuietArmed, 0u, __ATOMIC_ACQ_REL))
+        tb710fu_governor_policy_changed();
 }
 
 void perfctlWorkIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t wi) {
     __atomic_fetch_add(&gPerfWiNotifyCount, 1ull, __ATOMIC_RELAXED);
     if (!wi) return;
-    updateWiActiveEnd(wi->deadline);
+    updateWiActiveEnd(wi->deadline, false);
 }
 
 void perfctlWorkIntervalCtl(perfcontrol_state_t, perfcontrol_work_interval_instance_t inst) {
     __atomic_fetch_add(&gPerfWiCtlCount, 1ull, __ATOMIC_RELAXED);
     if (!inst) return;
     if (inst->ctl == WORK_INTERVAL_START || inst->ctl == WORK_INTERVAL_UPDATE) {
-        updateWiActiveEnd(inst->deadline);
+        updateWiActiveEnd(inst->deadline, true);
     }
 }
 
-void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t,
-                struct perfcontrol_thread_data *,
+void perfctlCsw(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp, uint32_t,
+                struct perfcontrol_thread_data *offcore,
                 struct perfcontrol_thread_data *oncore,
                 struct perfcontrol_cpu_counters *,
                 uint64_t *) {
     if (cpu_id >= kCpus || !oncore) return;
-    __atomic_fetch_add(&gPerfCswCount[cpu_id].value, 1ull, __ATOMIC_RELAXED);
+    PerfCpuState &cpu = gPerfCpu[cpu_id];
+    __atomic_fetch_add(&cpu.switches, 1ull, __ATOMIC_RELAXED);
+    const uint64_t previous = cpu.threadId, started = cpu.started;
+    cpu.threadId = oncore->thread_id;
+    cpu.started = timestamp;
+    cpu.evaluated = false;
     if (__atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED)) return;
     // Ineligible classes cannot raise a vote. Avoid touching governor cache
     // lines (including the domain acquire) on those context switches.
@@ -840,9 +950,35 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
 
     const uint64_t wiEnd = __atomic_load_n(&gWiActiveEnd, __ATOMIC_RELAXED);
     const bool wiActive = (wiEnd != 0u && timestamp < wiEnd);
-    const bool active = wiActive ||
-                        __atomic_load_n(&gFramingCached, __ATOMIC_RELAXED) != 0u ||
-                        __atomic_load_n(&gCurBusyPm[d], __ATOMIC_RELAXED) >= 250u;
+    const bool frame = wiActive || __atomic_load_n(&gFramingCached, __ATOMIC_RELAXED) != 0u;
+    const unsigned busy = frame ? 0u : __atomic_load_n(&gCurBusyPm[d], __ATOMIC_RELAXED);
+    const bool active = frame || busy >= TbPower::cpuQuietPm;
+    // On the single X4, isolated UI timers can repeatedly reinstate the
+    // idle knee despite a nearly idle domain. Require a real idle interval
+    // on this CPU. Keep handoffs, recent input, queued work and RT boosts.
+    if (d == 2u && !active && busy < TbPower::cpuIdlePm &&
+        (cls == PERFCONTROL_CLASS_UI || cls == PERFCONTROL_CLASS_USER_INITIATED) &&
+        event == CONTEXT_SWITCH && offcore && offcore->perfctl_class == PERFCONTROL_CLASS_IDLE &&
+        previous && previous == offcore->thread_id && started && timestamp >= started &&
+        timestamp - started >= gQuietIdleAbs &&
+        oncore->scheduling_latency_at_same_basepri < gQuietIdleAbs / 2u) {
+        const uint64_t last = __atomic_load_n(&gInteractionStart, __ATOMIC_ACQUIRE);
+        if (!last || (timestamp >= last && timestamp - last >= gWiMaxHoldAbs)) {
+            const int mode = __atomic_load_n(&gPowerMode, __ATOMIC_RELAXED);
+            if (mode == TbPower::Balanced && cls == PERFCONTROL_CLASS_USER_INITIATED) {
+                // Short foreground jobs can finish before the first governor
+                // sample or quantum. Restore the ordinary 35% LUT knee once.
+                const unsigned knee = __atomic_load_n(&gPerfIdleKnee[d], __ATOMIC_RELAXED);
+                if (perfctlRaise(d, knee))
+                    __atomic_fetch_add(&cpu.initiatedRises, 1ull, __ATOMIC_RELAXED);
+                return;
+            }
+            if (mode != TbPower::Performance) {
+                __atomic_fetch_add(&cpu.idleFiltered, 1ull, __ATOMIC_RELAXED);
+                return;
+            }
+        }
+    }
     uint32_t want = 0;
     if (ui) {
         if (wiActive) {
@@ -859,39 +995,42 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
         want = __atomic_load_n(&gPerfInLevel[d], __ATOMIC_RELAXED);
     }
 
-    const uint32_t cap = __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED);
-    if (want > cap) want = cap;
-    const Levels &l = gLevels[d];
-    if (want >= l.count) return;
+    perfctlRaise(d, want);
+}
 
-    uint32_t curAt = __atomic_load_n(&gCurLevelIdx[d], __ATOMIC_RELAXED);
-    while (want > curAt) {
-        if (__atomic_compare_exchange_n(&gCurLevelIdx[d], &curAt, want, true,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            Window &w = gDomain[d];
-            const uint32_t level = l.index[want];
-            wr32Relaxed(w.va, kRegPerfState, level);
-            if (w.dcvsCtrl & 1) {
-                for (unsigned c = 1; c < kDomainHwSlots[d]; ++c) {
-                    wr32Relaxed(w.va, kRegPerfState + c * 4, level);
-                }
-            }
-            __atomic_store_n(&w.voted, static_cast<int>(level), __ATOMIC_RELAXED);
-            __atomic_store_n(&w.votedKHz, l.khz[want], __ATOMIC_RELAXED);
-            __atomic_fetch_add(&gPerfFastUps[d], 1u, __ATOMIC_RELAXED);
-            break;
-        }
-    }
+// A foreground thread can consume its first quantum without a second
+// context switch. Try one rise for that run while the periodic governor
+// is catching up. Do not request another timer or restart the run.
+void perfctlStateUpdate(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp,
+                        uint32_t, struct perfcontrol_thread_data *thread, uint64_t *) {
+    if (event != QUANTUM_EXPIRY || cpu_id >= kCpus || !thread ||
+        __atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED)) return;
+    const perfcontrol_class_t cls = thread->perfctl_class;
+    if (cls != PERFCONTROL_CLASS_UI && cls != PERFCONTROL_CLASS_USER_INITIATED) return;
+    PerfCpuState &cpu = gPerfCpu[cpu_id];
+    if (cpu.evaluated || !cpu.threadId || cpu.threadId != thread->thread_id ||
+        !cpu.started || timestamp < cpu.started || timestamp - cpu.started < gSustainedRunAbs ||
+        __atomic_load_n(&gPowerMode, __ATOMIC_RELAXED) == TbPower::Saver) return;
+    const unsigned d = gCpuDomain[cpu_id];
+    if (d >= kDomains || !__atomic_load_n(&gPerfDomainReady[d], __ATOMIC_ACQUIRE)) return;
+    cpu.evaluated = true;
+    const unsigned want = __atomic_load_n(cls == PERFCONTROL_CLASS_UI ? &gPerfUiLevel[d]
+                                                                      : &gPerfInLevel[d], __ATOMIC_RELAXED);
+    if (perfctlRaise(d, want)) __atomic_fetch_add(&cpu.quantumRises, 1ull, __ATOMIC_RELAXED);
 }
 
 void registerPerfControl() {
     PE_parse_boot_argn("tb710fu-perfctl", &gPerfCtlEnabled, sizeof(gPerfCtlEnabled));
     if (!gPerfCtlEnabled) return;
+    for (unsigned d = 0; d < kDomains; ++d) gPerfVoteLock[d] = IOSimpleLockAlloc();
     nanoseconds_to_absolutetime(33000000ull, &gWiMaxHoldAbs);
+    nanoseconds_to_absolutetime(2000000ull, &gQuietIdleAbs);
+    nanoseconds_to_absolutetime(8000000ull, &gSustainedRunAbs);
     static struct sched_perfcontrol_callbacks cbs = {};
     cbs.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_8;
     cbs.work_interval_notify = perfctlWorkIntervalNotify;
     cbs.csw = perfctlCsw;
+    cbs.state_update = perfctlStateUpdate;
     cbs.work_interval_ctl = perfctlWorkIntervalCtl;
     sched_perfcontrol_register_callbacks(&cbs, 0);
     __atomic_store_n(&gPerfCtlRegistered, 1u, __ATOMIC_RELEASE);
@@ -980,6 +1119,51 @@ int perfStatusControl(struct sysctl_oid *, void *, int, struct sysctl_req *req) 
     return SYSCTL_OUT(req, text, static_cast<size_t>(len) + 1u);
 }
 
+struct DispatchTotals {
+    uint64_t switches, filtered, quantum, initiated;
+};
+
+DispatchTotals dispatchTotals() {
+    DispatchTotals total{};
+    for (const auto &cpu : gPerfCpu) {
+        total.switches += __atomic_load_n(&cpu.switches, __ATOMIC_RELAXED);
+        total.filtered += __atomic_load_n(&cpu.idleFiltered, __ATOMIC_RELAXED);
+        total.quantum += __atomic_load_n(&cpu.quantumRises, __ATOMIC_RELAXED);
+        total.initiated += __atomic_load_n(&cpu.initiatedRises, __ATOMIC_RELAXED);
+    }
+    return total;
+}
+
+// A serial cable changes the power source. Expose the same counters to
+// unplugged endpoint reads without disturbing the v1 performance snapshot.
+// These are independently sampled cumulative decisions, not wake counts.
+struct sysctl_oid gIdleStatusOid;
+int idleStatusControl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (req->newptr) return EPERM;
+    if (!tb710fu_wifi_idle_counts || !tb710fu_ssc_idle_counts) return ENOTSUP;
+    uint32_t light, display, gpuDark, burst, quiet, wifiDark, stable, retry;
+    tb710fu_a750_idle_counts(&light, &display, &gpuDark);
+    tb710fu_wifi_idle_counts(&burst, &quiet, &wifiDark);
+    tb710fu_ssc_idle_counts(&stable, &retry);
+    const auto total = dispatchTotals();
+    char text[512];
+    const int n = snprintf(text, sizeof text,
+        "v=1 csw=%llu idle_filtered=%llu quantum_up=%llu initiated_rises=%llu "
+        "lit_quiet_waits=%u short_frame_tails=%u cpu_dark_long=%u cpu_dark_short=%u "
+        "sparse_samples=%u display_rises=%u gpu_dark=%u burst_waits=%u quiet_waits=%u "
+        "wifi_dark=%u ssc_dark_long=%u ssc_dark_retry=%u cdc_dark_waits=%lld",
+        static_cast<unsigned long long>(total.switches), static_cast<unsigned long long>(total.filtered),
+        static_cast<unsigned long long>(total.quantum), static_cast<unsigned long long>(total.initiated),
+        __atomic_load_n(&gLitQuietWaits, __ATOMIC_RELAXED),
+        __atomic_load_n(&gShortFrameTails, __ATOMIC_RELAXED),
+        __atomic_load_n(&gDarkLongWaits, __ATOMIC_RELAXED),
+        __atomic_load_n(&gDarkShortWaits, __ATOMIC_RELAXED),
+        light, display, gpuDark, burst, quiet, wifiDark, stable, retry,
+        tb710fu_cdc_dark_waits ? static_cast<long long>(tb710fu_cdc_dark_waits()) : -1LL);
+    if (n < 0 || static_cast<size_t>(n) >= sizeof text) return EOVERFLOW;
+    return SYSCTL_OUT(req, text, static_cast<size_t>(n) + 1u);
+}
+
 void registerPerfStatus() {
     auto &oid = gPerfStatusOid;
     oid.oid_parent = &sysctl__kern_children;
@@ -991,6 +1175,16 @@ void registerPerfStatus() {
     oid.oid_descr = "SM8650 cached EPSS and GPU votes (MHz), busy (%) and governor input (deci-C)";
     oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&oid);
+    auto &idle = gIdleStatusOid;
+    idle.oid_parent = &sysctl__kern_children;
+    idle.oid_number = OID_AUTO;
+    idle.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    idle.oid_name = "tb710fu_idle_stats";
+    idle.oid_handler = idleStatusControl;
+    idle.oid_fmt = "A";
+    idle.oid_descr = "TB710FU cumulative scheduler, GPU, network and sensor policy counters";
+    idle.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&idle);
 }
 
 void governorThread(void *, wait_result_t) {
@@ -1022,6 +1216,9 @@ void governorThread(void *, wait_result_t) {
     unsigned downL3 = 0;
 
     uint64_t frameAbs = 0, frameEnd = 0, interactionAbs = 0, highFpsEnd = 0;
+    uint64_t singleSince = 0, minFrameTail = 0, maxSparseAge = 0;
+    nanoseconds_to_absolutetime(32000000ull, &maxSparseAge);
+    TbPower::CpuQuiet litQuiet = {};
     int mode = -1;
     TbPower::SubmitWindow submitWindow = {};
     TbPower::FrameStartup startup = {};
@@ -1054,29 +1251,45 @@ void governorThread(void *, wait_result_t) {
                 advertised = true;
             }
         }
+        const bool darkPanel = tb710fu_backlight_is_off();
+        const int waitMode = tb710fu_power_mode();
+        const unsigned waitMs = litQuiet.waitMs(waitMode, darkPanel, deepIdle, fastPoll);
+        if (darkPanel)
+            __atomic_fetch_add(deepIdle ? &gDarkLongWaits : &gDarkShortWaits, 1u, __ATOMIC_RELAXED);
+        if (!darkPanel && waitMs > TbPower::policies[waitMode].idleCpuMs) {
+            // Order registration before a final deadline check. A concurrent
+            // notification after it is covered by governor_wait's recheck.
+            __atomic_exchange_n(&gLitQuietArmed, 1u, __ATOMIC_ACQ_REL);
+            if (__atomic_load_n(&gWiActiveEnd, __ATOMIC_ACQUIRE) <= lastT) {
+                __atomic_fetch_add(&gLitQuietWaits, 1u, __ATOMIC_RELAXED);
+                tb710fu_governor_wait(waitMs, lastT);
+            }
+            __atomic_store_n(&gLitQuietArmed, 0u, __ATOMIC_RELEASE);
+        } else {
+            tb710fu_governor_wait(waitMs, lastT);
+        }
+        const uint64_t t = mach_absolute_time();
+        const bool screenOff = tb710fu_backlight_is_off();
+        __atomic_store_n(&gScreenOffCached, screenOff ? 1u : 0u, __ATOMIC_RELAXED);
+        const uint64_t dt = t - lastT;
+        lastT = t;
+        if (!dt) continue;
+
+        // Use the policy at the *end* of the wait for all CPU, L3 and DDR
+        // decisions, including a switch to Low Power during a dark interval.
         const int requested = tb710fu_power_mode();
         const auto &policy = TbPower::policies[requested];
         if (mode != requested) {
             mode = requested;
             nanoseconds_to_absolutetime(policy.interactionMs * 1000000ull, &interactionAbs);
-            highFpsEnd = frameEnd = 0;
+            // Optional in Automatic. Low Power can release earlier.
+            nanoseconds_to_absolutetime(mode == TbPower::Saver ? 64000000ull : 120000000ull,
+                                        &minFrameTail);
+            highFpsEnd = frameEnd = singleSince = 0;
             submitWindow.reset();
+            litQuiet = {};
         }
-        // Sample inside a 144 Hz frame during interaction. When the panel is dark,
-        // step down to 250 ms (or 1000 ms in deep idle) so noisy background daemons
-        // cannot keep the governor waking at 60-125 Hz.
-        const bool darkPanel = tb710fu_backlight_is_off();
-        const unsigned waitMs = darkPanel
-                                    ? (deepIdle ? 1000u : 250u)
-                                    : (fastPoll ? 6u : policy.idleCpuMs);
-        tb710fu_governor_wait(waitMs, lastT);
-        const bool screenOff = tb710fu_backlight_is_off();
         const bool sleeping = __atomic_load_n(&gSleeping, __ATOMIC_ACQUIRE) != 0u;
-        __atomic_store_n(&gScreenOffCached, screenOff ? 1u : 0u, __ATOMIC_RELAXED);
-        const uint64_t t = mach_absolute_time();
-        const uint64_t dt = t - lastT;
-        lastT = t;
-        if (!dt) continue;
 
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(dt, &ns);
@@ -1091,20 +1304,33 @@ void governorThread(void *, wait_result_t) {
         // Background GPU jobs still count toward load. They should not
         // request a display FPS floor while the physical LEDs are off.
         if (screenOff) {
-            highFpsEnd = frameEnd = 0;
+            highFpsEnd = frameEnd = singleSince = 0;
             submitWindow.reset();
         }
+        bool retiredSingle = false;
+        bool fencesIdle = false;
         if (frameAbs) {
             uint32_t now = 0, retNow = 0, delta = 0;
             if (native_adreno_fences(&now, &retNow)) {
+                fencesIdle = now == retNow;
                 if (!screenOff) delta = now - submits;
                 submits = now;
                 if (delta != 0u) {
                     const uint64_t hold = mode == TbPower::Saver && frameAbs > interactionAbs
                                               ? interactionAbs : frameAbs;
                     frameEnd = t + hold;
+                    singleSince = delta == 1u ? t : 0;
                 }
             }
+            // One submission per poll can still belong to a burst. Default
+            // to the configured hold in Automatic. Re-enabling early release
+            // only arms it on a new submit, even across a missed snapshot.
+            if (singleSince && (t >= frameEnd || mode == TbPower::Performance ||
+                                (mode == TbPower::Balanced &&
+                                 !__atomic_load_n(&gAutoShortTail, __ATOMIC_RELAXED))))
+                singleSince = 0;
+            retiredSingle = singleSince && fencesIdle && t >= singleSince &&
+                            t - singleSince >= minFrameTail;
             if (submitWindow.update(ns, delta)) {
                 // Two quick submissions or four within 250 ms (continuous UI drag,
                 // mouse/trackpad movement, scrolling, video, or 3D): hold SM8650 low-voltage
@@ -1120,13 +1346,23 @@ void governorThread(void *, wait_result_t) {
         const uint64_t wiEndNow = __atomic_load_n(&gWiActiveEnd, __ATOMIC_ACQUIRE);
         const bool wiFraming = !screenOff && (wiEndNow != 0u && t < wiEndNow);
         const bool highFps = interacting || warming;
+        if (retiredSingle && !highFps && !wiFraming &&
+            tb710fu_dcvs_sample()->sparseAfter(singleSince, t, maxSparseAge)) {
+            frameEnd = 0;
+            singleSince = 0;
+            __atomic_fetch_add(&gShortFrameTails, 1u, __ATOMIC_RELAXED);
+        }
         const bool framing = (t < frameEnd) || highFps || wiFraming;
         __atomic_store_n(&gFramingCached, framing ? 1u : 0u, __ATOMIC_RELAXED);
         if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
 
         uint64_t busy[kDomains] = {};
+        bool idleMonotonic = true;
         for (unsigned c = 0; c < kCpus; ++c) {
             const uint64_t idle = tb710fu_cpu_idle_mach(static_cast<int>(c));
+            // A racing cross-CPU snapshot may move backwards. Keep the
+            // existing utilization fallback but restart quiet qualification.
+            if (idle < lastIdle[c]) idleMonotonic = false;
             const uint64_t di = idle - lastIdle[c];
             lastIdle[c] = idle;
             const uint64_t b = di >= dt ? 0 : (dt - di) * 1000 / dt;
@@ -1138,7 +1374,8 @@ void governorThread(void *, wait_result_t) {
         uint64_t maxPBusy = 0;
         const bool peerReady = peerEnabled && load.peerReady() && !highFps && !screenOff &&
                                mode != TbPower::Saver && tb710fu_a750_cpu_peer_ready(t, peerMaxAge);
-        const int cpuTemp = readCpuTsensDeciC();
+        bool validBanks = false;
+        const int cpuTemp = readCpuTsensDeciC(&validBanks);
         const int gpuTemp = tb710fu_a750_temp_deci_c();
         const auto &thermalPol = TbPower::thermalPolicy(mode);
         // Mode- and workload-aware SM8650 smooth linear thermal envelope:
@@ -1175,30 +1412,23 @@ void governorThread(void *, wait_result_t) {
                 if (!l.count) continue;
                 cur[d] = l.count - 1;
                 setDomainLevel(d, cur[d]);
-                ready[d] = true;
-                __atomic_store_n(&gPerfCapLevel[d], l.count - 1, __ATOMIC_RELAXED);
                 __atomic_store_n(&gPerfWiLevel[d], (l.count - 1) * 85u / 100u, __ATOMIC_RELAXED);
                 __atomic_store_n(&gPerfUiLevel[d], (l.count - 1) * 75u / 100u, __ATOMIC_RELAXED);
                 __atomic_store_n(&gPerfInLevel[d], (l.count - 1) * 75u / 100u, __ATOMIC_RELAXED);
                 __atomic_store_n(&gPerfIdleKnee[d], (l.count - 1) * 35u / 100u, __ATOMIC_RELAXED);
-                __atomic_store_n(&gPerfDomainReady[d], 1u, __ATOMIC_RELEASE);
                 newlyReady |= deferred & (1u << d);
-            }
-            const uint32_t fastIdx = __atomic_load_n(&gCurLevelIdx[d], __ATOMIC_ACQUIRE);
-            if (fastIdx > cur[d] && fastIdx < l.count) {
-                cur[d] = fastIdx;
-                down[d] = 0;
             }
             if (d > 0 && busy[d] > maxPBusy) maxPBusy = busy[d];
 
             // Attribute the elapsed interval to the vote in effect before this update.
-            mhzNs[d] += static_cast<uint64_t>(w.votedKHz / 1000u) * ns;
+            const uint32_t votedKHz = __atomic_load_n(&w.votedKHz, __ATOMIC_RELAXED);
+            mhzNs[d] += static_cast<uint64_t>(votedKHz / 1000u) * ns;
             busyNs[d] += busy[d] * ns;
             unsigned want = l.count - 1;
             const uint64_t topBusy = (mode == TbPower::Performance && highFps) ? 580u : (highFps ? 650u : TbPower::cpuTopPm);
             if (busy[d] < topBusy) {
                 const uint64_t utilMul = highFps ? 145u : 135u;
-                const uint64_t need = static_cast<uint64_t>(w.votedKHz) * busy[d] * utilMul / 100000;
+                const uint64_t need = static_cast<uint64_t>(votedKHz) * busy[d] * utilMul / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
@@ -1240,35 +1470,13 @@ void governorThread(void *, wait_result_t) {
             if (screenOff && cap > kScreenOffCapKHz[d]) cap = kScreenOffCapKHz[d];
             unsigned capIdx = l.count - 1;
             while (capIdx > 0 && l.khz[capIdx] > cap) --capIdx;
-            __atomic_store_n(&gPerfCapLevel[d], capIdx, __ATOMIC_RELAXED);
-            // buildLevels sorts by frequency. Reuse the cap index already
-            // published to the scheduler instead of walking the same rows.
-            if (want > capIdx) want = capIdx;
-            if (want > cur[d]) {
-                cur[d] = want;
-                down[d] = 0;
-            } else if (want < cur[d]) {
-                const bool overCap = l.khz[cur[d]] > cap;
-                const unsigned effDownHold = TbPower::cpuDownHold(mode, screenOff, fastPoll, d1Idle);
-                if (overCap || ++down[d] >= effDownHold) {
-                    // During active framing, step down gradually to avoid sawtooth frame jitter.
-                    const unsigned next = (!overCap && !d1Idle && framing && cur[d] > want + 2u) ? (cur[d] - 2u) : want;
-                    cur[d] = next;
-                    down[d] = 0;
-                }
-            } else {
-                down[d] = 0;
-            }
-            // Keep this single-sample vote out of the normal downshift hold.
-            // The hot peer already selects fast polling; no extra wakeups.
-            unsigned vote = cur[d];
-            if (!d1Idle) {
-                while (vote + 1 < l.count && l.khz[vote] < peerFloor && l.khz[vote + 1] <= cap) ++vote;
-            }
-            if (w.voted != l.index[vote]) {
-                if (vote > cur[d]) __atomic_fetch_add(&gPeerRise[d], 1u, __ATOMIC_RELAXED);
-                setDomainLevel(d, vote);
-                ++changes[d];
+            const unsigned hold = TbPower::cpuDownHold(mode, screenOff, fastPoll, d1Idle);
+            if (commitDomainVote(d, want, capIdx, hold, framing && !d1Idle,
+                                 d1Idle ? 0u : peerFloor, cur[d], down[d])) ++changes[d];
+            if (!ready[d]) {
+                ready[d] = true;
+                // On allocation failure retain the periodic governor alone.
+                if (gPerfVoteLock[d]) __atomic_store_n(&gPerfDomainReady[d], 1u, __ATOMIC_RELEASE);
             }
         }
         // Keep the two-sample cross-domain L3/DDR trigger independent of
@@ -1291,6 +1499,21 @@ void governorThread(void *, wait_result_t) {
         deepIdle = deepIdleTicks >= kDeepIdleTicks;
 
         fastPoll = !screenOff && (highFps || framing || maxPBusy >= 350);
+        // Never qualify from a GPU fallback, an uninitialized domain, a
+        // pending downshift or active bandwidth demand. Keep sampling quickly
+        // well below the point where the thermal taper would start.
+        bool settled = !sleeping && !screenOff && !darkPanel && mode != TbPower::Performance && fencesIdle &&
+                       allDomainsQuiet && idleMonotonic && validBanks && cpuTemp < effWarmTemp - 120 &&
+                       gBwmonLlcc.ready && gBwmonDdr.ready &&
+                       llccBwMbps < 400u && ddrBwMbps < 400u && !downL3 && !downDdr;
+        for (unsigned d = 0; settled && d < kDomains; ++d)
+            settled = ready[d] && !down[d];
+        if (settled) {
+            unsigned mhz, pct, dc;
+            settled = tb710fu_a750_cpu_peer_ready(t, peerMaxAge) &&
+                      tb710fu_dcvs_sample()->read(t, peerMaxAge, mhz, pct, dc) &&
+                      pct < 3u && dc < static_cast<unsigned>(thermalPol.gpuSoftTemp - 30);
+        }
 
         if (gL3.va && (l3Ready || (rd32(gL3.va, kRegEnable) & 1))) {
             if (!l3Ready) {
@@ -1454,12 +1677,14 @@ void governorThread(void *, wait_result_t) {
                 }
             }
         }
+        // Include downshifts opened by this very sample.
+        litQuiet.observe(ns, settled && !downL3 && !downDdr);
     }
 }
 }  // namespace
 
 extern "C" int tb710fu_power_mode(void) {
-    return __atomic_load_n(&gPowerMode, __ATOMIC_RELAXED);
+    return __atomic_load_n(&gPowerMode, __ATOMIC_ACQUIRE);
 }
 
 extern "C" void tb710fu_cpu_sleep_prepare(void) {
@@ -1508,11 +1733,27 @@ extern "C" void tb710fu_cpu_sleep_resume(void) {
 
 // The touch and display workloops only signal the governor threads. Never
 // run clock, memory or GPU votes on those latency-sensitive paths.
+static void signalGovernor(uint64_t &stamp, uint64_t now) {
+    uint64_t old = __atomic_load_n(&stamp, __ATOMIC_RELAXED);
+    // Two publishers can cross while the worker is not yet enqueued.
+    // Preserve the newest timestamp for the recheck after registration.
+    while (now > old) {
+        if (__atomic_compare_exchange_n(&stamp, &old, now, false,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            thread_wakeup(event_t(&gInteractionStart));
+            break;
+        }
+    }
+}
+
 extern "C" void tb710fu_interaction_started(uint64_t now) {
-    uint64_t old = __atomic_load_n(&gInteractionStart, __ATOMIC_RELAXED);
-    if (now > old && __atomic_compare_exchange_n(&gInteractionStart, &old, now, false,
-                                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-        thread_wakeup(event_t(&gInteractionStart));
+    signalGovernor(gInteractionStart, now);
+}
+
+// Re-evaluate idle waits without granting the interaction floor. A panel
+// that goes dark between samples must not inherit a full dark timeout.
+extern "C" void tb710fu_governor_policy_changed(void) {
+    signalGovernor(gPolicyChanged, mach_absolute_time());
 }
 
 extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t lastSample) {
@@ -1523,7 +1764,8 @@ extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t lastSample) {
         return;
     }
     if (assert_wait_timeout(event_t(&gInteractionStart), THREAD_UNINT, ms, NSEC_PER_MSEC) == THREAD_WAITING) {
-        if (__atomic_load_n(&gInteractionStart, __ATOMIC_ACQUIRE) > lastSample)
+        if (__atomic_load_n(&gInteractionStart, __ATOMIC_ACQUIRE) > lastSample ||
+            __atomic_load_n(&gPolicyChanged, __ATOMIC_ACQUIRE) > lastSample)
             clear_wait(current_thread(), THREAD_AWAKENED);
         else
             (void)thread_block(THREAD_CONTINUE_NULL);
@@ -1622,10 +1864,10 @@ extern "C" void tb710fu_cpufreq_report(void) {
     printf("TB710FU cpufreq: mode=%u stage=%u frame=%ums/%u%% tcap=%u(%u%%) cpuT=%d.%dC d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) d3=%uMHz(%u%%) L3=%uMHz ddr=%u(lvl=%u ok=%u fail=%u) dom=%u,%u,%u,%u,%u,%u peer_rise=%u/%u/%u\n",
            gMode, gStage, gFrameMs, gFramePct, tcap, taperPm / 10u,
            cpuTemp / 10, (cpuTemp >= 0 ? cpuTemp : -cpuTemp) % 10,
-           gDomain[0].votedKHz / 1000u, __atomic_load_n(&gCurBusyPm[0], __ATOMIC_RELAXED) / 10u,
-           gDomain[1].votedKHz / 1000u, __atomic_load_n(&gCurBusyPm[1], __ATOMIC_RELAXED) / 10u,
-           gDomain[2].votedKHz / 1000u, __atomic_load_n(&gCurBusyPm[2], __ATOMIC_RELAXED) / 10u,
-           gDomain[3].votedKHz / 1000u, __atomic_load_n(&gCurBusyPm[3], __ATOMIC_RELAXED) / 10u,
+           __atomic_load_n(&gDomain[0].votedKHz, __ATOMIC_RELAXED) / 1000u, __atomic_load_n(&gCurBusyPm[0], __ATOMIC_RELAXED) / 10u,
+           __atomic_load_n(&gDomain[1].votedKHz, __ATOMIC_RELAXED) / 1000u, __atomic_load_n(&gCurBusyPm[1], __ATOMIC_RELAXED) / 10u,
+           __atomic_load_n(&gDomain[2].votedKHz, __ATOMIC_RELAXED) / 1000u, __atomic_load_n(&gCurBusyPm[2], __ATOMIC_RELAXED) / 10u,
+           __atomic_load_n(&gDomain[3].votedKHz, __ATOMIC_RELAXED) / 1000u, __atomic_load_n(&gCurBusyPm[3], __ATOMIC_RELAXED) / 10u,
            gL3.votedKHz / 1000u,
            gDdr.ready ? 1u : 0u, gDdr.curLevel, gDdr.votesOk, gDdr.votesFail,
            gCpuDomain[0], gCpuDomain[1], gCpuDomain[2],
@@ -1651,8 +1893,9 @@ extern "C" void tb710fu_cpufreq_report(void) {
                 dcvsReg[d] = rd32(w.va, kRegDcvsCtrl);
                 perfReg[d] = rd32(w.va, kRegPerfState);
                 limReg[d] = rd32(w.va, 0x28u);
-                if (w.votedKHz && w.voted >= 0 && static_cast<unsigned>(w.voted) < w.rawRows) {
-                    targetMv[d] = rd32(w.va, kRegVoltLut + 4u * static_cast<unsigned>(w.voted)) & 0xfffu;
+                const int row = __atomic_load_n(&w.voted, __ATOMIC_RELAXED);
+                if (row >= 0 && static_cast<unsigned>(row) < w.rawRows) {
+                    targetMv[d] = rd32(w.va, kRegVoltLut + 4u * static_cast<unsigned>(row)) & 0xfffu;
                 }
             }
         }
@@ -1674,18 +1917,22 @@ extern "C" void tb710fu_cpufreq_report(void) {
     printf("TB710FU cpufreq: llcc_cpuss stage=%u v=%08x b=%u cfg=%08x ways=%08x before=%08x after=%08x\n",
            gLlccCpuss.stage, gLlccCpuss.version, gLlccCpuss.banks,
            gLlccCpuss.config, gLlccCpuss.ways, gLlccCpuss.before, gLlccCpuss.after);
-    uint64_t cswCount = 0;
-    for (unsigned cpu = 0; cpu < kCpus; ++cpu)
-        cswCount += __atomic_load_n(&gPerfCswCount[cpu].value, __ATOMIC_RELAXED);
-    printf("TB710FU cpufreq: perfctl=%u csw=%llu wi_notify=%llu wi_ctl=%llu fast_up=%u/%u/%u/%u\n",
+    const auto totals = dispatchTotals();
+    printf("TB710FU cpufreq: perfctl=%u csw=%llu wi_notify=%llu wi_ctl=%llu fast_up=%u/%u/%u/%u idle_filtered=%llu quantum_up=%llu\n",
            __atomic_load_n(&gPerfCtlRegistered, __ATOMIC_RELAXED),
-           static_cast<unsigned long long>(cswCount),
+           static_cast<unsigned long long>(totals.switches),
            static_cast<unsigned long long>(__atomic_load_n(&gPerfWiNotifyCount, __ATOMIC_RELAXED)),
            static_cast<unsigned long long>(__atomic_load_n(&gPerfWiCtlCount, __ATOMIC_RELAXED)),
            __atomic_load_n(&gPerfFastUps[0], __ATOMIC_RELAXED),
            __atomic_load_n(&gPerfFastUps[1], __ATOMIC_RELAXED),
            __atomic_load_n(&gPerfFastUps[2], __ATOMIC_RELAXED),
-           __atomic_load_n(&gPerfFastUps[3], __ATOMIC_RELAXED));
+           __atomic_load_n(&gPerfFastUps[3], __ATOMIC_RELAXED),
+           static_cast<unsigned long long>(totals.filtered),
+           static_cast<unsigned long long>(totals.quantum));
+    printf("TB710FU cpufreq: lit_quiet_waits=%u short_frame_tails=%u initiated_rises=%llu\n",
+           __atomic_load_n(&gLitQuietWaits, __ATOMIC_RELAXED),
+           __atomic_load_n(&gShortFrameTails, __ATOMIC_RELAXED),
+           static_cast<unsigned long long>(totals.initiated));
     printf("TB710FU cpufreq: bwmon en=%u llcc=(st=%u last=%u peak=%u n=%u boost=%u) ddr=(st=%u last=%u peak=%u n=%u boost=%u)\n",
            gBwmonEnable,
            gBwmonLlcc.stage,
