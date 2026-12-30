@@ -10,6 +10,7 @@ struct Tb710fuPanelPower {
     bool pendingOn;
 
     bool canSwitch() const { return !sleeping && !pendingOn; }
+    bool needsWakeRetry() const { return !sleeping && pendingOn; }
 
     template <typename Send, typename Quiet>
     unsigned suspend(Send send, Quiet quiet) {
@@ -19,18 +20,26 @@ struct Tb710fuPanelPower {
         return send(0x28u);
     }
 
-    template <typename Send, typename Quiet>
-    unsigned resume(Send send, Quiet quiet) {
+    template <typename Send, typename Quiet, typename Start>
+    unsigned resume(Send send, Quiet quiet, Start start) {
         if (!pendingOn) return 0u;
         // Calls can come from both the power notifier and the key thread.
         // Retry a timeout once. The next caller can still retry a failed wake.
         if (!sleeping) quiet(true);
+        // A DCS acknowledgement alone cannot prove that both DPU timing
+        // engines are fetching frames. Leave the entire wake retryable.
+        const bool running = start();
         unsigned rc = send(0x29u);
         if (rc == 5u) rc = send(0x29u);
-        pendingOn = rc != 1u;
+        pendingOn = !running || rc != 1u;
         sleeping = false;
         quiet(false);
         return rc;
+    }
+
+    template <typename Send, typename Quiet>
+    unsigned resume(Send send, Quiet quiet) {
+        return resume(send, quiet, [] { return true; });
     }
 };
 

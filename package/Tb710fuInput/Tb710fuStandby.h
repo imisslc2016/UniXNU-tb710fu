@@ -19,6 +19,31 @@ struct Tb710fuWakeCycle {
     void finish() { pending = false; }
 };
 
+// A fresh debounced press during WillSleep belongs to the transition. It
+// must not light a stopped panel or schedule a second sleep on release.
+// The notifier drains it after scanout resumes. A real board wake has
+// its own observer and does not claim the previous cycle's request.
+struct Tb710fuEntryKey {
+    enum : uint32_t { Idle, Entering, Pressed };
+    uint32_t state;
+
+    void begin()
+    {
+        uint32_t value = Idle;
+        __atomic_compare_exchange_n(&state, &value, Entering, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+
+    bool press()
+    {
+        uint32_t value = Entering;
+        return __atomic_compare_exchange_n(&state, &value, Pressed, false, __ATOMIC_ACQ_REL,
+                                           __ATOMIC_ACQUIRE) || value == Pressed;
+    }
+
+    bool requested() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) == Pressed; }
+    bool finish() { return __atomic_exchange_n(&state, Idle, __ATOMIC_ACQ_REL) == Pressed; }
+};
+
 // The key that put us to sleep may still be held. Wait for release, then
 // require a second pressed sample on the short confirmation tick. A failed
 // observer transaction cannot be interpreted as a release or a press.

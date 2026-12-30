@@ -2441,7 +2441,6 @@ static IOLock *tb710fuPanelLock()
     return lock;
 }
 
-static volatile uint32_t gSleepPanelOff = 0u;
 
 static unsigned dsiSendShortDcsRetry(uint8_t cmd)
 {
@@ -2458,15 +2457,32 @@ extern "C" void tb710fu_gop_sleep_suspend(void)
     IOLock *lock = tb710fuPanelLock();
     if (!lock) return;
     IOLockLock(lock);
-    if (__atomic_exchange_n(&gSleepPanelOff, 1u, __ATOMIC_ACQ_REL) == 0u) {
+    if (!gPanelPower.sleeping) {
         gPanelPower.sleeping = gPanelPower.pendingOn = true;
         tb710fu_vblank_switch_quiet(true);
         const unsigned rc = dsiSendShortDcsRetry(0x28u);
-        const bool stopped = sleepToggleScanout(true);
+        const bool stopped = rc == 1u && (__atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE) != 0u ||
+                                           sleepToggleScanout(true));
         snprintf(gSleepSuspendReport, sizeof(gSleepSuspendReport),
                  "sus dcs28=%u sc=%u (%s)", rc, stopped ? 1u : 0u, gSleepScanoutReport);
     }
     IOLockUnlock(lock);
+}
+
+static void resumePanelLocked()
+{
+    // Cancellation may have just one notification. Retry once after DCS
+    // Display On, even when it succeeded but a frame counter stayed stuck.
+    for (unsigned attempt = 0; attempt < 2u && gPanelPower.pendingOn; ++attempt) {
+        if (attempt) IOSleep(10);
+        const unsigned rc = gPanelPower.resume(dsiSendShortDcsPair,
+                                                tb710fu_vblank_switch_quiet, [] { return sleepToggleScanout(false); });
+        char detail[144];
+        snprintf(detail, sizeof(detail), "%s", gSleepScanoutReport);
+        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
+                 "resume dcs29_rc=%u scanout=%u %s", rc, __atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE) ? 0u : 1u, detail);
+        printf("TB710FU GopDisplay: %s\n", gSleepScanoutReport);
+    }
 }
 
 extern "C" void tb710fu_gop_sleep_resume(void)
@@ -2474,19 +2490,21 @@ extern "C" void tb710fu_gop_sleep_resume(void)
     IOLock *lock = tb710fuPanelLock();
     if (!lock) return;
     IOLockLock(lock);
-    if (__atomic_exchange_n(&gSleepPanelOff, 0u, __ATOMIC_ACQ_REL) != 0u) {
-        if (!gPanelPower.sleeping) tb710fu_vblank_switch_quiet(true);
-        const bool started = sleepToggleScanout(false);
-        const unsigned rc = dsiSendShortDcsRetry(0x29u);
-        gPanelPower.pendingOn = gPanelPower.sleeping = (rc != 1u);
-        tb710fu_vblank_switch_quiet(false);
-        char prev[96];
-        snprintf(prev, sizeof(prev), "%s", gSleepScanoutReport);
-        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
-                 "res dcs29=%u sc=%u (%s)", rc, started ? 1u : 0u, prev);
-        if (rc != 1u) __atomic_store_n(&gSleepPanelOff, 1u, __ATOMIC_RELAXED);
-    }
+    resumePanelLocked();
     IOLockUnlock(lock);
+}
+
+// A previous Display On or scanout start failed and no further PM
+// notification is guaranteed. Only a fresh physical press may retry here.
+extern "C" bool tb710fu_gop_retry_on_power(void)
+{
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock) return false;
+    IOLockLock(lock);
+    const bool retry = gPanelPower.needsWakeRetry();
+    if (retry) resumePanelLocked();
+    IOLockUnlock(lock);
+    return retry;
 }
 
 /* Lenovo TB710FU NT36532 HFP-DFPS (verified in stock msm_drm.ko

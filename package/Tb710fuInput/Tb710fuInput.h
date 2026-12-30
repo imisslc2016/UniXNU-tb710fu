@@ -34,6 +34,8 @@ uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value);
 /* Dual SY7758 backlight power & brightness control (i2c6 master + i2c2 slave). */
 void tb710fu_backlight_init(void);
 bool tb710fu_backlight_power(bool on);
+bool tb710fu_backlight_park(uint32_t *offGeneration);
+bool tb710fu_backlight_unpark(uint32_t offGeneration);
 bool tb710fu_backlight_is_off(void);
 uint32_t tb710fu_backlight_power_gen(void);
 /* Returns 1 for dark, 0 for lit, -1 for a busy or unavailable controller. */

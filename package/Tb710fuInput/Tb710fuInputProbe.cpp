@@ -56,6 +56,7 @@ extern "C" void tb710fu_cdc_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void tb710fu_cdc_sleep_resume(void) __attribute__((weak_import));
 extern "C" void tb710fu_gop_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void tb710fu_gop_sleep_resume(void) __attribute__((weak_import));
+extern "C" bool tb710fu_gop_retry_on_power(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpu_sleep_prepare(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpu_sleep_resume(void) __attribute__((weak_import));
 extern "C" unsigned int tb710fu_wake_ready;
@@ -4033,6 +4034,9 @@ uint32_t gWakeByPower;
 uint32_t gWakeByCover;
 bool gStandbyCoverClosed;
 uint32_t gStandbyCoverOpenCnt;
+bool gRelightOnCancel; // owned by the blocking standby notifier
+uint32_t gStandbyOffGeneration;
+Tb710fuEntryKey gEntryKey{};
 uint32_t gStandbyRequests, gStandbyWill, gStandbyCancelled, gStandbyRestored, gStandbyPowered;
 uint32_t gKeepChanges;
 
@@ -4099,13 +4103,14 @@ int checkStandbyPower(uint32_t intid)
             gStandbyCoverOpenCnt = 0u;
         }
     }
-    if (!sampleStandbyPower()) return 0;
+    if (!gEntryKey.requested() && !sampleStandbyPower()) return 0;
     __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
     return 1;
 }
 
 void restoreStandby()
 {
+    (void)gEntryKey.finish();
     __atomic_add_fetch(&gStandbyRestored, 1u, __ATOMIC_RELEASE);
     // Consumed by the normal poller before it can submit another HID report.
     __atomic_store_n(&gKeyResume, 1u, __ATOMIC_RELEASE);
@@ -4118,6 +4123,27 @@ const armcpu_sleep_board gStandbyBoard = {
     prepareStandby, checkStandbyPower, restoreStandby, nullptr, 0, nullptr, 0
 };
 
+static bool standbyCoverClosed()
+{
+    return gCoverPin.va != 0u ?
+        (tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u :
+        __atomic_load_n(&gCoverClosed, __ATOMIC_ACQUIRE) == 1;
+}
+
+// The root domain can send WillPowerOn/HasPoweredOn without reaching
+// prepare/restore. That is also a cancellation, even without WillNotSleep.
+// Relight only after DSI resume. Do not replay the last board wake reason.
+static void finishStandbyNotice(bool restored)
+{
+    const bool pressed = gEntryKey.finish();
+    if (gWakeCycle.pending && !restored && !standbyCoverClosed()) {
+        if (pressed) (void)tb710fu_backlight_power(true);
+        else if (gRelightOnCancel) (void)tb710fu_backlight_unpark(gStandbyOffGeneration);
+    }
+    gRelightOnCancel = false;
+    gWakeCycle.finish();
+}
+
 IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *, vm_size_t)
 {
     auto *root = ::IOService::getPMRootDomain();
@@ -4128,16 +4154,19 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     if (message == kIOMessageSystemWillPowerOn || message == kIOMessageSystemHasPoweredOn)
         endPenSleep(Tb710fuPenSleep::Waking);
     if (message == kIOMessageSystemWillSleep) {
+        if (!gWakeCycle.pending || restored) gRelightOnCancel = false;
+        gEntryKey.begin();
         beginPenSleep();
         gWakeCycle.begin(restores);
-        __atomic_add_fetch(&gStandbyWill, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&gStandbyWill, 1u, __ATOMIC_RELEASE);
         kbd_set_sleeping(true);
         torchPark(false);
         // Quiesce in the blocking PM callback, before masked standby entry.
         __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
         tb710fu_pen_pairing_set(0);
         tb710fu_pen_dock_suspend(1);
-        (void)tb710fu_backlight_power(false);
+        if (tb710fu_backlight_park(&gStandbyOffGeneration))
+            gRelightOnCancel = true;
         if (tb710fu_gop_sleep_suspend) tb710fu_gop_sleep_suspend();
         if (tb710fu_cdc_sleep_suspend) tb710fu_cdc_sleep_suspend();
         if (tb710fu_cpu_sleep_prepare) tb710fu_cpu_sleep_prepare();
@@ -4145,7 +4174,6 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
                     armcpu_sleep_stats.entries,
                     (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
     } else if (message == kIOMessageSystemWillNotSleep) {
-        gWakeCycle.finish();
         endPenSleep(Tb710fuPenSleep::Cancelled);
         __atomic_add_fetch(&gStandbyCancelled, 1u, __ATOMIC_RELAXED);
         kbd_set_sleeping(false);
@@ -4154,19 +4182,20 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         tb710fu_pen_dock_suspend(0);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
+        finishStandbyNotice(restored);
         if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
     } else if (message == kIOMessageSystemWillPowerOn && root) {
         const char *why = cover ? "TB710FU hall cover"
                                 : (power ? "TB710FU power key" : "TB710FU standby wake");
         if (restored) root->claimSystemWakeEvent(root, 1u, why);
     } else if (message == kIOMessageSystemHasPoweredOn) {
-        gWakeCycle.finish();
         __atomic_add_fetch(&gStandbyPowered, 1u, __ATOMIC_RELAXED);
         kbd_set_sleeping(false);
         torchResume();
         tb710fu_pen_dock_suspend(0);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
+        finishStandbyNotice(restored);
         __atomic_store_n(&gPogoLedResyncPending, 1u, __ATOMIC_RELEASE);
         if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
         const auto &st = armcpu_sleep_stats;
@@ -4288,6 +4317,7 @@ void keys_loop(void)
     const char *wakePromoteReason = nullptr;
     bool pwrSwallowed = false;
     Tb710fuWakeRelease releasingWake{};
+    uint32_t lastSleepNotice = __atomic_load_n(&gStandbyWill, __ATOMIC_ACQUIRE);
     uint64_t holdUntilNs = 0;
 
     static uint64_t nextRtcAnchorNs = 0u;
@@ -4301,6 +4331,16 @@ void keys_loop(void)
             rtc_update_anchor();
         }
 
+        // A pre-sleep short-press fallback may still be pending when PM
+        // cancels sleep. Do not let it blank the just-restored display.
+        const uint32_t notice = __atomic_load_n(&gStandbyWill, __ATOMIC_ACQUIRE);
+        if (lastSleepNotice != notice) {
+            lastSleepNotice = notice;
+            pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;
+            wakePromoteRetryNs = 0;
+            wakePromoteReason = nullptr;
+            if (prevStable & TB710FU_KEY_SAMPLE_POWER) pwrSwallowed = true;
+        }
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
             endPenSleep(Tb710fuPenSleep::Waking); // Dark wake can lack HasPoweredOn.
             kbd_set_sleeping(false);
@@ -4421,10 +4461,15 @@ void keys_loop(void)
                 sysSleepDeadlineNs = 0u;
                 wakePromoteRetryNs = 0u;
                 wakePromoteReason = nullptr;
-                if (tb710fu_backlight_is_off()) {
+                const bool entering = !standbyCoverClosed() && gEntryKey.press();
+                const bool retryPanel = !entering && tb710fu_gop_retry_on_power &&
+                                        !standbyCoverClosed() && tb710fu_gop_retry_on_power();
+                if (entering || retryPanel || tb710fu_backlight_is_off()) {
                     pwrSwallowed = true;
-                    TB710FU_LOG("keys: power down (asleep) -> wake + backlight ON\n");
-                    (void)tb710fu_backlight_power(true);
+                    pwrDownNs = holdUntilNs = 0;
+                    TB710FU_LOG("keys: power down (asleep) -> wake entry=%u retry=%u\n",
+                                entering ? 1u : 0u, retryPanel ? 1u : 0u);
+                    if (!entering) (void)tb710fu_backlight_power(true);
                     if (auto *root = ::IOService::getPMRootDomain()) {
                         root->requestUserActive(gKeysDevice, "PowerButton");
                     }
