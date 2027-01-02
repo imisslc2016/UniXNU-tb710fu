@@ -829,7 +829,8 @@ bool sendCpuDdrVote(unsigned level) {
     wr32(gDdr.rscVa, kRscTcs + ops[n - 1u].offset, ops[n - 1u].value);
     bool done = false;
     for (unsigned i = 0; i < 3020u; ++i) {
-        if ((rd32(gDdr.rscVa, kRscTcs + layout.irq_status) & bit) &&
+        const uint32_t irqStatus = rd32(gDdr.rscVa, kRscTcs + layout.irq_status);
+        if (irqStatus != UINT32_MAX && (irqStatus & bit) &&
             rd32(gDdr.rscVa, own + layout.status) == 1u) {
             done = true;
             break;
