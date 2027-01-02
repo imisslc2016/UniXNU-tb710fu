@@ -494,7 +494,7 @@ bool sample(uint32_t cycle, unsigned thermalTaperPm, bool screenOff) {
     constexpr int mode = TbPower::Balanced, cpuTemp = 660;
     const auto &framePolicy = TbPower::policies[mode];
     constexpr bool fastPoll = false, framing = false, highFps = false, peerReady = false;
-    constexpr bool touchBoost = false;
+    constexpr bool touchBoost = false, allCpuIdle = false;
     const bool woke = cycle != submitCycle;
     unsigned gFrameWindows = 0;
     constexpr unsigned ns = 1000, gFramePct = 42;
@@ -1611,6 +1611,185 @@ int main() {
     gov.tick(); assert(gov.submitCycle == sleepCycle());
     arm(Balanced, 38, 2, false); gov.tick(); checkVote(3, 0);
     assert(!gPeerRise[1] && !gPeerRise[2] && !gPeerRise[3]);
+}
+""")
+
+    def test_idle_tail_park_and_foreground_restore(self):
+        self.run_cpp(REPLAY_GOVERNOR + r"""
+int main() {
+    using namespace TbPower;
+    gWiMaxHoldAbs = 33 * kMs;
+    gSubmitDurationAbs = SubmitStartup::durationNs;
+    const unsigned khz[] = {400000, 600000, 800000, 1000000, 1200000,
+                            1400000, 1600000, 2400000, 3000000};
+    for (unsigned d = 1; d < kDomains; ++d) {
+        setup(d, false);
+        if (d >= 2u) for (unsigned i = 0; i < 9; ++i) gLevels[d].khz[i] = khz[i];
+        gDomain[d].usableRows = gLevels[d].count;
+        gDomain[d].voted = -1;
+    }
+    ReplayGovernor gov;
+    perfcontrol_thread_data idleT{PERFCONTROL_CLASS_IDLE, 1};
+    auto step = [&](unsigned ms = 24) { overrideWaitNs = ms * kMs; gov.tick(); };
+    auto clearBusy = [&] { for (unsigned c = 0; c < kCpus; ++c) cpuBusyPm[c] = 0; };
+    auto csw = [&](unsigned cpu, int cls, uint64_t tid = 71) {
+        perfcontrol_thread_data task{cls, tid};
+        perfctlCsw(CONTEXT_SWITCH, cpu, nowNs, 0, nullptr, &task, nullptr, nullptr);
+    };
+    auto goIdle = [&](unsigned cpu, int cls = PERFCONTROL_CLASS_USER_INITIATED, uint64_t tid = 71) {
+        perfcontrol_thread_data task{cls, tid};
+        perfctlCsw(IDLE, cpu, nowNs, 0, &task, &idleT, nullptr, nullptr);
+    };
+    // An uninitialized fast path is not a parked vote. Preserve the
+    // normal first-sample hold until the governor owns the new domain.
+    step();
+    assert(gov.cur[3] == 8 && gov.down[3] == 1 && gDomain[3].demand == 8);
+    checkVote(3, 8);
+    for (int i = 1; i < 20; ++i) step();
+    assert(gPerfDomainReady[1] && gPerfDomainReady[2] && gPerfDomainReady[3]);
+    assert(!gov.cur[1] && !gov.cur[2] && !gov.cur[3]);
+    checkVote(1, 0); checkVote(2, 0); checkVote(3, 0);
+
+    // Pure background tails and d1 foreground tails never park.
+    cpuBusyPm[1] = 400; step();
+    assert(gov.cur[3] == 3 && !gDomain[3].tailMode);
+    clearBusy(); step(); step();
+    assert(gov.cur[3] == 3 && !gDomain[3].parkedLevel); checkVote(3, 3);
+    csw(3, PERFCONTROL_CLASS_UI); goIdle(3, PERFCONTROL_CLASS_UI);
+    assert(gCurLevelIdx[1] == 3 && !gDomain[1].tailMode);
+    step(); assert(!gDomain[1].tailMode && !gDomain[1].parkedLevel);
+    for (int i = 0; i < 16; ++i) step();
+    assert(!gov.cur[1] && !gov.cur[3]);
+
+    // Foreground raise -> IDLE -> 2 consecutive all-domain <4% quiet samples park to 0.
+    csw(1, PERFCONTROL_CLASS_USER_INITIATED); checkVote(3, 6);
+    assert(gDomain[3].tailMode == Balanced + 1 && gDomain[3].demand == 6);
+    cpuBusyPm[1] = 800; step();
+    assert(gov.cur[3] == 8 && !gov.down[3] && gov.fastPoll);
+    clearBusy(); goIdle(1);
+    cpuBusyPm[0] = 39; step(6);
+    assert(gov.cur[3] == 8 && gov.down[3] == 1 && gDomain[3].quietSamples == 1 && !gDomain[3].parkedLevel);
+    checkVote(3, 8);
+    const unsigned ch0 = gov.changes[3];
+    step(24); clearBusy();
+    assert(gov.cur[3] == 8 && gov.down[3] == 2 && gDomain[3].quietSamples == 2 &&
+           gDomain[3].parkedLevel == 8 && !gDomain[3].demand && gov.changes[3] == ch0 + 1);
+    checkVote(3, 0);
+
+    // Non-foreground classes and lock contention never restore via parkedLevel.
+    const unsigned fast0 = gPerfFastUps[3];
+    for (int cls : {PERFCONTROL_CLASS_IDLE, PERFCONTROL_CLASS_BACKGROUND,
+                    PERFCONTROL_CLASS_UTILITY, PERFCONTROL_CLASS_NONUI}) csw(1, cls);
+    checkVote(3, 0); assert(gPerfFastUps[3] == fast0 && gDomain[3].parkedLevel == 8);
+    locks[3].held = true; csw(1, PERFCONTROL_CLASS_UI); locks[3].held = false;
+    checkVote(3, 0); assert(gPerfFastUps[3] == fast0 && gDomain[3].parkedLevel == 8);
+    goIdle(1);
+
+    // Ordinary demand stays hidden at 0 while gov.cur ages; UI restore does not extend hold.
+    const uint64_t mhz0 = gov.mhzNs[3];
+    step(24);
+    assert(gov.mhzNs[3] - mhz0 == 400ull * 24 * kMs);
+    assert(gov.cur[3] == 3 && !gov.down[3] && gDomain[3].parkedLevel == 3 && !gDomain[3].demand);
+    checkVote(3, 0);
+    for (int i = 0; i < 4; ++i) step(24);
+    assert(gov.cur[3] == 3 && gov.down[3] == 2 && gDomain[3].parkedLevel == 3 && !gDomain[3].demand);
+    csw(1, PERFCONTROL_CLASS_UI); checkVote(3, 3);
+    assert(gPerfFastUps[3] == fast0 + 1 && !gDomain[3].parkedLevel && gDomain[3].demand == 3);
+    goIdle(1, PERFCONTROL_CLASS_UI); step(24);
+    assert(!gov.cur[3] && !gov.down[3] && !gDomain[3].tailMode && !gDomain[3].parkedLevel && !gDomain[3].demand);
+    checkVote(3, 0);
+
+    auto armD3 = [&] {
+        clearBusy(); gPowerMode = Balanced; cpuTempDeciC = 500; dark = false;
+        touchMach = gWiActiveEnd = 0; gTouchActiveCached = 0; goIdle(1); goIdle(2);
+        for (int i = 0; i < 12; ++i) step();
+        assert(!gov.cur[3] && !gDomain[3].parkedLevel);
+        csw(1, PERFCONTROL_CLASS_USER_INITIATED);
+        cpuBusyPm[1] = 800; step(); clearBusy(); goIdle(1);
+        assert(gov.cur[3] == 8 && !gov.down[3] && gDomain[3].tailMode == Balanced + 1);
+    };
+    auto parkD3 = [&] {
+        armD3(); step(6); step(24);
+        assert(gov.cur[3] == 8 && gov.down[3] == 2 && gDomain[3].parkedLevel == 8 && !gDomain[3].demand);
+        checkVote(3, 0);
+    };
+
+    // A non-foreground task cannot resurrect the hidden vote on a later tick.
+    for (int cls : {PERFCONTROL_CLASS_BACKGROUND, PERFCONTROL_CLASS_NONUI}) {
+        parkD3(); csw(2, cls); step(); checkVote(3, 0); goIdle(2, cls);
+    }
+    // Capped same-mode UI restores under cap once; active NONUI does not reclaim parkedLevel.
+    parkD3();
+    const unsigned f1 = gPerfFastUps[3]; gPerfCapLevel[3] = 4;
+    csw(1, PERFCONTROL_CLASS_UI); checkVote(3, 4);
+    assert(gPerfFastUps[3] == f1 + 1 && !gDomain[3].parkedLevel && gDomain[3].demand == 4);
+    gPerfCapLevel[3] = 8; const unsigned a0 = attempts;
+    csw(1, PERFCONTROL_CLASS_UI); checkVote(3, 4);
+    assert(gPerfFastUps[3] == f1 + 1 && attempts == a0);
+    parkD3();
+    gTouchActiveCached = 1; csw(1, PERFCONTROL_CLASS_NONUI); gTouchActiveCached = 0;
+    checkVote(3, 4); assert(!gDomain[3].parkedLevel && !gDomain[3].tailMode && gDomain[3].demand == 4);
+
+    step();
+    assert(gov.cur[3] <= 4 && gDomain[3].demand <= 4);
+    // Late CSW on peer core of same domain with 0 or 20 pm blocks park even if raise early-returns.
+    for (unsigned util : {0u, 20u}) {
+        armD3(); step(6); assert(gDomain[3].quietSamples == 1 && !gDomain[3].parkedLevel);
+        const unsigned a1 = attempts; csw(2, PERFCONTROL_CLASS_UI);
+        assert(attempts == a1 && gPerfCswCount[2].running > 1);
+        cpuBusyPm[2] = util; step(24); clearBusy();
+        assert(!gDomain[3].quietSamples && !gDomain[3].parkedLevel && gov.cur[3] == 8);
+        checkVote(3, 8); goIdle(2, PERFCONTROL_CLASS_UI);
+    }
+
+    // WI, touch, sensor fault, and peerFloor each block parking on the 2nd sample.
+    armD3(); step(6); updateWiActiveEnd(nowNs + 30 * kMs); step(24); gWiActiveEnd = 0;
+    assert(!gDomain[3].quietSamples && !gDomain[3].parkedLevel); checkVote(3, 8);
+    armD3(); step(6); touchMach = nowNs; step(24); touchMach = 0;
+    assert(!gDomain[3].quietSamples && !gDomain[3].parkedLevel); checkVote(3, 8);
+    armD3(); step(6); cpuTempDeciC = 0; step(24); cpuTempDeciC = 500;
+    assert(!gDomain[3].quietSamples && !gDomain[3].parkedLevel); checkVote(3, 8);
+    armD3(); step(6);
+    assert(!commitDomainVote(3, 0, 8, 3, false, 1400000, gov.cur[3], gov.down[3], false, IdleSample::System));
+    assert(!gDomain[3].quietSamples && !gDomain[3].parkedLevel); checkVote(3, 8);
+
+    // Performance: zero-dt boundary, active peer blocks park, fresh vote on 2nd tick, UI restore.
+    clearBusy(); goIdle(1); goIdle(2); goIdle(5);
+    for (int i = 0; i < 12; ++i) step();
+    assert(!gov.cur[2] && !gov.cur[3]);
+    gPowerMode = Performance; step();
+    csw(5, PERFCONTROL_CLASS_UI); csw(1, PERFCONTROL_CLASS_UI);
+    cpuBusyPm[5] = 300; cpuBusyPm[1] = 300; step(); clearBusy();
+    goIdle(5, PERFCONTROL_CLASS_UI); goIdle(1, PERFCONTROL_CLASS_UI);
+    assert(gov.cur[2] == 3 && gov.cur[3] == 3 && !gov.fastPoll);
+    step(); overrideWaitNs = UINT64_MAX; gov.tick();
+    assert(gDomain[2].quietSamples == 1 && !gDomain[2].parkedLevel);
+    cpuBusyPm[0] = 40; step(); clearBusy();
+    assert(!gDomain[2].quietSamples && !gDomain[3].parkedLevel); checkVote(2, 3); checkVote(3, 3);
+    step(); insideWrite = [] { assert(perfctlRaise(3, 6, Performance)); };
+    step(); assert(!insideWrite);
+    checkVote(2, 0); assert(gDomain[2].parkedLevel == 3 && !gDomain[2].demand);
+    checkVote(3, 6); assert(gov.cur[3] == 6 && !gDomain[3].parkedLevel);
+    const unsigned d2f = gPerfFastUps[2]; csw(5, PERFCONTROL_CLASS_UI);
+    checkVote(2, 3); assert(gPerfFastUps[2] == d2f + 1 && !gDomain[2].parkedLevel);
+
+    // Thermal, screen-off, Saver mode, and PM sleep/wake revocations clear parked state.
+    parkD3(); gPowerMode = Performance; step();
+    assert(!gov.cur[3] && !gDomain[3].parkedLevel && !gDomain[3].demand); checkVote(3, 0);
+    parkD3(); cpuTempDeciC = 900; step();
+    assert(!gov.cur[3] && !gDomain[3].parkedLevel && !gDomain[3].demand); checkVote(3, 0);
+    parkD3(); dark = true; csw(1, PERFCONTROL_CLASS_UI); checkVote(3, 0); step();
+    assert(!gov.cur[3] && !gDomain[3].parkedLevel && !gDomain[3].demand); checkVote(3, 0);
+    parkD3(); gPowerMode = Saver; csw(1, PERFCONTROL_CLASS_UI); checkVote(3, 0); step();
+    assert(!gov.cur[3] && !gDomain[3].parkedLevel && !gDomain[3].demand); checkVote(3, 0);
+    csw(1, PERFCONTROL_CLASS_UI); checkVote(3, 2); assert(!gDomain[3].tailMode && !gDomain[3].parkedLevel);
+    parkD3(); tb710fu_cpu_sleep_prepare();
+    assert(!gDomain[3].tailMode && !gDomain[3].quietSamples && !gDomain[3].parkedLevel && !gDomain[3].demand);
+    checkVote(3, 0); csw(1, PERFCONTROL_CLASS_UI); checkVote(3, 0); goIdle(1, PERFCONTROL_CLASS_UI);
+    nowNs += 5 * kMs; tb710fu_cpu_sleep_resume(); step(1);
+    assert(!gov.cur[3] && !gDomain[3].parkedLevel && gPerfCapLevel[3] == 8); checkVote(3, 0);
+    cpuBusyPm[1] = 400; step(); clearBusy(); step(); step();
+    assert(gov.cur[3] == 3 && !gDomain[3].parkedLevel); checkVote(3, 3);
 }
 """)
 

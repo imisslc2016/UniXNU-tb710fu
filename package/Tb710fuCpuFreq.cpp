@@ -234,7 +234,11 @@ struct Window {
     unsigned rawRows;
     unsigned usableRows;
     uint32_t dcvsCtrl;
-    uint32_t demand; // CPU logical level excluding a one-sample peer floor
+    uint32_t demand; // unparked logical level excluding a one-sample peer floor
+    // Protected by this domain's vote lock. Let the regular down-hold age in
+    // cur, but stop requesting it from EPSS while every CPU is quiet.
+    uint8_t tailMode, quietSamples, parkedLevel;
+    bool skipPassive; // do not reassert the idle floor after revoking a parked hold
 };
 
 struct Levels {
@@ -308,6 +312,8 @@ struct PerfThreadState {
 };
 static_assert(sizeof(PerfThreadState) <= 64u && alignof(PerfThreadState) <= 8u,
               "PerfThreadState exceeds XNU perfctrl_state");
+enum class IdleSample { Busy, Domain, System };
+
 struct alignas(64) PerfCswCounter {
     uint64_t value;
     uint64_t quantumRises;
@@ -946,7 +952,8 @@ bool lockAwakeSample(uint32_t cycle) {
     return false;
 }
 
-bool perfctlRaise(unsigned d, unsigned want, uint32_t sampledMode, uint32_t cycle = sleepCycle()) {
+bool perfctlRaise(unsigned d, unsigned want, uint32_t sampledMode, uint32_t cycle = sleepCycle(),
+                  bool foreground = false) {
     // Avoid lock traffic on the common no-change path. A cap or a new
     // governor vote can land between this check and the try-lock.
     const unsigned limit = __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED);
@@ -966,6 +973,16 @@ bool perfctlRaise(unsigned d, unsigned want, uint32_t sampledMode, uint32_t cycl
                         want < gLevels[d].count &&
                         want > __atomic_load_n(&w.demand, __ATOMIC_RELAXED) &&
                         !tb710fu_backlight_is_off();
+    if (accept) {
+        // A genuine new dispatch can reclaim only the unexpired portion of
+        // the normal hold. A changed mode or tighter cap wins immediately.
+        const bool track = foreground && d >= 2u && sampledMode != TbPower::Saver &&
+                           gPerfLevels[d][sampledMode].idleKnee;
+        if (track && w.tailMode == sampledMode + 1 && w.parkedLevel > want)
+            want = w.parkedLevel <= cap ? w.parkedLevel : cap;
+        w.tailMode = track ? sampledMode + 1 : 0;
+        w.quietSamples = w.parkedLevel = 0;
+    }
     const bool raise = accept && want > __atomic_load_n(&gCurLevelIdx[d], __ATOMIC_RELAXED);
     if (raise) {
         setDomainLevel(d, want);
@@ -982,7 +999,8 @@ bool perfctlRaise(unsigned d, unsigned want, uint32_t sampledMode, uint32_t cycl
 // need to exclude the scheduler. A tighter limit bypasses the hold immediately.
 bool commitDomainVote(unsigned d, unsigned want, unsigned capIdx,
                       unsigned downHold, bool gradual, unsigned peerFloor,
-                      unsigned &cur, unsigned &down, bool protectDispatch = false) {
+                      unsigned &cur, unsigned &down, bool protectDispatch = false,
+                      IdleSample idle = IdleSample::Busy) {
     const Levels &l = gLevels[d];
     IOSimpleLock *lock = gPerfVoteLock[d];
     IOInterruptState state{};
@@ -990,8 +1008,21 @@ bool commitDomainVote(unsigned d, unsigned want, unsigned capIdx,
     __atomic_store_n(&gPerfCapLevel[d], capIdx, __ATOMIC_RELAXED);
     unsigned dispatchFloor = 0;
     // Absorb actual demand, never the previous sample's peer floor.
-    const unsigned fastIdx = __atomic_load_n(&gDomain[d].demand, __ATOMIC_RELAXED);
-    if (fastIdx > cur && fastIdx < l.count) {
+    Window &w = gDomain[d];
+    const unsigned fastIdx = __atomic_load_n(&w.demand, __ATOMIC_RELAXED);
+    const unsigned mode = __atomic_load_n(&gPerfModeCached, __ATOMIC_RELAXED);
+    if (w.tailMode != mode + 1u) w.tailMode = 0;
+    const bool canPark = w.tailMode && idle == IdleSample::System && !peerFloor;
+    const bool revoked = w.parkedLevel && !canPark;
+    const bool fresh = fastIdx > cur;
+
+    // Revoke the hidden hold on a mode, temperature or workload change.
+    // A domain still below 4% must not wake solely to pay its old idle floor.
+    if (idle == IdleSample::Busy || fastIdx) w.skipPassive = false;
+    else if (revoked) w.skipPassive = true;
+    if (w.skipPassive) want = 0;
+    // Zero is also the initial unpublished value for a late EPSS domain.
+    if (revoked || (fastIdx && fastIdx != cur && fastIdx < l.count)) {
         cur = fastIdx;
         down = 0;
     }
@@ -1007,7 +1038,7 @@ bool commitDomainVote(unsigned d, unsigned want, unsigned capIdx,
         // current sample expires. Preserve at most that row for this one
         // interval, without renewing the hold or bypassing a tighter cap.
         if (protectDispatch && prev <= capIdx) {
-            const uint64_t key = foregroundKey(sleepCycle(), __atomic_load_n(&gPerfModeCached, __ATOMIC_RELAXED));
+            const uint64_t key = foregroundKey(sleepCycle(), mode);
             for (unsigned cpu = 0; cpu < kCpus; ++cpu) {
                 if (gCpuDomain[cpu] != d) continue;
                 const uint64_t run = __atomic_load_n(&gPerfCswCount[cpu].running, __ATOMIC_ACQUIRE);
@@ -1017,16 +1048,33 @@ bool commitDomainVote(unsigned d, unsigned want, unsigned capIdx,
             }
         }
     }
-    unsigned vote = cur;
+    if (!cur) w.tailMode = 0;
+    // Before the first drop, catch a live arrival whose busy time may
+    // still round to zero. Only a real dispatch can reclaim a parked hold.
+    bool quiet = canPark && cur && !fresh;
+    if (quiet && !w.parkedLevel) {
+        for (unsigned cpu = 0; cpu < kCpus; ++cpu) {
+            if (gCpuDomain[cpu] != d) continue;
+            if (__atomic_load_n(&gPerfCswCount[cpu].running, __ATOMIC_ACQUIRE)) {
+                quiet = false;
+                break;
+            }
+        }
+    }
+    if (!quiet) w.quietSamples = 0;
+    else if (w.quietSamples < 2u) ++w.quietSamples;
+    w.parkedLevel = w.quietSamples == 2u ? cur : 0u;
+    const unsigned demand = w.parkedLevel ? 0u : cur;
+    unsigned vote = demand;
     while (vote < capIdx && l.khz[vote] < peerFloor) ++vote;
-    const bool peerRise = vote > cur && vote > dispatchFloor;
+    const bool peerRise = vote > demand && vote > dispatchFloor;
     if (dispatchFloor > vote) vote = dispatchFloor;
     const bool changed = __atomic_load_n(&gDomain[d].voted, __ATOMIC_RELAXED) != l.index[vote];
     if (changed) {
         if (peerRise) __atomic_fetch_add(&gPeerRise[d], 1u, __ATOMIC_RELAXED);
         setDomainLevel(d, vote);
     }
-    if (cur != fastIdx) __atomic_store_n(&gDomain[d].demand, cur, __ATOMIC_RELAXED);
+    if (demand != fastIdx) __atomic_store_n(&w.demand, demand, __ATOMIC_RELAXED);
     if (lock) IOSimpleLockUnlockEnableInterrupt(lock, state);
     return changed;
 }
@@ -1189,7 +1237,7 @@ void perfctlCsw(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp, ui
         want = gA720DispatchLevel;
     if (pCoreFg && d >= 2u && !(cycle & 1u) && want)
         __atomic_store_n(&run.running, foregroundKey(cycle, sampledMode) | want, __ATOMIC_RELEASE);
-    (void)perfctlRaise(d, want, sampledMode, cycle);
+    (void)perfctlRaise(d, want, sampledMode, cycle, pCoreFg);
 }
 
 // Revisit an idle-knee dispatch once if it runs through a whole quantum.
@@ -1206,7 +1254,7 @@ void perfctlStateUpdate(perfcontrol_event event, uint32_t cpu_id, uint64_t times
         __atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED)) return;
     const PerfLevels &levels = run.mode == TbPower::Balanced ? gBalancedForeground[d] : gPerfLevels[d][run.mode];
     const unsigned want = run.cls == PERFCONTROL_CLASS_UI ? levels.ui : levels.initiated;
-    if (perfctlRaise(d, want, run.mode, run.cycle))
+    if (perfctlRaise(d, want, run.mode, run.cycle, true))
         __atomic_fetch_add(&run.quantumRises, 1ull, __ATOMIC_RELAXED);
 }
 
@@ -1524,15 +1572,15 @@ void governorThread(void *, wait_result_t) {
             if (b > busy[d]) busy[d] = b;
         }
 
+        const bool allCpuIdle = busy[0] < TbPower::cpuIdlePm && busy[1] < TbPower::cpuIdlePm &&
+                                busy[2] < TbPower::cpuIdlePm && busy[3] < TbPower::cpuIdlePm;
         // Release the 250 ms sparse-frame tail once an isolated lit submit has
         // stayed quiet for 80 ms and GPU DCVS confirms a fresh drained queue.
         if (gFrameMs == 250u && frameAbs && t < frameEnd && !screenOff && !woke &&
             !resetFrames && mode != TbPower::Saver && delta == 0u &&
             submitWindow.count == 1u && submitWindow.ageNs[0] >= TbPower::sparseQuietNs &&
             !wiFraming && !touchBoost && !highFps && t >= highFpsEnd &&
-            busy[0] < TbPower::cpuIdlePm && busy[1] < TbPower::cpuIdlePm &&
-            busy[2] < TbPower::cpuIdlePm && busy[3] < TbPower::cpuIdlePm &&
-            gpuSample->quiet(t, gpuQuietMaxAge, litCursor)) {
+            allCpuIdle && gpuSample->quiet(t, gpuQuietMaxAge, litCursor)) {
             frameEnd = 0;
         }
         const bool framing = (t < frameEnd) || (t < highFpsEnd) || highFps || wiFraming;
@@ -1567,6 +1615,8 @@ void governorThread(void *, wait_result_t) {
         __atomic_store_n(&gTouchActiveCached, touchBoost ? 1u : 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&gFramingCached, framing ? 1u : 0u, __ATOMIC_RELAXED);
         if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
+        const bool interactive = !screenOff && !woke && mode != TbPower::Saver && cpuTemp > 0 && !thermalTaperPm;
+        const bool allIdle = allCpuIdle && interactive && !framing && !delta;
         const bool allowStart = mode == TbPower::Balanced && !screenOff && !resetFrames &&
                                 !woke && cpuTemp > 0 && !thermalTaperPm;
         const unsigned recentJobs = submitStartup.update(t, ns, delta, allowStart);
@@ -1635,6 +1685,9 @@ void governorThread(void *, wait_result_t) {
             const unsigned peerFloor = activity[d].update(
                 mode, d, busy[d], peerReady,
                 !screenOff, thermalTaperPm > 0u || cpuTemp <= 0);
+            IdleSample idle = IdleSample::Busy;
+            if (!want && d >= 2u && busy[d] < TbPower::cpuIdlePm)
+                idle = allIdle ? IdleSample::System : IdleSample::Domain;
             if (activity[d].holdFloor(d, busy[d], screenOff, fastPoll)) {
                 while (want + 1 < l.count && l.khz[want] * 3 < l.khz[l.count - 1]) ++want;
             }
@@ -1651,11 +1704,10 @@ void governorThread(void *, wait_result_t) {
             if (screenOff && cap > kScreenOffCapKHz[d]) cap = kScreenOffCapKHz[d];
             unsigned capIdx = l.count - 1;
             while (capIdx > 0 && l.khz[capIdx] > cap) --capIdx;
-            const bool protectDispatch = d >= 2u && busy[d] < 350u && !screenOff && !woke &&
-                                         mode != TbPower::Saver && cpuTemp > 0 && !thermalTaperPm;
+            const bool protectDispatch = interactive && d >= 2u && busy[d] < 350u;
             const unsigned hold = TbPower::cpuDownHold(mode, screenOff, fastPoll, d1Idle);
             if (commitDomainVote(d, want, capIdx, hold, framing && !d1Idle,
-                                 d1Idle ? 0u : peerFloor, cur[d], down[d], protectDispatch)) ++changes[d];
+                                 d1Idle ? 0u : peerFloor, cur[d], down[d], protectDispatch, idle)) ++changes[d];
             // Publish only after the first capped vote, never an uncapped
             // maximum while bringing up a late domain.
             if (firstVote && gPerfVoteLock[d])
@@ -1905,6 +1957,8 @@ extern "C" void tb710fu_cpu_sleep_prepare(void) {
         // the first fresh governor sample has republished a live cap.
         __atomic_store_n(&gPerfCapLevel[d], 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&gDomain[d].demand, 0u, __ATOMIC_RELAXED);
+        gDomain[d].skipPassive = false;
+        gDomain[d].tailMode = gDomain[d].quietSamples = gDomain[d].parkedLevel = 0u;
         setDomainLevel(d, 0);
         if (lock) IOSimpleLockUnlockEnableInterrupt(lock, state);
     }
