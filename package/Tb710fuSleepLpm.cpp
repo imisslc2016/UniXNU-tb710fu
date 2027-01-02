@@ -693,6 +693,9 @@ bool ensureRpmhInited() {
     if (!gDdrTable.count && !loadSleepVoteTables()) return false;
 
     if (gRscMap && gRscVa) {
+        const uint32_t drvId = rd32(gRscVa, 0u);
+        if (drvId == UINT32_MAX) return false;
+        gRscLayout = qcom_rsc_layout(drvId);
         gRpmhReady = true;
         gRpmhInited = true;
         return true;
@@ -705,10 +708,15 @@ bool ensureRpmhInited() {
         if (rscMap) rscMap->release();
         return false;
     }
+    const uint32_t drvId = rd32(rscVa, 0u);
+    if (drvId == UINT32_MAX) {
+        rscMap->release();
+        return false;
+    }
     if (gRscMap) gRscMap->release();
     gRscMap = rscMap;
     gRscVa = rscVa;
-    gRscLayout = qcom_rsc_layout(rd32(gRscVa, 0u));
+    gRscLayout = qcom_rsc_layout(drvId);
     gRpmhReady = true;
     gRpmhInited = true;
     return true;

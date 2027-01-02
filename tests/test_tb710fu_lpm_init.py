@@ -124,6 +124,33 @@ int main() {
     buildCmdDb(false); resetState();
     assert(!ensureRpmhInited() && gRpmhInited && !gRpmhReady && !gMemAlive && !gMapAlive && !gAllocAlive);
     assert(!ensureRpmhInited() && gDbRangeCalls == 1 && gAllocCalls == 1);
+
+    // UINT32_MAX drv_id rejects layout caching, frees fresh map, preserves old map, and retries.
+    const uint32_t drvIds[3] = {0x00020000u, 0x00030000u, 0u};
+    for (uint32_t drvId : drvIds) {
+        const uint32_t stride = ((drvId >> 16) & 0xffu) >= 3u ? 24u : 20u;
+        buildCmdDb(true); resetState(); w32(gRscMmio, UINT32_MAX);
+        gOldRscMap = {1, nullptr, false}; ++gMapAlive; gRscMap = &gOldRscMap;
+        assert(!ensureRpmhInited() && !gRpmhInited && !gRpmhReady && gRscLayout.cmd_stride == 0u);
+        assert(gRscMapObj.released && gRscMap == &gOldRscMap && !gOldRscMap.released && !gRscVa);
+        assert(!gMemAlive && gMapAlive == 1 && !gAllocAlive);
+        const int dbAfterReject = gDbRangeCalls, rscAfterReject = gRscRangeCalls;
+        w32(gRscMmio, drvId);
+        assert(ensureRpmhInited() && gRpmhInited && gRpmhReady && gOldRscMap.released);
+        assert(gRscMap == &gRscMapObj && gRscVa == gRscMmio && gRscLayout.cmd_stride == stride);
+        assert(gDbRangeCalls == dbAfterReject && gRscRangeCalls == rscAfterReject + 1);
+        assert(!gMemAlive && gMapAlive == 1 && !gAllocAlive);
+
+        // Same rejection and retry on persisted gRscMap + VA without re-mapping.
+        buildCmdDb(true); resetState(); w32(gRscMmio, UINT32_MAX);
+        gOldRscMap = {1, gRscMmio, false}; ++gMapAlive; gRscMap = &gOldRscMap; gRscVa = gRscMmio;
+        assert(!ensureRpmhInited() && !gRpmhInited && !gRpmhReady && gRscLayout.cmd_stride == 0u);
+        assert(gRscRangeCalls == 0 && gRscMap == &gOldRscMap && gRscVa == gRscMmio && !gOldRscMap.released && gMapAlive == 1);
+        w32(gRscMmio, drvId);
+        assert(ensureRpmhInited() && gRpmhInited && gRpmhReady && gRscRangeCalls == 0);
+        assert(gRscMap == &gOldRscMap && gRscVa == gRscMmio && !gOldRscMap.released);
+        assert(gRscLayout.cmd_stride == stride && !gMemAlive && gMapAlive == 1 && !gAllocAlive);
+    }
     return 0;
 }
 """
