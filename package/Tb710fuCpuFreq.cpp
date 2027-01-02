@@ -299,6 +299,15 @@ uint64_t gWiMaxHoldAbs = 0;
 uint64_t gSustainedRunAbs = 0;
 uint64_t gSubmitStart = 0, gSubmitDurationAbs = 0;
 uint64_t gQueueWaitMinAbs = 0, gQueueWaitMaxAbs = 0;
+constexpr uint32_t kPerfStateMagic = 0x54424647u;
+// Stored in XNU's 8-byte aligned 64-byte thread->machine.perfctrl_state.
+struct PerfThreadState {
+    uint32_t magic, cycle;
+    uint64_t threadId, offTime;
+    uint32_t mode, cls;
+};
+static_assert(sizeof(PerfThreadState) <= 64u && alignof(PerfThreadState) <= 8u,
+              "PerfThreadState exceeds XNU perfctrl_state");
 struct alignas(64) PerfCswCounter {
     uint64_t value;
     uint64_t quantumRises;
@@ -994,6 +1003,44 @@ bool commitDomainVote(unsigned d, unsigned want, unsigned capIdx,
     return changed;
 }
 
+// XNU runs this callout before returning the old thread to the run queue.
+// Keep no thread pointers and write state only on a qualifying switch out.
+static __attribute__((noinline)) void rememberForeground(const PerfCswCounter &run,
+        perfcontrol_event event, unsigned cpu, uint64_t now,
+        const perfcontrol_thread_data &off, const perfcontrol_thread_data &on) {
+    if (event != CONTEXT_SWITCH || !gCpuDomain[cpu] || !off.perfctl_state ||
+        !off.thread_id || off.thread_id != run.threadId || off.perfctl_class != run.cls ||
+        on.perfctl_class == PERFCONTROL_CLASS_IDLE || on.thread_id == run.threadId ||
+        on.perfctl_state == off.perfctl_state || !gQueueWaitMinAbs ||
+        now < run.started || now - run.started > gQueueWaitMaxAbs ||
+        run.cycle != sleepCycle() || run.mode != __atomic_load_n(&gPerfModeCached, __ATOMIC_ACQUIRE) ||
+        run.mode != static_cast<uint32_t>(tb710fu_power_mode()) ||
+        __atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED) || tb710fu_backlight_is_off()) return;
+    const PerfThreadState hint{kPerfStateMagic, run.cycle, run.threadId, now,
+                               run.mode, static_cast<uint32_t>(run.cls)};
+    __builtin_memcpy(off.perfctl_state, &hint, sizeof hint);
+}
+
+// Consume once even if the incoming thread was demoted. Only the tag
+// is inspected on ordinary dispatches. XNU zeroes this storage on creation.
+static inline bool consumeForeground(void *storage) {
+    uint32_t tag = 0;
+    if (storage) __builtin_memcpy(&tag, storage, sizeof tag);
+    if (__builtin_expect(tag != kPerfStateMagic, 1)) return false;
+    const uint32_t zero = 0;
+    __builtin_memcpy(storage, &zero, sizeof zero);
+    return true;
+}
+
+static inline bool validForeground(const perfcontrol_thread_data &on, uint64_t now,
+                                   uint32_t cycle, uint32_t mode) {
+    PerfThreadState hint;
+    __builtin_memcpy(&hint, on.perfctl_state, sizeof hint);
+    return hint.threadId == on.thread_id && hint.cls == static_cast<uint32_t>(on.perfctl_class) &&
+           hint.cycle == cycle && !(cycle & 1u) && hint.mode == mode &&
+           hint.offTime && now >= hint.offTime && now - hint.offTime <= gQueueWaitMinAbs;
+}
+
 void updateWiActiveEnd(uint64_t deadline) {
     const uint32_t cycle = sleepCycle();
     if (cycle & 1u) return;
@@ -1026,23 +1073,24 @@ void perfctlWorkIntervalCtl(perfcontrol_state_t, perfcontrol_work_interval_insta
 }
 
 void perfctlCsw(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp, uint32_t,
-                struct perfcontrol_thread_data *,
+                struct perfcontrol_thread_data *offcore,
                 struct perfcontrol_thread_data *oncore,
                 struct perfcontrol_cpu_counters *,
                 uint64_t *) {
     if (cpu_id >= kCpus) return;
     auto &run = gPerfCswCount[cpu_id];
+    if (run.started && oncore && offcore && timestamp - run.started >= gQueueWaitMinAbs)
+        rememberForeground(run, event, cpu_id, timestamp, *offcore, *oncore);
     run.started = 0;
     if (!oncore) return;
     __atomic_fetch_add(&run.value, 1ull, __ATOMIC_RELAXED);
+    const bool resume = consumeForeground(oncore->perfctl_state);
     if (__atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED)) return;
-    // Ineligible classes cannot raise a vote. Avoid touching governor cache
-    // lines (including the domain acquire) on those context switches.
+    // Avoid the domain acquire for classes which cannot request a vote.
     const perfcontrol_class_t cls = oncore->perfctl_class;
     const bool ui = cls == PERFCONTROL_CLASS_REALTIME || cls == PERFCONTROL_CLASS_UI ||
                     cls == PERFCONTROL_CLASS_ABOVEUI;
     if (!ui && cls != PERFCONTROL_CLASS_USER_INITIATED && cls != PERFCONTROL_CLASS_NONUI) return;
-
     const unsigned d = gCpuDomain[cpu_id];
     if (d >= kDomains || !__atomic_load_n(&gPerfDomainReady[d], __ATOMIC_ACQUIRE)) return;
 
@@ -1058,21 +1106,25 @@ void perfctlCsw(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp, ui
     // queued foreground task has already lost part of its first frame.
     // Reuse the active row on P cores without waiting for a full quantum.
     const uint64_t wait = oncore->scheduling_latency_at_same_basepri;
-    const bool queued = event == CONTEXT_SWITCH && oncore->thread_id != 0 && d != 0u &&
-                        (sampledMode == TbPower::Balanced || perfMode) &&
-                        (cls == PERFCONTROL_CLASS_UI || initiated) &&
-                        gQueueWaitMinAbs != 0 && wait >= gQueueWaitMinAbs &&
+    const bool pCoreFg = event == CONTEXT_SWITCH && oncore->thread_id != 0 && d != 0u &&
+                         (sampledMode == TbPower::Balanced || perfMode) &&
+                         (cls == PERFCONTROL_CLASS_UI || initiated);
+    const bool queued = pCoreFg && gQueueWaitMinAbs != 0 && wait >= gQueueWaitMinAbs &&
                         wait <= gQueueWaitMaxAbs && wait <= timestamp;
+    // A preempted foreground task that did real pre-quantum work and resumes
+    // within a short gap should not reset back to the cold idle knee.
+    const bool continued = __builtin_expect(resume, 0) && pCoreFg && gQueueWaitMinAbs &&
+                           validForeground(*oncore, timestamp, cycle, sampledMode);
     // Default-QoS clients can run both command encoding and completion work.
     // Only a recent accepted lit job qualifies them, never a display timer.
     const uint64_t start = sampledMode == TbPower::Balanced
         ? __atomic_load_n(&gSubmitStart, __ATOMIC_ACQUIRE) : 0;
     const bool submitting = start && timestamp >= start && timestamp - start < gSubmitDurationAbs;
     const bool foreground = sampledMode == TbPower::Balanced &&
-                            (submitting || initiated || queued ||
+                            (submitting || initiated || queued || continued ||
                              (ui && (wiActive || touchAct || busyPm >= TbPower::cpuQuietPm)));
     const PerfLevels &levels = foreground ? gBalancedForeground[d] : gPerfLevels[d][sampledMode];
-    const bool active = submitting || touchAct || queued || busyPm >= 350u ||
+    const bool active = submitting || touchAct || queued || continued || busyPm >= 350u ||
                         (foreground && (wiActive || busyPm >= TbPower::cpuQuietPm)) ||
                         (perfMode && __atomic_load_n(&gFramingCached, __ATOMIC_RELAXED) != 0u);
     uint32_t want = 0;
@@ -1142,7 +1194,7 @@ void registerPerfControl() {
     cbs.csw = perfctlCsw;
     cbs.state_update = perfctlStateUpdate;
     cbs.work_interval_ctl = perfctlWorkIntervalCtl;
-    sched_perfcontrol_register_callbacks(&cbs, 0);
+    sched_perfcontrol_register_callbacks(&cbs, sizeof(PerfThreadState));
     __atomic_store_n(&gPerfCtlRegistered, 1u, __ATOMIC_RELEASE);
 }
 

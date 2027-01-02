@@ -19,6 +19,7 @@ def section(start, end):
 
 PREAMBLE = r"""
 #include <cassert>
+#include <string.h>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
@@ -40,6 +41,7 @@ struct perfcontrol_thread_data {
     perfcontrol_class_t perfctl_class;
     uint64_t thread_id = 0;
     uint64_t scheduling_latency_at_same_basepri = 0;
+    void *perfctl_state = nullptr;
 };
 struct perfcontrol_cpu_counters {};
 """ + section("constexpr unsigned kDomains", "constexpr uint64_t kDomainBase") + section(
@@ -1296,6 +1298,215 @@ int main() {
     gFrameMs = gov.frameAbs = 0;
     start(Balanced);
     assert(gov.frameEnd <= nowNs && !gFramingCached);
+}
+""")
+
+
+    def test_preempted_foreground_continuation(self):
+        self.run_cpp(r"""
+#include <limits>
+using perfcontrol_state_t = void *;
+using perfcontrol_work_interval_t = void *;
+using perfcontrol_work_interval_instance_t = void *;
+enum { SCHED_PERFCONTROL_CALLBACKS_VERSION_8 = 8 };
+struct sched_perfcontrol_callbacks {
+    unsigned version;
+    void (*work_interval_notify)(perfcontrol_state_t, perfcontrol_work_interval_t);
+    void (*csw)(perfcontrol_event, uint32_t, uint64_t, uint32_t,
+                perfcontrol_thread_data *, perfcontrol_thread_data *,
+                perfcontrol_cpu_counters *, uint64_t *);
+    void (*state_update)(perfcontrol_event, uint32_t, uint64_t, uint32_t,
+                         perfcontrol_thread_data *, uint64_t *);
+    void (*work_interval_ctl)(perfcontrol_state_t, perfcontrol_work_interval_instance_t);
+};
+void perfctlWorkIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t) {}
+void perfctlWorkIntervalCtl(perfcontrol_state_t, perfcontrol_work_interval_instance_t) {}
+void PE_parse_boot_argn(const char *, void *, int) {}
+IOSimpleLock *IOSimpleLockAlloc() { static unsigned n = 0; assert(n < 4); return &locks[n++]; }
+void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns * 24ull / 1000ull; }
+unsigned registeredStateSize = 0;
+void sched_perfcontrol_register_callbacks(sched_perfcontrol_callbacks *cbs, unsigned sz) {
+    assert(cbs->csw == perfctlCsw && cbs->version == SCHED_PERFCONTROL_CALLBACKS_VERSION_8);
+    registeredStateSize = sz;
+}
+""" + section("void registerPerfControl(", "void setL3Level(") + r"""
+int main() {
+    using namespace TbPower;
+    constexpr uint64_t ms = 24000ull, minRun = 2 * ms, maxGap = 2 * ms;
+    constexpr uint64_t maxRun = 1000 * ms, baseT = 2000 * ms;
+    constexpr int ui = PERFCONTROL_CLASS_UI, user = PERFCONTROL_CLASS_USER_INITIATED;
+    for (unsigned d = 0; d < kDomains; ++d) setup(d);
+    const unsigned khz[] = {480000, 710400, 1497600, 1651200, 1996800,
+                            2112000, 2400000, 2600000, 2800000};
+    for (unsigned i = 0; i < 9; ++i) gLevels[3].khz[i] = khz[i];
+    initPerfLevels(3);
+    auto resetD = [&](unsigned d, unsigned cap = 8) {
+        unsigned c = 0, dn = 0; commitDomainVote(d, 0, cap, 1, false, 0, c, dn); checkVote(d, 0);
+    };
+    auto setMode = [&](int m) { gPowerMode = m; gPerfModeCached = static_cast<uint32_t>(m); };
+    auto magicOf = [](const uint64_t b[8]) { uint32_t m = 0; memcpy(&m, b, sizeof m); return m; };
+    uint64_t buf[8] = {};
+    perfcontrol_thread_data other{PERFCONTROL_CLASS_NONUI, 999};
+    auto prep = [&](unsigned sd, unsigned dd, int m = Balanced) {
+        setMode(m); gScreenOffCached = 0; dark = false; gCurBusyPm[sd] = gCurBusyPm[dd] = 0;
+        resetD(sd); if (dd != sd) resetD(dd); memset(buf, 0, sizeof buf);
+    };
+    auto csw = [&](perfcontrol_event ev, unsigned cpu, uint64_t ts,
+                   perfcontrol_thread_data *off, perfcontrol_thread_data *on) {
+        perfctlCsw(ev, cpu, ts, 0, off, on, nullptr, nullptr);
+    };
+    // Unregistered thresholds must never save or raise.
+    prep(1, 2);
+    {
+        perfcontrol_thread_data t{ui, 71, 0, buf};
+        csw(CONTEXT_SWITCH, 3, baseT, nullptr, &t);
+        csw(CONTEXT_SWITCH, 3, baseT + 3 * ms, &t, &other); assert(!magicOf(buf));
+        csw(CONTEXT_SWITCH, 5, baseT + 4 * ms, nullptr, &t); checkVote(2, 3);
+    }
+    registerPerfControl();
+    assert(gPerfCtlRegistered && registeredStateSize == sizeof(PerfThreadState) &&
+           registeredStateSize > 0 && registeredStateSize <= 64u);
+    struct Case {
+        unsigned src, dst, exp;
+        uint64_t run, gap, tid;
+        int mode;
+        perfcontrol_event offEv, onEv;
+        bool checkStarted;
+    };
+    const Case cases[] = {
+        {3, 5, 6, 3 * ms, 1 * ms, 71, Balanced, CONTEXT_SWITCH, CONTEXT_SWITCH, false},
+        {1, 5, 6, 4 * ms, 1 * ms, 71, Balanced, CONTEXT_SWITCH, CONTEXT_SWITCH, false},
+        {5, 1, 6, 5 * ms, 1 * ms, 71, Balanced, CONTEXT_SWITCH, CONTEXT_SWITCH, false},
+        {5, 5, 6, 3 * ms, 1 * ms, 71, Balanced, CONTEXT_SWITCH, CONTEXT_SWITCH, false},
+        {3, 5, 6, 3 * ms, 1 * ms, 71, Performance, CONTEXT_SWITCH, CONTEXT_SWITCH, false},
+        {3, 5, 2, 3 * ms, 1 * ms, 71, Saver, CONTEXT_SWITCH, CONTEXT_SWITCH, false},
+        {3, 0, 2, 3 * ms, 1 * ms, 71, Balanced, CONTEXT_SWITCH, CONTEXT_SWITCH, false},
+        {3, 5, 3, 3 * ms, 1 * ms, 0, Balanced, CONTEXT_SWITCH, CONTEXT_SWITCH, false},
+        {3, 5, 3, 3 * ms, 1 * ms, 71, Balanced, IDLE, CONTEXT_SWITCH, false},
+        {3, 5, 3, 3 * ms, 1 * ms, 71, Balanced, CONTEXT_SWITCH, QUANTUM_EXPIRY, false},
+    };
+    const Case bounds[] = {
+        {3, 5, 3, minRun - 1, 0, 71, Balanced, CONTEXT_SWITCH, CONTEXT_SWITCH, true},
+        {3, 5, 6, minRun, 0, 71, Balanced, CONTEXT_SWITCH, CONTEXT_SWITCH, false},
+        {3, 5, 6, maxRun, maxGap, 71, Balanced, CONTEXT_SWITCH, CONTEXT_SWITCH, false},
+        {3, 5, 3, maxRun + 1, 0, 71, Balanced, CONTEXT_SWITCH, CONTEXT_SWITCH, false},
+        {3, 5, 6, 3 * ms, maxGap, 71, Balanced, CONTEXT_SWITCH, CONTEXT_SWITCH, false},
+        {3, 5, 3, 3 * ms, maxGap + 1, 71, Balanced, CONTEXT_SWITCH, CONTEXT_SWITCH, true},
+    };
+    auto runCase = [&](int cls, const Case &c) {
+        const unsigned sd = gCpuDomain[c.src], dd = gCpuDomain[c.dst];
+        prep(sd, dd, c.mode);
+        perfcontrol_thread_data t{cls, c.tid, 0, buf};
+        csw(CONTEXT_SWITCH, c.src, baseT, nullptr, &t);
+        csw(c.offEv, c.src, baseT + c.run, &t, &other);
+        if (dd == sd) resetD(dd);
+        csw(c.onEv, c.dst, baseT + c.run + c.gap, nullptr, &t);
+        checkVote(dd, c.exp);
+        if (c.exp == 6 || c.exp == 2) assert(!magicOf(buf));
+        if (c.checkStarted) assert(gPerfCswCount[c.dst].started == baseT + c.run + c.gap);
+    };
+    for (int cls : {ui, user})
+        for (const auto &c : cases) {
+            runCase(cls, c);
+            if (c.src == 3 && c.dst == 5 && c.exp == 6 && c.mode == Balanced)
+                assert(!gPerfCswCount[5].started);
+        }
+    for (const auto &c : bounds) runCase(ui, c);
+    // One-shot consumption: second dispatch cannot reuse the consumed token.
+    runCase(ui, cases[0]); resetD(2);
+    { perfcontrol_thread_data t{ui, 71, 0, buf}; csw(CONTEXT_SWITCH, 5, baseT + 4 * ms, nullptr, &t); }
+    checkVote(2, 3);
+    // Pre-quantum (5 ms) keeps continuation armed; post-quantum (8 ms) clears it.
+    for (unsigned qMs : {5u, 8u}) {
+        prep(1, 2); perfcontrol_thread_data t{user, 72, 0, buf};
+        const uint64_t offT = baseT + (qMs == 5u ? 5 : 9) * ms;
+        csw(CONTEXT_SWITCH, 3, baseT, nullptr, &t);
+        perfctlStateUpdate(QUANTUM_EXPIRY, 3, baseT + qMs * ms, 0, &t, nullptr);
+        checkVote(1, qMs == 5u ? 3u : 6u);
+        csw(CONTEXT_SWITCH, 3, offT, &t, &other);
+        assert(qMs == 5u ? magicOf(buf) == kPerfStateMagic : !magicOf(buf));
+        csw(CONTEXT_SWITCH, 5, offT + ms, nullptr, &t);
+        checkVote(2, qMs == 5u ? 6u : 3u);
+    }
+    // Null state, self-switch, aliased buffer, IDLE oncore, and garbage buffer.
+    prep(1, 2);
+    {
+        perfcontrol_thread_data noSt{ui, 73, 0, nullptr};
+        csw(CONTEXT_SWITCH, 3, baseT, nullptr, &noSt);
+        csw(CONTEXT_SWITCH, 3, baseT + 3 * ms, &noSt, &other);
+        csw(CONTEXT_SWITCH, 5, baseT + 4 * ms, nullptr, &noSt); checkVote(2, 3);
+        perfcontrol_thread_data s{ui, 74, 0, buf}, al{PERFCONTROL_CLASS_NONUI, 79, 0, buf};
+        perfcontrol_thread_data idleT{PERFCONTROL_CLASS_IDLE, 1};
+        for (perfcontrol_thread_data *on : {&s, &al, &idleT}) {
+            prep(1, 2); csw(CONTEXT_SWITCH, 3, baseT, nullptr, &s);
+            if (on == &s) resetD(1);
+            csw(CONTEXT_SWITCH, 3, baseT + 3 * ms, &s, on); assert(!magicOf(buf));
+            if (on == &s) checkVote(1, 3);
+            else { csw(CONTEXT_SWITCH, 5, baseT + 4 * ms, nullptr, &s); checkVote(2, 3); }
+        }
+        resetD(2); uint64_t garbage[8]; memset(garbage, 0xff, sizeof garbage);
+        perfcontrol_thread_data gt{ui, 75, 0, garbage};
+        csw(CONTEXT_SWITCH, 5, baseT, nullptr, &gt); checkVote(2, 3);
+        assert(magicOf(garbage) == std::numeric_limits<uint32_t>::max());
+    }
+    // Crafted states with mismatched id/time/cycle/mode/class are rejected and consumed.
+    const uint32_t cyc = sleepCycle();
+    struct BadState { PerfThreadState st; int cls; };
+    const BadState bad[] = {
+        {{kPerfStateMagic, cyc, 77, baseT + 4 * ms, Balanced, ui}, ui},
+        {{kPerfStateMagic, cyc, 76, 0, Balanced, ui}, ui},
+        {{kPerfStateMagic, cyc, 76, baseT + 6 * ms, Balanced, ui}, ui},
+        {{kPerfStateMagic, cyc + 1, 76, baseT + 4 * ms, Balanced, ui}, ui},
+        {{kPerfStateMagic, cyc + 2, 76, baseT + 4 * ms, Balanced, ui}, ui},
+        {{kPerfStateMagic, cyc, 76, baseT + 4 * ms, Performance, ui}, ui},
+        {{kPerfStateMagic, cyc, 76, baseT + 4 * ms, Balanced, user}, ui},
+        {{kPerfStateMagic, cyc, 76, baseT + 4 * ms, Balanced, ui}, user},
+    };
+    for (const auto &b : bad) {
+        resetD(2); memcpy(buf, &b.st, sizeof b.st);
+        perfcontrol_thread_data task{b.cls, 76, 0, buf};
+        csw(CONTEXT_SWITCH, 5, baseT + 5 * ms, nullptr, &task);
+        checkVote(2, 3); assert(!magicOf(buf));
+    }
+    // Switch-out invalidation, resume limits, lock contention, satisfied pressure, ineligible classes.
+    perfcontrol_thread_data t{ui, 80, 0, buf};
+    for (int k = 0; k < 4; ++k) {
+        prep(1, 2); t.perfctl_class = ui; csw(CONTEXT_SWITCH, 3, baseT, nullptr, &t);
+        if (k == 0) gSleepCycle += 2; else if (k == 1) gPowerMode = Saver;
+        else if (k == 2) t.perfctl_class = user; else dark = true;
+        csw(CONTEXT_SWITCH, 3, baseT + 3 * ms, &t, &other); assert(!magicOf(buf));
+    }
+    t.perfctl_class = ui;
+    auto armSaved = [&]() {
+        prep(1, 2); csw(CONTEXT_SWITCH, 3, baseT, nullptr, &t);
+        csw(CONTEXT_SWITCH, 3, baseT + 3 * ms, &t, &other);
+        assert(magicOf(buf) == kPerfStateMagic);
+    };
+    armSaved(); gSleepCycle += 2;
+    csw(CONTEXT_SWITCH, 5, baseT + 4 * ms, nullptr, &t); checkVote(2, 3); assert(!magicOf(buf));
+    armSaved(); beforeTry = [] { gPerfCapLevel[2] = 4; };
+    csw(CONTEXT_SWITCH, 5, baseT + 4 * ms, nullptr, &t);
+    checkVote(2, 4); assert(!beforeTry && !magicOf(buf));
+    for (bool useDark : {true, false}) {
+        armSaved(); if (useDark) dark = true; else gScreenOffCached = 1;
+        csw(CONTEXT_SWITCH, 5, baseT + 4 * ms, nullptr, &t);
+        checkVote(2, 0); assert(!magicOf(buf));
+        if (useDark) dark = false; else gScreenOffCached = 0;
+        csw(CONTEXT_SWITCH, 5, baseT + 4 * ms, nullptr, &t); checkVote(2, 3);
+    }
+    armSaved(); locks[2].held = true; const unsigned a0 = attempts;
+    csw(CONTEXT_SWITCH, 5, baseT + 4 * ms, nullptr, &t); locks[2].held = false;
+    assert(attempts == a0 + 1 && !magicOf(buf)); checkVote(2, 0);
+    armSaved(); unsigned cur = 0, dn = 0; commitDomainVote(2, 6, 8, 1, false, 0, cur, dn);
+    const unsigned w0 = writes, a1 = attempts; gCurBusyPm[2] = 400;
+    csw(CONTEXT_SWITCH, 5, baseT + 4 * ms, nullptr, &t);
+    assert(writes == w0 && attempts == a1 && !magicOf(buf)); gCurBusyPm[2] = 0;
+    for (int cls : {PERFCONTROL_CLASS_NONUI, PERFCONTROL_CLASS_BACKGROUND, PERFCONTROL_CLASS_UTILITY,
+                    PERFCONTROL_CLASS_IDLE, PERFCONTROL_CLASS_ABOVEUI, PERFCONTROL_CLASS_REALTIME}) {
+        prep(1, 2); perfcontrol_thread_data o{cls, 81, 0, buf};
+        csw(CONTEXT_SWITCH, 3, baseT, nullptr, &o);
+        csw(CONTEXT_SWITCH, 3, baseT + 3 * ms, &o, &other); assert(!magicOf(buf));
+    }
 }
 """)
 
