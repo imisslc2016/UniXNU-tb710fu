@@ -1324,6 +1324,40 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_ddr_stats,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     nullptr, 0, ddrStatsSysctl, "A", "SM8650 live DDR frequency residency from rpmh-stats");
 
+// INTID 513 is shared. In the short E3 DDR retries only, an unrelated
+// EE0 interrupt can wait for the normal wake handler. Never acknowledge
+// it here, and stop on any ambiguity or new key/alarm status.
+bool pmicWakePending(bool allowForeign) {
+    const uint32_t gic = armcpu_gic_spi_status(kWakeSpiPmic);
+    if (!(gic & 1u)) return false;
+    if (!allowForeign || gic != 3u || pmicRoute() != PmicArmed ||
+        selectedWakeIrq() != 1 || !gIntrVa ||
+        gSpmiApids == 0u || gSpmiApids > 1024u ||
+        gPmicKey.rc != 0 || gPmicKey.owner != 0u || !gPmicKey.chn ||
+        gPmicAlarm.rc != 0 || gPmicAlarm.owner != 0u || !gPmicAlarm.chn ||
+        gPmicKey.apid < 0 || gPmicAlarm.apid < 0) return true;
+    const uint32_t keyApid = static_cast<uint32_t>(gPmicKey.apid);
+    const uint32_t alarmApid = static_cast<uint32_t>(gPmicAlarm.apid);
+    if (keyApid >= gSpmiApids || alarmApid >= gSpmiApids || keyApid == alarmApid) return true;
+    const uint32_t words = (gSpmiApids + 31u) / 32u;
+    bool sawForeign = false;
+    for (uint32_t w = 0u; w < words; ++w) {
+        const uint32_t pend = rd32(gIntrVa, 4u * w);
+        if (!pend) continue;
+        if (pend == UINT32_MAX) return true;
+        const uint32_t rem = gSpmiApids - w * 32u;
+        const uint32_t valid = rem >= 32u ? UINT32_MAX : ((1u << rem) - 1u);
+        uint32_t owned = 0u;
+        if (keyApid / 32u == w) owned |= 1u << (keyApid % 32u);
+        if (alarmApid / 32u == w) owned |= 1u << (alarmApid % 32u);
+        if (pend & (~valid | owned)) return true;
+        sawForeign = true;
+    }
+    if (!sawForeign) return true;
+    return rd32(gPmicKey.chn, kSpmiIrqStatus) != 0u ||
+           rd32(gPmicAlarm.chn, kSpmiIrqStatus) != 0u;
+}
+
 // ArmCpu calls this only after the secondary CPUs are off, with interrupts
 // masked and a routable wake SPI. C4/D4/E3 stop the local virtual timer.
 // Refusing tick suspension keeps WFI, its deadline and the PON/Hall poll.
@@ -1388,6 +1422,7 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
     gArmedState = 0u;
     const bool cluster = state == kSleepStates[2] || state == kSleepStates[3];
     const int rpmhMode = __atomic_load_n(&gSleepRpmhMode, __ATOMIC_ACQUIRE);
+    const bool allowForeign = state == kSleepStates[3] && rpmhMode == 1;
     const int ufsMode = __atomic_load_n(&gSleepUfsMode, __ATOMIC_ACQUIRE);
     gLastOsiRc = 1; // not requested on WFI/C4
     gLastVotesRc = 0;
@@ -1422,7 +1457,7 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
         for (uint32_t tries = 0u; tries < 200u; ++tries) {
             rc = armcpu_sleep_set_osi(0u);
             if (rc == 0) rc = armcpu_sleep_set_osi(1u);
-            if (rc != denied || tries == 199u || (armcpu_gic_spi_status(kWakeSpiPmic) & 1u) ||
+            if (rc != denied || tries == 199u || pmicWakePending(allowForeign) ||
                 qtimerTicks() - start >= 19200ull * 20ull) break;
             spinUs(tries < 60u ? 50u : 100u);
         }
@@ -1454,10 +1489,10 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
             if (rc == -16) {
                 const uint64_t start = qtimerTicks();
                 for (uint32_t tries = 1u; tries < 11u; ++tries) {
-                    if ((armcpu_gic_spi_status(kWakeSpiPmic) & 1u) || wakeLatched() ||
+                    if (pmicWakePending(allowForeign) || wakeLatched() ||
                         qtimerTicks() - start >= 1920ull) break;
                     spinUs(10u);
-                    if ((armcpu_gic_spi_status(kWakeSpiPmic) & 1u) || wakeLatched()) break;
+                    if (pmicWakePending(allowForeign) || wakeLatched()) break;
                     rc = activeTcsReady();
                     if (rc != -16) break;
                 }

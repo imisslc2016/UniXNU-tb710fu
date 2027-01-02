@@ -38,11 +38,14 @@ int writeSysctl(int (*fn)(sysctl_oid *, void *, int, sysctl_req *), int v) {
     return fn(&o, nullptr, 0, &r);
 }
 unsigned pmicMapFails, rpmhCalls;
-struct PmicSrc { uint8_t bit; int32_t rc; volatile uint8_t *chn; };
+struct PmicSrc { uint8_t bit; int32_t rc; volatile uint8_t *chn; int32_t apid; uint32_t owner; };
 
 volatile uint32_t armcpu_sleep_deep[8];
 volatile uint8_t keyChn, alarmChn;
 PmicSrc gPmicKey, gPmicAlarm;
+uint32_t gSpmiApids;
+volatile uint8_t *gIntrVa;
+uint32_t intrWords[32];
 bool gPmicInited, gRpmhReady;
 volatile int gSleepDepth, gSleepRpmhMode, gSleepUfsMode;
 volatile int32_t gLastOsiRc, gLastVotesRc, gUfsParkRc, gUfsUnparkRc, gAlarmRc;
@@ -62,7 +65,10 @@ bool (*tb710fu_gop_sleep_ready)();
 int bootDepth, psciRet, alarmSetRet, (*tickSuspendHook)(void);
 uint32_t alarmSetCalls, alarmOffCalls, lastAlarmSeconds, wakeAfterSeconds, wakeAfterSetCalls;
 bool stormOnSet, injectKeyOnRead, injectKeyOnPark, injectKeyOnSnapshot;
-unsigned keyClears, ufsParkCalls, ufsUnparkCalls, alarmOffFailures;
+bool injectKeyOnIntrRead, injectAlarmOnIntrRead;
+unsigned keyClears, alarmClears, intrClears, ufsParkCalls, ufsUnparkCalls, alarmOffFailures;
+unsigned gicStatusCalls, intrReads, keyStatusReads, alarmStatusReads;
+uint32_t gicStatusVal, injectKeyOnGic, injectAlarmOnGic;
 uint32_t psciSetCalls, lastPsciSet, osiCalls, lastOsiMode;
 uint32_t osiDenyMode, osiFailures, osiPauseUs, pendingAt;
 int32_t osiError;
@@ -95,6 +101,10 @@ int32_t armcpu_sleep_set_osi(uint32_t mode) {
 }
 uint32_t armcpu_gic_spi_status(uint32_t id) {
     assert(id == kWakeSpiPmic);
+    ++gicStatusCalls;
+    if (injectKeyOnGic && gicStatusCalls == injectKeyOnGic) keyIrqStatus |= 0x80u;
+    if (injectAlarmOnGic && gicStatusCalls == injectAlarmOnGic) alarmIrqStatus |= 0x02u;
+    if (gicStatusVal) return gicStatusVal;
     return osiPauseUs >= pendingAt ? 3u : 2u;
 }
 bool customTicks;
@@ -102,8 +112,19 @@ uint64_t mockTicks;
 unsigned qtimerCalls, foreignCalls;
 uint64_t qtimerTicks() { ++qtimerCalls; return customTicks ? mockTicks : osiPauseUs * 96ull / 5ull; }
 uint32_t rd32(volatile uint8_t *base, uint32_t off) {
+    if (base == reinterpret_cast<volatile uint8_t *>(intrWords)) {
+        ++intrReads;
+        const uint32_t val = intrWords[off / 4u];
+        if (injectKeyOnIntrRead) { injectKeyOnIntrRead = false; keyIrqStatus |= 0x80u; }
+        if (injectAlarmOnIntrRead) { injectAlarmOnIntrRead = false; alarmIrqStatus |= 0x02u; }
+        return val;
+    }
     if (off != kSpmiIrqStatus) return 0;
-    if (base != &keyChn) return alarmIrqStatus;
+    if (base != &keyChn) {
+        ++alarmStatusReads;
+        return alarmIrqStatus;
+    }
+    ++keyStatusReads;
     const uint32_t val = keyIrqStatus;
     if (injectKeyOnRead) {
         injectKeyOnRead = false;
@@ -113,9 +134,12 @@ uint32_t rd32(volatile uint8_t *base, uint32_t off) {
 }
 void wr32(volatile uint8_t *base, uint32_t off, uint32_t mask) {
     if (base == &keyChn && off == kSpmiIrqClear) { ++keyClears; keyIrqStatus &= ~mask; }
+    else if (base == &alarmChn && off == kSpmiIrqClear) { ++alarmClears; alarmIrqStatus &= ~mask; }
+    else if (base == reinterpret_cast<volatile uint8_t *>(intrWords)) { ++intrClears; }
 }
 int spmiWrite8(volatile uint8_t *base, uint8_t reg, uint8_t mask) {
     if (base == &keyChn && reg == 0x14u) { ++keyClears; keyIrqStatus &= ~mask; }
+    else if (base == &alarmChn && reg == 0x14u) { ++alarmClears; alarmIrqStatus &= ~mask; }
     return 0;
 }
 int spmiAlarmSet(uint32_t seconds) { ++alarmSetCalls; lastAlarmSeconds = seconds; return alarmSetRet; }
@@ -125,7 +149,7 @@ bool ensurePmicIrqInited() {
     if (gPmicInited) return (pmicRoute() == PmicArmed);
     if (pmicMapFails) { --pmicMapFails; return false; }
     gPmicInited = true;
-    if (pmicPresent) { gPmicKey = {0x80u, 0, &keyChn}; gPmicAlarm = {0x02u, 0, &alarmChn}; }
+    if (pmicPresent) { gPmicKey = {0x80u, 0, &keyChn, 5, 0u}; gPmicAlarm = {0x02u, 0, &alarmChn, 7, 0u}; }
     gPmicRoute = pmicPresent ? PmicArmed : PmicOff;
     return pmicPresent;
 }
@@ -171,12 +195,18 @@ void tcsSetsOff() { ++votesClears; }
             + part("int sleepDepthSysctl(", "int sleepWakeAfterSysctl(")
             + part("int sleepWakeIrqSysctl(", "int sleepRpmhSysctl(")
             + part("int sleepPsciRawSysctl(", "int usbProbeSysctl(")
-            + part("int suspendStandbyPoll() {")
+            + part("bool pmicWakePending(")
             + r"""
 int main() {
     auto reset = [&](bool hasPmic, int depth = 3) {
         injectKeyOnRead = injectKeyOnPark = false;
-        keyClears = ufsParkCalls = ufsUnparkCalls = alarmOffFailures = 0;
+        injectKeyOnIntrRead = injectAlarmOnIntrRead = false;
+        keyClears = alarmClears = intrClears = ufsParkCalls = ufsUnparkCalls = alarmOffFailures = 0;
+        gicStatusCalls = intrReads = keyStatusReads = alarmStatusReads = 0;
+        gicStatusVal = injectKeyOnGic = injectAlarmOnGic = 0;
+        memset(intrWords, 0, sizeof(intrWords));
+        gIntrVa = reinterpret_cast<volatile uint8_t *>(intrWords);
+        gSpmiApids = 64u;
         pmicMapFails = rpmhCalls = 0;
         pmicPresent = hasPmic; rpmhPresent = true; lastMaskedState = false;
         gpuAtRest = displayAtRest = audioAtRest = true; audioChecks = 0; storageRc = 0;
@@ -193,7 +223,7 @@ int main() {
         for (auto &w : armcpu_sleep_deep) w = 0u;
         gPmicInited = stormOnSet = gRpmhReady = false;
         gPmicRoute = PmicOff;
-        gPmicKey = {0x80u, 1, nullptr}; gPmicAlarm = {0x02u, 1, nullptr};
+        gPmicKey = {0x80u, 1, nullptr, -1, 7u}; gPmicAlarm = {0x02u, 1, nullptr, -1, 7u};
         gSleepDepth = 3; gSleepUfsMode = 0; gSleepRpmhMode = 1;
         gLastOsiRc = gLastVotesRc = 0; gUfsParkRc = gUfsUnparkRc = gAlarmRc = 1;
         gVotesActive = gPmicIrqs = gPmicKeyHits = gPmicAlarmHits = gPmicIdleRun = gPmicWakeReason = 0;
@@ -779,6 +809,122 @@ int main() {
         assert(!gVotesActive && gLastVotesRc == ret);
         exitDrain();
     }
+
+    // Confirmed foreign-only INTID 513 lets default mode-1 OSI (-3) and TCS
+    // drain (-16) retries finish without clearing or masking any IRQ.
+    for (unsigned deny = 0u; deny <= 1u; ++deny) {
+        reset(true); tb710fu_lpm_init_boot();
+        gPmicKey.apid = 5; gPmicAlarm.apid = 7; // same word
+        gSpmiApids = 35u;
+        intrWords[0] = 1u << 12;
+        pendingAt = 0u; osiDenyMode = deny; osiFailures = 2u;
+        tcsReadySeq[0] = -16; tcsReadySeq[1] = -16; tcsReadySeq[2] = 0; tcsReadySeqLen = 3u;
+        enterDrain();
+        assert(gLastOsiRc == 0 && !osiFailures && osiCalls == (deny ? 6u : 4u));
+        assert(tcsReadyCalls == 3u && osiPauseUs == 120u && snapshotCalls == 1u);
+        assert(votesWrites == 1u && gVotesActive == 1u && gLastVotesRc == 3);
+        assert(keyStatusReads >= 2u && alarmStatusReads >= 2u);
+        assert(!keyClears && !alarmClears && !intrClears && !spiMaskCalls);
+        exitDrain();
+    }
+
+    // Key and alarm in separate words with foreign APID in the second word.
+    reset(true); tb710fu_lpm_init_boot();
+    gPmicKey.apid = 5; gPmicAlarm.apid = 33;
+    intrWords[1] = 1u << 2; // APID 34
+    pendingAt = 0u; osiFailures = 2u;
+    tcsReadySeq[0] = -16; tcsReadySeq[1] = 0; tcsReadySeqLen = 2u;
+    enterDrain();
+    assert(gLastOsiRc == 0 && votesWrites == 1u && gVotesActive == 1u && gLastVotesRc == 3);
+    assert(!keyClears && !alarmClears && !intrClears && !spiMaskCalls);
+    exitDrain();
+
+    // Non-mode-1 (0, 2, 3) preserves original raw abort even on confirmed foreign APID.
+    const int otherModes[3] = {0, 2, 3};
+    for (int mode : otherModes) {
+        reset(true); tb710fu_lpm_init_boot();
+        gSleepRpmhMode = mode; intrWords[0] = 1u << 12;
+        pendingAt = 0u; osiFailures = 5u;
+        enterDrain();
+        assert(gLastOsiRc == -3 && !osiPauseUs && !intrReads && !votesWrites && !gVotesActive);
+        assert(!keyClears && !alarmClears && !intrClears && !spiMaskCalls);
+        exitDrain();
+    }
+    const int optInModes[2] = {2, 3};
+    for (int mode : optInModes) {
+        reset(true); tb710fu_lpm_init_boot();
+        gSleepRpmhMode = mode; gSleepUfsMode = 2; intrWords[0] = 1u << 12;
+        pendingAt = 0u; osiFailures = 0u; tcsReadyDefault = -16;
+        enterDrain();
+        assert(gLastOsiRc == 0 && !votesWrites && !gVotesActive && gLastVotesRc == -114);
+        assert(!tcsReadyCalls && !intrReads && !keyClears && !alarmClears && !intrClears);
+        exitDrain();
+    }
+
+    // Real wake edge during OSI retry, TCS drain, or classification aborts immediately.
+    for (int kind = 0; kind < 4; ++kind) {
+        reset(true); tb710fu_lpm_init_boot();
+        intrWords[0] = 1u << 12; pendingAt = 0u; osiFailures = 5u;
+        if (kind == 0) injectKeyOnGic = 2u;
+        else if (kind == 1) injectAlarmOnGic = 2u;
+        else if (kind == 2) injectKeyOnIntrRead = true;
+        else injectAlarmOnIntrRead = true;
+        enterDrain();
+        assert(gLastOsiRc == -3 && !votesWrites && !gVotesActive);
+        assert(osiPauseUs == (kind >= 2 ? 0u : 50u));
+        assert(!keyClears && !alarmClears && !intrClears && !spiMaskCalls);
+        exitDrain();
+    }
+    for (int kind = 0; kind < 2; ++kind) {
+        reset(true); tb710fu_lpm_init_boot();
+        intrWords[0] = 1u << 12; pendingAt = 0u; tcsReadyDefault = -16;
+        if (kind == 0) injectKeyOnSpin = 1u;
+        else injectAlarmOnSpin = 1u; // even with gAlarmRc != 0
+        enterDrain();
+        assert(gLastOsiRc == 0 && tcsReadyCalls == 1u && osiPauseUs == 10u);
+        assert(!snapshotCalls && !votesWrites && !gVotesActive && gLastVotesRc == -16);
+        assert(!keyClears && !alarmClears && !intrClears && !spiMaskCalls);
+        exitDrain();
+    }
+
+    // Normal no-pending path retains the single original GIC status check.
+    reset(true); tb710fu_lpm_init_boot();
+    gicStatusVal = 2u; intrWords[0] = 1u << 12;
+    assert(!pmicWakePending(true) && gicStatusCalls == 1u && !intrReads);
+    assert(!keyStatusReads && !alarmStatusReads);
+
+    // Every missing, malformed, or ambiguous case keeps the raw abort.
+    for (int bad = 0; bad < 20; ++bad) {
+        reset(true); tb710fu_lpm_init_boot();
+        intrWords[0] = 1u << 12; gicStatusVal = 3u;
+        if (bad == 0) gicStatusVal = 1u; // pending without enabled
+        else if (bad == 1) gicStatusVal = 7u;
+        else if (bad == 2) gPmicRoute = PmicStorm;
+        else if (bad == 3) gSleepForceWakeSpi = kWakeSpiTlmm;
+        else if (bad == 4) gIntrVa = nullptr;
+        else if (bad == 5) gSpmiApids = 0u;
+        else if (bad == 6) gSpmiApids = 1025u;
+        else if (bad == 7) gPmicKey.rc = -13;
+        else if (bad == 8) gPmicAlarm.rc = -2;
+        else if (bad == 9) gPmicKey.owner = 1u;
+        else if (bad == 10) gPmicAlarm.owner = 1u;
+        else if (bad == 11) gPmicKey.apid = -1;
+        else if (bad == 12) gPmicAlarm.apid = static_cast<int32_t>(gSpmiApids);
+        else if (bad == 13) gPmicAlarm.apid = gPmicKey.apid;
+        else if (bad == 14) intrWords[0] = UINT32_MAX;
+        else if (bad == 15) { gSpmiApids = 35u; intrWords[1] = 1u << 3; }
+        else if (bad == 16) intrWords[0] = 0u; // no positive foreign APID
+        else if (bad == 17) intrWords[0] |= 1u << 5; // key APID in same word
+        else if (bad == 18) keyIrqStatus = 0x40u; // unrelated bit on key
+        else alarmIrqStatus = 0x04u; // unrelated bit on alarm
+        assert(pmicWakePending(true));
+        assert(!keyClears && !alarmClears && !intrClears && !spiMaskCalls);
+    }
+    reset(true); tb710fu_lpm_init_boot();
+    intrWords[0] = 1u << 12; gicStatusVal = 3u; gPmicKey.chn = nullptr;
+    assert(pmicWakePending(true));
+    gPmicKey.chn = &keyChn; gPmicAlarm.chn = nullptr;
+    assert(pmicWakePending(true));
 }
 """
         )
