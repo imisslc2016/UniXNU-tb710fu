@@ -389,6 +389,40 @@ struct GpuSample {
         return (word & quietBit) != 0u && submissions.snapshot() == cursor;
     }
 };
+
+// Governor publishes the latest thermally clean sample for P-core quantum
+// revisits. Readers never touch MMIO, clocks or the governor lock.
+struct QuantumPeakWindow {
+    static constexpr uint64_t maxAgeNs = 32000000ull;
+    uint64_t stamp;
+    uint64_t meta;
+
+    void clear() {
+        __atomic_store_n(&stamp, 0ull, __ATOMIC_RELEASE);
+    }
+
+    void publish(uint64_t now, uint32_t cycle, uint32_t mode) {
+        if (!now || (cycle & 1u) || (mode != Balanced && mode != Performance)) {
+            clear();
+            return;
+        }
+        const uint64_t word = (static_cast<uint64_t>(cycle) << 32) | mode;
+        if (__atomic_load_n(&meta, __ATOMIC_RELAXED) != word) {
+            clear();
+            __atomic_store_n(&meta, word, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&stamp, now, __ATOMIC_RELEASE);
+    }
+
+    bool eligible(uint32_t mode, uint32_t cycle, uint64_t now, uint64_t maxAge) const {
+        if (!maxAge || (cycle & 1u) || (mode != Balanced && mode != Performance)) return false;
+        const uint64_t t = __atomic_load_n(&stamp, __ATOMIC_ACQUIRE);
+        if (!t || now < t || now - t > maxAge) return false;
+        const uint64_t word = __atomic_load_n(&meta, __ATOMIC_ACQUIRE);
+        if (t != __atomic_load_n(&stamp, __ATOMIC_ACQUIRE)) return false;
+        return word == ((static_cast<uint64_t>(cycle) << 32) | mode);
+    }
+};
 } // namespace TbPower
 
 extern const TbPower::GpuSample *tb710fu_dcvs_sample();

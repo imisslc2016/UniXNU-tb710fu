@@ -302,6 +302,10 @@ uint64_t gWiActiveEnd = 0;
 uint64_t gWiMaxHoldAbs = 0;
 uint64_t gSustainedRunAbs = 0;
 uint64_t gSubmitStart = 0, gSubmitDurationAbs = 0;
+TbPower::QuantumPeakWindow gQuantumPeak = {};
+uint64_t gQuantumPeakMaxAgeAbs = 0;
+uint64_t gGpuPeerMaxAgeAbs = 0;
+constexpr int kGpuGamingDeciC = 740;
 uint64_t gQueueWaitMinAbs = 0, gQueueWaitMaxAbs = 0;
 constexpr uint32_t kPerfStateMagic = 0x54424647u;
 // Stored in XNU's 8-byte aligned 64-byte thread->machine.perfctrl_state.
@@ -379,9 +383,10 @@ int readTsensBankMaxDeciC(uintptr_t va, unsigned firstSensor, unsigned lastSenso
     return maxDeciC;
 }
 
-int readCpuTsensDeciC() {
+int readCpuTsensDeciC(bool *bothBanks = nullptr) {
     const int t0 = readTsensBankMaxDeciC(gCpuTsens0.va, 1u, 14u);
     const int t1 = readTsensBankMaxDeciC(gCpuTsens1.va, 1u, 5u);
+    if (bothBanks) *bothBanks = (t0 > 0 && t1 > 0);
     const int cpuMax = (t0 > t1) ? t0 : t1;
     return (cpuMax > 0) ? cpuMax : tb710fu_a750_temp_deci_c();
 }
@@ -952,8 +957,19 @@ bool lockAwakeSample(uint32_t cycle) {
     return false;
 }
 
+inline bool quantumPeakEligible(uint32_t mode, uint32_t cycle, uint64_t timestamp) {
+    return gQuantumPeak.eligible(mode, cycle, timestamp, gQuantumPeakMaxAgeAbs);
+}
+
 bool perfctlRaise(unsigned d, unsigned want, uint32_t sampledMode, uint32_t cycle = sleepCycle(),
-                  bool foreground = false) {
+                  bool foreground = false, uint64_t quantum = 0) {
+    // Revisit only a cold foreground run that lasted through a full quantum.
+    // Use the already filtered LUT. Cap and thermal evidence are checked
+    // again after the try-lock and never require an IRQ-time sensor read.
+    const unsigned normal = want;
+    const bool peak = quantum && foreground && d && gLevels[d].count > want + 1u &&
+                      quantumPeakEligible(sampledMode, cycle, quantum);
+    if (peak) want = gLevels[d].count - 1u;
     // Avoid lock traffic on the common no-change path. A cap or a new
     // governor vote can land between this check and the try-lock.
     const unsigned limit = __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED);
@@ -962,8 +978,17 @@ bool perfctlRaise(unsigned d, unsigned want, uint32_t sampledMode, uint32_t cycl
     if (want <= __atomic_load_n(&w.demand, __ATOMIC_RELAXED)) return false;
     IOSimpleLock *lock = gPerfVoteLock[d];
     if ((cycle & 1u) || !lock || !IOSimpleLockTryLock(lock)) return false;
+    if (peak) {
+        // A750 can revoke its sample independently between governor ticks.
+        const bool fresh = tb710fu_a750_cpu_peer_ready(quantum, gGpuPeerMaxAgeAbs);
+        const int gpu = tb710fu_a750_temp_deci_c();
+        if (!fresh || gpu <= 0 || gpu >= kGpuGamingDeciC ||
+            !quantumPeakEligible(sampledMode, cycle, quantum))
+            want = normal;
+    }
     const unsigned cap = __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED);
     if (want > cap) want = cap;
+    const unsigned previous = __atomic_load_n(&w.demand, __ATOMIC_RELAXED);
     // The panel can turn off between governor polls. This getter only reads
     // the board's atomic panel flag and never takes the backlight mutex.
     const bool accept = cycle == sleepCycle() &&
@@ -971,14 +996,14 @@ bool perfctlRaise(unsigned d, unsigned want, uint32_t sampledMode, uint32_t cycl
                         sampledMode == __atomic_load_n(&gPerfModeCached, __ATOMIC_ACQUIRE) &&
                         !__atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED) &&
                         want < gLevels[d].count &&
-                        want > __atomic_load_n(&w.demand, __ATOMIC_RELAXED) &&
+                        want > previous &&
                         !tb710fu_backlight_is_off();
     if (accept) {
         // A genuine new dispatch can reclaim only the unexpired portion of
         // the normal hold. A changed mode or tighter cap wins immediately.
         const bool track = foreground && d >= 2u && sampledMode != TbPower::Saver &&
                            gPerfLevels[d][sampledMode].idleKnee;
-        if (track && w.tailMode == sampledMode + 1 && w.parkedLevel > want)
+        if (track && !quantum && w.tailMode == sampledMode + 1 && w.parkedLevel > want)
             want = w.parkedLevel <= cap ? w.parkedLevel : cap;
         w.tailMode = track ? sampledMode + 1 : 0;
         w.quietSamples = w.parkedLevel = 0;
@@ -988,9 +1013,12 @@ bool perfctlRaise(unsigned d, unsigned want, uint32_t sampledMode, uint32_t cycl
         setDomainLevel(d, want);
         __atomic_fetch_add(&gPerfFastUps[d], 1u, __ATOMIC_RELAXED);
     }
-    // A higher peer vote can hide a genuine dispatch. Remember only the
-    // requested level and don't count a register write in that case.
-    if (accept) __atomic_store_n(&w.demand, want, __ATOMIC_RELAXED);
+    // A higher peer vote can hide a genuine dispatch. Keep its normal
+    // demand without renewing the peak past the next governor sample.
+    if (accept) {
+        const unsigned demand = peak && want > normal ? normal : want;
+        if (demand > previous) __atomic_store_n(&w.demand, demand, __ATOMIC_RELAXED);
+    }
     IOSimpleLockUnlock(lock);
     return raise;
 }
@@ -1259,11 +1287,14 @@ void perfctlStateUpdate(perfcontrol_event event, uint32_t cpu_id, uint64_t times
         __atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED)) return;
     const PerfLevels &levels = run.mode == TbPower::Balanced ? gBalancedForeground[d] : gPerfLevels[d][run.mode];
     const unsigned want = run.cls == PERFCONTROL_CLASS_UI ? levels.ui : levels.initiated;
-    if (perfctlRaise(d, want, run.mode, run.cycle, true))
+    if (perfctlRaise(d, want, run.mode, run.cycle, true, timestamp))
         __atomic_fetch_add(&run.quantumRises, 1ull, __ATOMIC_RELAXED);
 }
 
 void registerPerfControl() {
+    // Two 48 ms TSENS periods plus one 32 ms interval. The governor
+    // also needs this age limit when callbacks are disabled.
+    nanoseconds_to_absolutetime(128000000ull, &gGpuPeerMaxAgeAbs);
     PE_parse_boot_argn("tb710fu-perfctl", &gPerfCtlEnabled, sizeof(gPerfCtlEnabled));
     if (!gPerfCtlEnabled) return;
     IOLockLock(gLock);
@@ -1272,6 +1303,7 @@ void registerPerfControl() {
     nanoseconds_to_absolutetime(33000000ull, &gWiMaxHoldAbs);
     nanoseconds_to_absolutetime(8000000ull, &gSustainedRunAbs);
     nanoseconds_to_absolutetime(TbPower::SubmitStartup::durationNs, &gSubmitDurationAbs);
+    nanoseconds_to_absolutetime(TbPower::QuantumPeakWindow::maxAgeNs, &gQuantumPeakMaxAgeAbs);
     nanoseconds_to_absolutetime(2000000ull, &gQueueWaitMinAbs);
     nanoseconds_to_absolutetime(1000000000ull, &gQueueWaitMaxAbs);
     static struct sched_perfcontrol_callbacks cbs = {};
@@ -1424,9 +1456,6 @@ void governorThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "tb710fu-cpufreq");
     unsigned peerEnabled = 1;
     PE_parse_boot_argn("tb710fu-cpufreq-peer", &peerEnabled, sizeof(peerEnabled));
-    // Two normal 48 ms TSENS periods plus one 32 ms sampling interval.
-    uint64_t peerMaxAge = 0;
-    nanoseconds_to_absolutetime(128000000ull, &peerMaxAge);
     uint64_t gpuQuietMaxAge = 0;
     nanoseconds_to_absolutetime(32000000ull, &gpuQuietMaxAge);
     registerPowerMode();
@@ -1592,9 +1621,12 @@ void governorThread(void *, wait_result_t) {
 
         const bool hotMemory = load.update(busy);
         uint64_t maxPBusy = 0;
-        const bool peerReady = peerEnabled && load.peerReady() && !highFps && !screenOff &&
-                               mode != TbPower::Saver && tb710fu_a750_cpu_peer_ready(t, peerMaxAge);
-        const int cpuTemp = readCpuTsensDeciC();
+        const bool gpuThermalReady = !screenOff &&
+                                     (mode == TbPower::Balanced || mode == TbPower::Performance) &&
+                                     tb710fu_a750_cpu_peer_ready(t, gGpuPeerMaxAgeAbs);
+        const bool peerReady = peerEnabled && load.peerReady() && !highFps && gpuThermalReady;
+        bool cpuTsensBoth = false;
+        const int cpuTemp = readCpuTsensDeciC(&cpuTsensBoth);
         const int gpuTemp = tb710fu_a750_temp_deci_c();
         const auto &thermalPol = TbPower::thermalPolicy(mode);
         // Mode- and workload-aware SM8650 smooth linear thermal envelope:
@@ -1603,7 +1635,7 @@ void governorThread(void *, wait_result_t) {
         // engages an anti-LMh efficiency knee (85..93 C) trimming shared-APC1 d1
         // first and holding X4 at 2688 MHz so Qualcomm's 95 C 1939 MHz LMh cliff
         // never fires.
-        const bool hotGaming = (mode == TbPower::Performance) && (gpuTemp >= 740);
+        const bool hotGaming = (mode == TbPower::Performance) && (gpuTemp >= kGpuGamingDeciC);
         const int effWarmTemp = hotGaming ? 890 : thermalPol.cpuWarmTemp;
         const int effHotTemp = hotGaming ? 930 : thermalPol.cpuHotTemp;
         static constexpr uint32_t kHotCapCpuKHz[kDomains] = {
@@ -1615,8 +1647,12 @@ void governorThread(void *, wait_result_t) {
         const uint32_t *kHotCapKHz = hotGaming ? kHotCapGameKHz : kHotCapCpuKHz;
         const uint32_t thermalTaperPm =
             computeCpuThermalTaperPm(cpuTemp, effWarmTemp, effHotTemp);
+        const bool quantumPeakReady = gpuThermalReady && cpuTsensBoth &&
+                                      cpuTemp > 0 && cpuTemp < effWarmTemp - 40 &&
+                                      !thermalTaperPm && gpuTemp > 0 && gpuTemp < kGpuGamingDeciC;
         unsigned newlyReady = 0;
         if (!lockAwakeSample(cycle)) continue;
+        if (!quantumPeakReady) gQuantumPeak.clear();
         __atomic_store_n(&gTouchActiveCached, touchBoost ? 1u : 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&gFramingCached, framing ? 1u : 0u, __ATOMIC_RELAXED);
         if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
@@ -1718,6 +1754,8 @@ void governorThread(void *, wait_result_t) {
             if (firstVote && gPerfVoteLock[d])
                 __atomic_store_n(&gPerfDomainReady[d], 1u, __ATOMIC_RELEASE);
         }
+        if (quantumPeakReady)
+            gQuantumPeak.publish(t, cycle, static_cast<uint32_t>(mode));
         // A BWMON peak can also span sleep. Clear it after restoring CPU caps,
         // still under the lock that excludes power transitions.
         winNs += ns;
@@ -1948,6 +1986,7 @@ extern "C" void tb710fu_cpu_sleep_prepare(void) {
     __atomic_add_fetch(&gSleepCycle, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSubmitStart, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&gWiActiveEnd, 0ull, __ATOMIC_RELEASE);
+    gQuantumPeak.clear();
     __atomic_store_n(&gFramingCached, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&gTouchActiveCached, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&gSleepLitCursor, tb710fu_dcvs_sample()->submissions.snapshot(), __ATOMIC_RELEASE);

@@ -27,6 +27,7 @@ class L3Sleep(unittest.TestCase):
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include "Tb710fuPowerPolicy.h"
 struct IOMemoryMap;
 struct sysctl_oid {};
 """, *constants,
@@ -43,9 +44,9 @@ bool held, *gLock = &held;
 void IOLockLock(bool *p) { assert(!*p); *p = true; }
 void IOLockUnlock(bool *p) { assert(*p); *p = false; }
 struct { bool ready; unsigned curLevel; } gDdr{};
-struct MockSubs { uint64_t snapshot() const { return 0; } };
-struct MockSample { MockSubs submissions; } gDcvsSample{};
-const MockSample *tb710fu_dcvs_sample() { return &gDcvsSample; }
+TbPower::QuantumPeakWindow gQuantumPeak{};
+TbPower::GpuSample gDcvsSample{};
+const TbPower::GpuSample *tb710fu_dcvs_sample() { return &gDcvsSample; }
 bool sendCpuDdrVote(unsigned) { assert(false); return false; }
 void setDomainLevel(unsigned, unsigned) { assert(false); }
 uint64_t mach_absolute_time() { return 1; }
@@ -88,8 +89,10 @@ void check(std::initializer_list<unsigned> multipliers, unsigned floorMHz, unsig
     gL3.voted = -1;
     writes = 0;
     gSubmitStart = 42;
+    gQuantumPeak.publish(42, sleepCycle(), TbPower::Performance);
+    assert(gQuantumPeak.stamp);
     tb710fu_cpu_sleep_prepare();
-    assert(!gSubmitStart);
+    assert(!gSubmitStart && !gQuantumPeak.stamp);
     tb710fu_cpu_sleep_resume();
     assert(!gSubmitStart);
     assert(writes == 0 && strstr(gSleepCpuReport, "l3=-1 restore=0"));
@@ -127,7 +130,8 @@ int main() {
             cpp.write_text("\n".join(parts), encoding="utf-8")
             exe = cpp.with_suffix(".exe")
             cmd = shlex.split(os.environ.get("CXX", "c++")) + shlex.split(os.environ.get("CXXFLAGS", ""))
-            subprocess.run([*cmd, "-std=c++17", str(cpp), "-o", str(exe)], check=True)
+            include = Path(__file__).resolve().parents[1] / "package"
+            subprocess.run([*cmd, "-std=c++17", "-I", str(include), str(cpp), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 
 

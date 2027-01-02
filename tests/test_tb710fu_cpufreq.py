@@ -24,6 +24,10 @@ PREAMBLE = r"""
 #include <cstdio>
 #include <initializer_list>
 #include "Tb710fuPowerPolicy.h"
+int gpuTempDeciC = 500;
+bool peerThermalReady = true;
+int tb710fu_a750_temp_deci_c() { return gpuTempDeciC; }
+extern "C" bool tb710fu_a750_cpu_peer_ready(uint64_t, uint64_t maxAge) { return maxAge && peerThermalReady; }
 struct IOMemoryMap;
 struct IOLock { bool held; };
 IOLock governor{};
@@ -144,8 +148,8 @@ const TbPower::GpuSample *tb710fu_dcvs_sample() { return &gGpuSample; }
 constexpr uint64_t kMs = 1000000ull;
 uint64_t nowNs = 1000 * kMs, overrideWaitNs = 0, touchMach = 0, cpuIdleNs[kCpus] = {};
 unsigned cpuBusyPm[kCpus] = {}, lastWaitMs = 0, bwmonZoneMax[2] = {}, bwmonClears[2] = {};
-int cpuTempDeciC = 500, gpuTempDeciC = 500;
-bool peerThermalReady = true;
+int cpuTempDeciC = 500;
+bool tsensBothBanks = true;
 void (*onNsToAbs)() = nullptr;
 uint64_t mach_absolute_time() { return nowNs; }
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) {
@@ -155,9 +159,10 @@ void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) {
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 uint64_t tb710fu_cpu_idle_mach(int c) { return cpuIdleNs[c]; }
 uint64_t tb710fu_touch_last_mach() { return touchMach; }
-int readCpuTsensDeciC() { return cpuTempDeciC; }
-int tb710fu_a750_temp_deci_c() { return gpuTempDeciC; }
-extern "C" bool tb710fu_a750_cpu_peer_ready(uint64_t, uint64_t) { return peerThermalReady; }
+int readCpuTsensDeciC(bool *bothBanks = nullptr) {
+    if (bothBanks) *bothBanks = tsensBothBanks;
+    return cpuTempDeciC;
+}
 extern "C" void tb710fu_governor_policy_changed() { assert(!governor.held && !(sleepCycle() & 1u)); }
 extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t, const uint32_t *, const uint32_t *) {
     lastWaitMs = ms;
@@ -207,7 +212,6 @@ void wr32(uintptr_t base, uint32_t reg, uint32_t val) {
 ) + r"""
 struct ReplayGovernor {
     unsigned peerEnabled = 1;
-    uint64_t peerMaxAge = 128 * kMs;
     uint64_t gpuQuietMaxAge = 32 * kMs;
     uint64_t lastIdle[kCpus] = {};
     uint64_t lastT = nowNs;
@@ -244,6 +248,7 @@ struct ReplayGovernor {
     uint32_t llccBwMbps = 0;
     uint32_t ddrBwMbps = 0;
     ReplayGovernor() {
+        gGpuPeerMaxAgeAbs = 128 * kMs;
         for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = tb710fu_cpu_idle_mach(static_cast<int>(c));
         litCursor = submissions.snapshot();
     }
@@ -494,7 +499,7 @@ bool sample(uint32_t cycle, unsigned thermalTaperPm, bool screenOff) {
     constexpr int mode = TbPower::Balanced, cpuTemp = 660;
     const auto &framePolicy = TbPower::policies[mode];
     constexpr bool fastPoll = false, framing = false, highFps = false, peerReady = false;
-    constexpr bool touchBoost = false, allCpuIdle = false;
+    constexpr bool touchBoost = false, allCpuIdle = false, quantumPeakReady = false;
     const bool woke = cycle != submitCycle;
     unsigned gFrameWindows = 0;
     constexpr unsigned ns = 1000, gFramePct = 42;
@@ -1809,6 +1814,188 @@ int main() {
     assert(!gov.cur[3] && !gDomain[3].parkedLevel && gPerfCapLevel[3] == 8); checkVote(3, 0);
     cpuBusyPm[1] = 400; step(); clearBusy(); step(); step();
     assert(gov.cur[3] == 3 && !gDomain[3].parkedLevel); checkVote(3, 3);
+}
+""")
+
+    def test_sustained_quantum_peak_eligibility_and_fallbacks(self):
+        self.run_cpp(r"""
+constexpr uint32_t kRegFreqLut = 0x100, kXoKHz = 19200, kGpllHalfKHz = 300000;
+Window gCpuTsens0{}, gCpuTsens1{};
+uint32_t gCapKHz = 0, gFloorKHz = 0, tsens0[16] = {}, tsens1[16] = {}, lut[kLutEntries] = {};
+uint32_t rd32(uintptr_t b, uint32_t r) {
+    return b == 0x4000 ? tsens0[(r - 0xa0u) / 4u] : (b == 0x5000 ? tsens1[(r - 0xa0u) / 4u] : lut[(r - kRegFreqLut) / 4u]);
+}
+""" + section("inline uint32_t lutKHz(", "// SM8650 CPU TSENS") + section(
+            "int readTsensBankMaxDeciC(", "// SM8650 LLCC CPUSS"
+        ) + section("void buildLevels(", "inline bool filterTurboForDomain(") + r"""
+int main() {
+    auto setT = [](int a, int b) {
+        memset(tsens0, 0, sizeof tsens0); memset(tsens1, 0, sizeof tsens1);
+        if (a >= 0) tsens0[3] = (1u << 21) | (uint32_t(a) & 0xfffu);
+        if (b >= 0) tsens1[2] = (1u << 21) | (uint32_t(b) & 0xfffu);
+    };
+    gCpuTsens0.va = 0x4000; gCpuTsens1.va = 0x5000; bool both = false;
+    setT(600, 550); assert(readCpuTsensDeciC(&both) == 600 && both && readCpuTsensDeciC() == 600);
+    setT(-1, 550); assert(readCpuTsensDeciC(&both) == 550 && !both);
+    setT(0, 550);  assert(readCpuTsensDeciC(&both) == 550 && !both);
+    setT(600, -1); assert(readCpuTsensDeciC(&both) == 600 && !both);
+    setT(-1, -1);  assert(readCpuTsensDeciC(&both) == 500 && !both);
+    setT(600, 550); gCpuTsens1.va = 0; assert(readCpuTsensDeciC(&both) == 600 && !both);
+    // Filtered LUT: peak must target the highest filtered row, never a filtered turbo row.
+    setup(2); for (unsigned i = 0; i < 8; ++i) lut[i] = (1u << 30) | (20u + 10u * i);
+    lut[8] = lut[9] = (1u << 30) | (1u << 16) | 120u;
+    buildLevels(gDomain[2], gLevels[2], true);
+    assert(gDomain[2].rawRows == 9 && gLevels[2].count == 8 && gDomain[2].maxKHz == 1728000);
+    initPerfLevels(2); gSustainedRunAbs = 8; gQuantumPeakMaxAgeAbs = 32; gGpuPeerMaxAgeAbs = 128;
+    gQuantumPeak.publish(100, sleepCycle(), TbPower::Balanced);
+    unsigned cur = 0, dn = 0; commitDomainVote(2, 0, 7, 1, false, 0, cur, dn);
+    perfcontrol_thread_data user{PERFCONTROL_CLASS_USER_INITIATED, 77};
+    perfctlCsw(CONTEXT_SWITCH, 5, 100, 0, nullptr, &user, nullptr, nullptr); checkVote(2, 3);
+    perfctlStateUpdate(QUANTUM_EXPIRY, 5, 110, 0, &user, nullptr);
+    checkVote(2, 7); assert(gDomain[2].voted == 7 && gDomain[2].votedKHz == 1728000);
+}
+""")
+        self.run_cpp(REPLAY_GOVERNOR + r"""
+using perfcontrol_state_t = void *;
+using perfcontrol_work_interval_t = void *;
+using perfcontrol_work_interval_instance_t = void *;
+enum { SCHED_PERFCONTROL_CALLBACKS_VERSION_8 = 8 };
+struct sched_perfcontrol_callbacks {
+    unsigned version;
+    void (*work_interval_notify)(perfcontrol_state_t, perfcontrol_work_interval_t);
+    void (*csw)(perfcontrol_event, uint32_t, uint64_t, uint32_t, perfcontrol_thread_data *,
+                perfcontrol_thread_data *, perfcontrol_cpu_counters *, uint64_t *);
+    void (*state_update)(perfcontrol_event, uint32_t, uint64_t, uint32_t, perfcontrol_thread_data *, uint64_t *);
+    void (*work_interval_ctl)(perfcontrol_state_t, perfcontrol_work_interval_instance_t);
+};
+void perfctlWorkIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t) {}
+void perfctlWorkIntervalCtl(perfcontrol_state_t, perfcontrol_work_interval_instance_t) {}
+void PE_parse_boot_argn(const char *, void *, int) {}
+IOSimpleLock *IOSimpleLockAlloc() { static unsigned n = 0; assert(n < kDomains); return &locks[n++]; }
+void sched_perfcontrol_register_callbacks(sched_perfcontrol_callbacks *cbs, unsigned) {
+    assert(cbs->csw == perfctlCsw && cbs->state_update == perfctlStateUpdate);
+}
+""" + section("void registerPerfControl(", "void setL3Level(") + r"""
+ReplayGovernor *gTestGov = nullptr;
+int main() {
+    using namespace TbPower;
+    constexpr int kUi = PERFCONTROL_CLASS_UI, kIn = PERFCONTROL_CLASS_USER_INITIATED;
+    assert(!quantumPeakEligible(Balanced, 0, nowNs));
+    registerPerfControl();
+    assert(gPerfCtlRegistered && gSustainedRunAbs == 8 * kMs && gQuantumPeakMaxAgeAbs == 32 * kMs);
+    for (unsigned d = 0; d < kDomains; ++d) { setup(d); gDomain[d].usableRows = gLevels[d].count; }
+    ReplayGovernor gov; gTestGov = &gov;
+    auto resetD = [&](unsigned d) {
+        unsigned c = 0, dn = 0; commitDomainVote(d, 0, gPerfCapLevel[d], 1, false, 0, c, dn); checkVote(d, 0);
+    };
+    auto csw = [](unsigned cpu, uint64_t at, perfcontrol_thread_data *t) {
+        perfctlCsw(CONTEXT_SWITCH, cpu, at, 0, nullptr, t, nullptr, nullptr);
+    };
+    auto qexp = [](unsigned cpu, uint64_t at, perfcontrol_thread_data *t) {
+        perfctlStateUpdate(QUANTUM_EXPIRY, cpu, at, 0, t, nullptr);
+    };
+    auto runQ = [&](unsigned cpu, int cls, uint64_t at, uint64_t exp, unsigned wD, unsigned wQ, uint64_t tid = 77) {
+        const unsigned d = gCpuDomain[cpu]; resetD(d);
+        perfcontrol_thread_data t{cls, tid}; csw(cpu, at, &t); checkVote(d, wD); qexp(cpu, exp, &t); checkVote(d, wQ);
+    };
+    // Balanced: P-core UI/USER_INITIATED reach top on revisit; E-core and other classes do not.
+    gov.tick();
+    assert(quantumPeakEligible(Balanced, sleepCycle(), nowNs) && !quantumPeakEligible(Performance, sleepCycle(), nowNs));
+    assert(!quantumPeakEligible(Balanced, sleepCycle() + 1, nowNs) && !quantumPeakEligible(Balanced, sleepCycle() + 2, nowNs));
+    for (int cls : {kUi, kIn}) {
+        runQ(5, cls, nowNs + 2 * kMs, nowNs + 12 * kMs, 3, 8);
+        // The peak is physical only. It must not extend the logical hold.
+        assert(gDomain[2].demand == 6);
+        unsigned current = 3, streak = 0;
+        assert(commitDomainVote(2, 0, 8, 4, false, 0, current, streak));
+        assert(current == 6 && streak == 1);
+        checkVote(2, 6);
+        runQ(3, cls, nowNs + 2 * kMs, nowNs + 12 * kMs, 3, 8);
+        runQ(1, cls, nowNs + 2 * kMs, nowNs + 12 * kMs, cls == kIn ? 6u : 3u, 8);
+        runQ(0, cls, nowNs + 2 * kMs, nowNs + 12 * kMs, 2, 6);
+    }
+    runQ(5, PERFCONTROL_CLASS_NONUI, nowNs + 2 * kMs, nowNs + 12 * kMs, 0, 0);
+    runQ(5, PERFCONTROL_CLASS_ABOVEUI, nowNs + 2 * kMs, nowNs + 12 * kMs, 3, 3);
+    runQ(5, PERFCONTROL_CLASS_REALTIME, nowNs + 2 * kMs, nowNs + 12 * kMs, 3, 3);
+    // No cap bypass (pre-set and trylock-tightened) and thread/class mismatch rejection.
+    {
+        unsigned c = 0, dn = 0; commitDomainVote(2, 0, 7, 1, false, 0, c, dn);
+        runQ(5, kUi, nowNs + 2 * kMs, nowNs + 12 * kMs, 3, 7);
+        gov.tick(); assert(gPerfCapLevel[2] == 8); resetD(2);
+        perfcontrol_thread_data ui{kUi, 88}, wrongId{kUi, 89}, wrongCls{kIn, 88};
+        csw(5, nowNs, &ui); checkVote(2, 3);
+        qexp(5, nowNs + 10 * kMs, &wrongId); qexp(5, nowNs + 10 * kMs, &wrongCls); checkVote(2, 3);
+        beforeTry = [] { unsigned cc = 0, dd = 0; commitDomainVote(2, 3, 5, 1, false, 0, cc, dd); };
+        qexp(5, nowNs + 10 * kMs, &ui); assert(!beforeTry); checkVote(2, 5);
+        gov.tick(); assert(gPerfCapLevel[2] == 8); runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 3, 0);
+    }
+    // Sample freshness boundary (<=32 ms), clock-behind-sample, and disabled maxAge.
+    runQ(5, kUi, nowNs + 22 * kMs, nowNs + 32 * kMs, 3, 8);
+    runQ(5, kUi, nowNs + 22 * kMs, nowNs + 32 * kMs + 1, 3, 6);
+    runQ(5, kUi, nowNs - 10 * kMs, nowNs - 1, 3, 6);
+    const uint64_t savedMaxAge = gQuantumPeakMaxAgeAbs; gQuantumPeakMaxAgeAbs = 0;
+    runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 6); gQuantumPeakMaxAgeAbs = savedMaxAge;
+    // Missing TSENS bank, invalid CPU temp, GPU peer readiness, and <740 deciC boundary.
+    tsensBothBanks = false; gov.tick(); assert(!gQuantumPeak.stamp); runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 6);
+    tsensBothBanks = true; cpuTempDeciC = 0; gov.tick(); assert(!gQuantumPeak.stamp); runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 6);
+    cpuTempDeciC = 500; peerThermalReady = false; gov.tick(); assert(!gQuantumPeak.stamp); runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 6);
+    peerThermalReady = true;
+    for (int gt : {-1, 0, 740}) { gpuTempDeciC = gt; gov.tick(); assert(!gQuantumPeak.stamp); runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 6); }
+    gpuTempDeciC = 739; gov.tick(); runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 8); gpuTempDeciC = 500;
+    // Explicit CPU thermal limits: Balanced 839 vs 840/880; Performance 859 vs 860 & GPU 740.
+    cpuTempDeciC = 839; gov.tick(); assert(!gGovTaperPm); runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 8);
+    cpuTempDeciC = 840; gov.tick(); assert(!gGovTaperPm && !gQuantumPeak.stamp); runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 6);
+    cpuTempDeciC = 880; gov.tick(); assert(gGovTaperPm > 0 && !gQuantumPeak.stamp); runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 6);
+    gPowerMode = Performance; cpuTempDeciC = 859; gpuTempDeciC = 739; gov.tick();
+    for (int cls : {kUi, kIn}) {
+        runQ(5, cls, nowNs, nowNs + 10 * kMs, 2, 8); runQ(3, cls, nowNs, nowNs + 10 * kMs, 2, 8);
+        runQ(1, cls, nowNs, nowNs + 10 * kMs, 2, 8); runQ(0, cls, nowNs, nowNs + 10 * kMs, 2, 6);
+    }
+    cpuTempDeciC = 860; gov.tick(); assert(!gQuantumPeak.stamp); runQ(5, kUi, nowNs, nowNs + 10 * kMs, 2, 6);
+    cpuTempDeciC = 859; gpuTempDeciC = 740; gov.tick(); assert(!gQuantumPeak.stamp); runQ(5, kUi, nowNs, nowNs + 10 * kMs, 2, 6);
+    // Mode mismatch, Saver revocation/cap, and dark panel clearing/blocking.
+    cpuTempDeciC = gpuTempDeciC = 500; gPowerMode = Balanced; gov.tick();
+    perfcontrol_thread_data ui{kUi, 88}, user{kIn, 89};
+    resetD(2); csw(5, nowNs, &ui); checkVote(2, 3); gPowerMode = Performance; qexp(5, nowNs + 10 * kMs, &ui); checkVote(2, 3);
+    gPowerMode = Balanced; gov.cur[2] = gov.down[2] = 0; resetD(2); csw(5, nowNs, &ui); checkVote(2, 3);
+    gPowerMode = Saver; gov.tick(); assert(!gQuantumPeak.stamp && gPerfCapLevel[2] == 6);
+    qexp(5, nowNs + 10 * kMs, &ui); checkVote(2, 3);
+    runQ(5, kUi, nowNs, nowNs + 10 * kMs, 2, 2); runQ(5, kIn, nowNs, nowNs + 10 * kMs, 2, 2);
+    gPowerMode = Balanced; gov.tick();
+    dark = true; gov.tick(); assert(!gQuantumPeak.stamp && gPerfCapLevel[2] == 3);
+    dark = false; gScreenOffCached = 0; runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 3);
+    gov.tick(); assert(gPerfCapLevel[2] == 8); resetD(2); csw(5, nowNs, &ui); checkVote(2, 3);
+    dark = true; qexp(5, nowNs + 10 * kMs, &ui); checkVote(2, 3); dark = false;
+    // A750 can invalidate its own reading without another CPU poll.
+    for (bool hot : {false, true}) {
+        gov.tick(); resetD(2); csw(5, nowNs, &ui);
+        beforeTry = hot ? +[] { gpuTempDeciC = 740; } : +[] { peerThermalReady = false; };
+        qexp(5, nowNs + 10 * kMs, &ui);
+        assert(!beforeTry && gQuantumPeak.stamp && gDomain[2].demand == 6);
+        checkVote(2, 6);
+        peerThermalReady = true; gpuTempDeciC = 500;
+    }
+    // Fallback if readiness is revoked at trylock (normal, already at fallback, under peer vote).
+    gov.tick(); gov.cur[2] = gov.down[2] = 0; resetD(2); csw(5, nowNs, &ui); checkVote(2, 3);
+    beforeTry = [] { gpuTempDeciC = 740; overrideWaitNs = 1 * kMs; gTestGov->tick(); };
+    qexp(5, nowNs + 10 * kMs, &ui); assert(!beforeTry && !gQuantumPeak.stamp && gDomain[2].demand == 6); checkVote(2, 6);
+    gpuTempDeciC = 500; gov.tick(); resetD(3); csw(1, nowNs, &user); checkVote(3, 6);
+    const unsigned writesBefore = writes; beforeTry = [] { gQuantumPeak.clear(); };
+    qexp(1, nowNs + 10 * kMs, &user); assert(!beforeTry && writes == writesBefore && gDomain[3].demand == 6); checkVote(3, 6);
+    gov.tick(); resetD(2); csw(5, nowNs, &ui);
+    unsigned c = 3, dn = 0; commitDomainVote(2, 3, gPerfCapLevel[2], 4, false, 2000000, c, dn);
+    checkVote(2, 8); assert(gDomain[2].demand == 3);
+    beforeTry = [] { gQuantumPeak.clear(); }; qexp(5, nowNs + 10 * kMs, &ui); assert(!beforeTry && gDomain[2].demand == 6);
+    commitDomainVote(2, 0, gPerfCapLevel[2], 4, false, 0, c, dn); checkVote(2, 6);
+    // Sleep/resume: suspend at trylock, parked cap before wake tick, stale cycle across sleep.
+    gov.tick(); resetD(2); csw(5, nowNs, &ui); beforeTry = [] { tb710fu_cpu_sleep_prepare(); };
+    qexp(5, nowNs + 10 * kMs, &ui); assert(!beforeTry && !gQuantumPeak.stamp && !gDomain[2].demand); checkVote(2, 0);
+    tb710fu_cpu_sleep_resume(); assert(!gQuantumPeak.stamp && !gPerfCapLevel[2]);
+    runQ(5, kUi, nowNs, nowNs + 10 * kMs, 0, 0);
+    gov.tick(); resetD(2); csw(5, nowNs, &ui);
+    tb710fu_cpu_sleep_prepare(); tb710fu_cpu_sleep_resume(); gov.tick(); resetD(2);
+    qexp(5, nowNs + 10 * kMs, &ui); checkVote(2, 0);
+    runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 8);
 }
 """)
 
