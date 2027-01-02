@@ -782,17 +782,31 @@ int ufsHibernate(uint32_t cmd, uint32_t doneBit) {
 int ufsPark(int mode) {
     if (mode <= 0 || !gUfsHcVa || (mode >= 2 && !gUfsGccVa)) return 1;
     if (gUfsState.parked) return -10;
-    if (rd32(gUfsHcVa, 0x58u) != 0u) return -11;          // UTRLDBR busy
-    if ((rd32(gUfsHcVa, 0x30u) & 0xbu) != 0xbu) return -12; // HCS link not ready
+    const auto ready = [] {
+        // UTRLDBR covers transfers only. Task management can still be live.
+        if (rd32(gUfsHcVa, 0x58u) || rd32(gUfsHcVa, 0x78u)) return -11;
+        const uint32_t hcs = rd32(gUfsHcVa, 0x30u);
+        return hcs != UINT32_MAX && (hcs & 0xbu) == 0xbu ? 0 : -12;
+    };
+    const int before = ready();
+    if (before) return before;
     gUfsState.ie = rd32(gUfsHcVa, 0x24u);
     gUfsState.ahit = rd32(gUfsHcVa, 0x18u);
     wr32(gUfsHcVa, 0x24u, 0u);
     if (gUfsState.ahit != 0u) {
         wr32(gUfsHcVa, 0x18u, 0u);
+        // HW Hibern8 entry and exit counters are historical. Allow the
+        // existing settle period, then recheck live state before the UIC.
         const uint64_t t0 = qtimerTicks();
         while (rd32(gUfsHcVa, 0x2700u) != rd32(gUfsHcVa, 0x270cu) &&
                (qtimerTicks() - t0) < 19200ull * 20ull) {}
         spinUs(50u);
+    }
+    const int after = ready();
+    if (after) {
+        if (gUfsState.ahit) wr32(gUfsHcVa, 0x18u, gUfsState.ahit);
+        wr32(gUfsHcVa, 0x24u, gUfsState.ie);
+        return after;
     }
     const int rc = ufsHibernate(0x17u /* DME_HIBERNATE_ENTER */, 1u << 6);
     if (rc != 0) {
