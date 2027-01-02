@@ -356,6 +356,8 @@ struct IOService {
 };
 uint32_t gStandbyWill, gStandbyRestored, gStandbyCancelled, gStandbyPowered;
 uint32_t gWakeByPower, gWakeByCover, gPogoPadEpoch, gPogoLedResyncPending;
+uint32_t pogoKicks;
+void pogo_idle_wake() { ++pogoKicks; }
 uint32_t gCdcKeepInSleep, reports;
 uint32_t gKeyResume, timerReleases, gKeyPowerPresses, gKeyWakes, gNoSleepEnabled, tb710fu_wake_ready = 1;
 enum { TB710FU_KEY_SAMPLE_POWER = 1 };
@@ -435,11 +437,12 @@ int main() {
     assert(!pwrSleepDeadlineNs && !sysSleepDeadlineNs && !holdUntilNs);
     assert(!wakePromoteRetryNs && !wakePromoteReason);
     restoreStandby();
-    assert(drains == 1);
+    assert(drains == 1 && pogoKicks == 1); // masked restore must never wake workers
     assert(!touchWakes && gTouchResume.parked(gTouchResume.ticket()));
     gWakeByPower = 1;
     armcpu_sleep_stats.last_reason = ArmcpuWakeSource;
     finish();
+    assert(pogoKicks == 2);
     assert(touchWakes == 1 && !gTouchCancelResume && gTouchResume.consume(gTouchResume.ticket()));
     assert(root->claims == 1 && root->active == 1 && reports == 1 && !tb710fu_backlight_is_off());
     assert(!strcmp(root->why, "TB710FU power key"));
@@ -453,7 +456,9 @@ int main() {
     assert(tb710fu_backlight_power(false));
     finish(); // duplicate message
     assert(tb710fu_backlight_is_off() && touchWakes == 2);
+    const unsigned beforeAbort = pogoKicks;
     begin(); abort();
+    assert(pogoKicks == beforeAbort + 2);
     assert(tb710fu_backlight_is_off()); // already off on entry
     assert(touchWakes == 3 && gTouchCancelResume == 2);
     begin();

@@ -2879,6 +2879,55 @@ using tb710fu_keyboard::Report;
 using KeySource = tb710fu_keyboard::Source;
 tb710fu_keyboard::SharedKeyboard gKeyboardState = {};
 
+// GPIO81 is permanently mapped once pogo_init succeeds. Only the Pogo worker
+// arms this watch, after a detached read. Piggyback plug detection on the
+// existing key poll while detached, without slowing the attached UART loop.
+static uint32_t gPogoWatching;
+static uint64_t gPogoSampleNs;
+
+static void pogo_idle_wake()
+{
+    if (__atomic_exchange_n(&gPogoWatching, 0u, __ATOMIC_ACQ_REL))
+        thread_wakeup(event_t(&gPogoWatching));
+}
+
+static void pogo_idle_poll(uint64_t now)
+{
+    if (!__atomic_load_n(&gPogoWatching, __ATOMIC_ACQUIRE)) return;
+    const uint64_t last = __atomic_load_n(&gPogoSampleNs, __ATOMIC_RELAXED);
+    if (last && now >= last && now - last < 30000000ull) return;
+    const bool attached = (rd32(gPogoState.plugPin, 0x0004u) & 1u) == 0u;
+    __atomic_store_n(&gPogoSampleNs, now, __ATOMIC_RELEASE);
+    if (attached) pogo_idle_wake();
+}
+
+static void pogo_idle_wait(uint32_t epoch, uint64_t now)
+{
+    if (__atomic_load_n(&gKeyboardState.releasePending, __ATOMIC_ACQUIRE)) {
+        IOSleep(25);
+        return;
+    }
+    // A missing or stalled key worker must fall back to the old 50 ms poll.
+    const uint64_t last = __atomic_load_n(&gPogoSampleNs, __ATOMIC_ACQUIRE);
+    const bool healthy = __atomic_load_n(&gKeysReady, __ATOMIC_ACQUIRE) &&
+                         last && now >= last && now - last <= 60000000ull;
+    (void)__atomic_exchange_n(&gPogoWatching, 1u, __ATOMIC_ACQ_REL);
+    if (assert_wait_timeout(event_t(&gPogoWatching), THREAD_UNINT, healthy ? 250u : 50u,
+                            NSEC_PER_MSEC) == THREAD_WAITING) {
+        // Recheck after enqueue, including a plug or release during registration.
+        if (!__atomic_load_n(&gPogoWatching, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gStop, __ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&gPogoEnabled, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gPogoPadEpoch, __ATOMIC_ACQUIRE) != epoch ||
+            __atomic_load_n(&gPogoLedResyncPending, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gKeyboardState.releasePending, __ATOMIC_ACQUIRE))
+            clear_wait(current_thread(), THREAD_AWAKENED);
+        else
+            (void)thread_block(THREAD_CONTINUE_NULL);
+    }
+    __atomic_store_n(&gPogoWatching, 0u, __ATOMIC_RELEASE);
+}
+
 bool keyboard_submit(KeySource source, const Report &report)
 {
     if (!gKeyboardDevice || !gKeyboardVtableReady || !gKeyboardReport || !gBuf) return false;
@@ -2903,6 +2952,8 @@ bool keyboard_submit(KeySource source, const Report &report)
                              bytes, sizeof(bytes)) == kIOReturnSuccess;
     });
     IOLockUnlock(lock);
+    if (source != KeySource::Retry &&
+        __atomic_load_n(&gKeyboardState.releasePending, __ATOMIC_ACQUIRE)) pogo_idle_wake();
     if (sent && source != KeySource::Retry) note_hid_interaction();
     return sent;
 }
@@ -4455,6 +4506,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         beginPenSleep();
         // Quiesce in the blocking PM callback, before masked standby entry.
         __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
+        pogo_idle_wake();
         tb710fu_pen_pairing_set(0);
         tb710fu_pen_dock_suspend(1);
         gTouchResume.park(false);
@@ -4489,6 +4541,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         kbd_set_sleeping(false);
         torchResume();
         __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
+        pogo_idle_wake();
         tb710fu_pen_dock_suspend(0);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         const uint32_t touchTicket = gTouchResume.ticket();
@@ -4509,6 +4562,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         const uint32_t touchTicket = gTouchResume.ticket();
         const bool ready = finishStandbyDisplay(restored);
         __atomic_store_n(&gPogoLedResyncPending, 1u, __ATOMIC_RELEASE);
+        pogo_idle_wake();
         if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
         if (tb710fu_audio_sleep_resume) tb710fu_audio_sleep_resume();
         if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
@@ -4846,7 +4900,9 @@ void keys_loop(void)
             prevStable = cur;
         }
 
-        tb710fu_pen_dock_poll(now_ns() / 1000000ull);
+        const uint64_t pollTime = now_ns();
+        pogo_idle_poll(pollTime);
+        tb710fu_pen_dock_poll(pollTime / 1000000ull);
 
         /* Flip-cover Hall sensor (TLMM GPIO66: active-low + pull-up, 60 ms debounce) */
         if (gCoverPin.va != 0) {
@@ -4912,6 +4968,7 @@ void keys_loop(void)
                                   pwrSleepDeadlineNs, sysSleepDeadlineNs, wakePromoteRetryNs, torch));
     }
     __atomic_store_n(&gKeysReady, 0u, __ATOMIC_RELEASE);
+    pogo_idle_wake();
     torchPark(true);
     tb710fu_pen_dock_off();
     TB710FU_LOG("keys: loop ended\n");
@@ -5281,7 +5338,8 @@ void keys_start(void)
                 }
                 gPogoState.attached = nowAttached;
                 const uint64_t now = now_ns();
-                if (__atomic_exchange_n(&gPogoLedResyncPending, 0u, __ATOMIC_ACQ_REL) != 0u &&
+                if (__atomic_load_n(&gPogoLedResyncPending, __ATOMIC_ACQUIRE) &&
+                    __atomic_exchange_n(&gPogoLedResyncPending, 0u, __ATOMIC_ACQ_REL) &&
                     connected) {
                     pogo_led_note_link_refresh();
                     nextLedAttemptNs = 0u;
@@ -5313,7 +5371,8 @@ void keys_start(void)
                     TB710FU_LOG("pogo: keyboard detached (GPIO81=1)\n");
                 }
                 if (!nowAttached || !gPogoState.uartReady) {
-                    IOSleep(50);
+                    if (!gPogoState.uartReady) IOSleep(50);
+                    else pogo_idle_wait(padEpoch, now);
                     continue;
                 }
 
@@ -6047,6 +6106,7 @@ extern "C" void tb710fu_pogo_set(int enabled)
 {
     __atomic_store_n(&gPogoEnabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
     if (!enabled) __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
+    pogo_idle_wake();
 }
 
 extern "C" int tb710fu_pogo_attached_get(void)
@@ -6457,6 +6517,7 @@ extern "C" void tb710fu_input_stop(void)
 {
     __atomic_store_n(&tb710fu_wake_ready, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gStop, 1, __ATOMIC_RELEASE);
+    pogo_idle_wake();
     endPenSleep(Tb710fuPenSleep::Stopped);
     forget_pen_service();
     torchPark(true);
