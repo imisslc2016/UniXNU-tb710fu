@@ -303,10 +303,10 @@ void sched_perfcontrol_register_callbacks(sched_perfcontrol_callbacks *cbs, unsi
 
 
 class CpuFreqTests(unittest.TestCase):
-    def run_cpp(self, test):
+    def run_cpp(self, test, preamble=PREAMBLE):
         with tempfile.TemporaryDirectory() as tmp:
             cpp = Path(tmp) / "epss.cpp"
-            cpp.write_text(PREAMBLE + test, encoding="utf-8")
+            cpp.write_text(preamble + test, encoding="utf-8")
             exe = cpp.with_suffix(".exe")
             compiler = shlex.split(os.environ.get("CXX", "c++"))
             flags = shlex.split(os.environ.get("CXXFLAGS", ""))
@@ -2225,6 +2225,90 @@ int main() {
     reset(Balanced, 8, 1400000); assert(arm(5, &ui, nowNs) == earlyRun); checkVote(2, 5);
 }
 """)
+
+    def test_bwmon_v5_clear_latching(self):
+        preamble = (
+            "#include <cassert>\n#include <cstddef>\n#include <cstdint>\n"
+            "struct IOMemoryMap { uintptr_t va; uintptr_t getVirtualAddress() const { return va; } void release() {} };\n"
+            "IOMemoryMap *mapLlccMmio(uint64_t, size_t, bool);\n"
+            "uint32_t rd32(uintptr_t, uint32_t); void wr32(uintptr_t, uint32_t, uint32_t);\n"
+            + section("struct BwmonRegs {", "inline uint16_t le16p(")
+        )
+        self.run_cpp(r"""
+struct Write { uint32_t reg, val; };
+struct FakeHw { const BwmonRegs *r; IOMemoryMap map; bool v5, irqL, clrL; uint32_t regs[0x100]; Write log[64]; size_t n; };
+constexpr bool isV5(const BwmonRegs &r) { return r.pagePhys == kBwmonDdrRegs.pagePhys && r.baseOff == kBwmonDdrRegs.baseOff; }
+FakeHw gHw[2] = {
+    {&kBwmonLlccRegs, {0x10000u}, isV5(kBwmonLlccRegs), false, false, {}, {}, 0u},
+    {&kBwmonDdrRegs, {0x20000u}, isV5(kBwmonDdrRegs), false, false, {}, {}, 0u},
+};
+FakeHw &hwFor(uintptr_t base) {
+    for (auto &hw : gHw) if (base == hw.map.va + hw.r->baseOff) return hw;
+    assert(false); return gHw[0];
+}
+IOMemoryMap *mapLlccMmio(uint64_t phys, size_t bytes, bool writeable) {
+    assert(bytes == 0x1000u && writeable);
+    for (auto &hw : gHw) if (phys == hw.r->pagePhys) return &hw.map;
+    assert(false); return nullptr;
+}
+uint32_t rd32(uintptr_t base, uint32_t reg) {
+    FakeHw &hw = hwFor(base); assert((reg & 3u) == 0u && reg < sizeof(hw.regs));
+    return hw.regs[reg / 4u];
+}
+void wr32(uintptr_t base, uint32_t reg, uint32_t val) {
+    FakeHw &hw = hwFor(base); assert((reg & 3u) == 0u && reg < sizeof(hw.regs) && hw.n < 64u);
+    hw.log[hw.n++] = {reg, val}; hw.regs[reg / 4u] = val;
+    if (reg == hw.r->irqClear) hw.irqL = hw.v5 && val != 0u;
+    if (reg == hw.r->clear) {
+        if (val != 0u) for (unsigned z = 0u; z < 4u; ++z) hw.regs[(hw.r->zoneMax0 + 4u * z) / 4u] = 0u;
+        hw.clrL = hw.v5 && val != 0u;
+    }
+}
+void setZone(FakeHw &hw, unsigned z, uint32_t v) {
+    assert(z < 4u); if (!hw.clrL) hw.regs[(hw.r->zoneMax0 + 4u * z) / 4u] = v;
+}
+void checkLog(FakeHw &hw, unsigned expIrq, unsigned expCnt) {
+    const BwmonRegs &r = *hw.r;
+    unsigned iq = 0u, cc = 0u; bool iqL = false, ccL = false, en = true;
+    for (size_t i = 0; i < hw.n; ++i) {
+        const auto &w = hw.log[i];
+        if (w.reg == r.enable) { if (w.val) assert(!iqL && !ccL); en = w.val != 0u; }
+        else if (w.reg == r.irqClear || w.reg == r.clear) {
+            const bool isIrq = w.reg == r.irqClear;
+            if (w.val) {
+                assert(!en); (isIrq ? iq : cc)++;
+                if (hw.v5) {
+                    assert(i + 1 < hw.n && hw.log[i + 1].reg == w.reg && hw.log[i + 1].val == 0u);
+                    (isIrq ? iqL : ccL) = true;
+                }
+            } else { assert(hw.v5 && (isIrq ? iqL : ccL)); (isIrq ? iqL : ccL) = false; }
+        }
+    }
+    assert(iq == expIrq && cc == expCnt && !iqL && !ccL && en && !hw.irqL && !hw.clrL);
+    hw.n = 0u;
+}
+int main() {
+    BwmonState st[2];
+    for (size_t i = 0; i < 2; ++i) {
+        FakeHw &hw = gHw[i];
+        initBwmon(st[i], *hw.r); assert(st[i].ready && st[i].stage == 3u);
+        checkLog(hw, 1u, 1u);
+        setZone(hw, 1u, 10u); assert(sampleBwmon(st[i], *hw.r) == 10u * kBwmonUnitMbps);
+        checkLog(hw, 0u, 1u);
+        resetBwmon(st[i], *hw.r); assert(st[i].lastMbps == 0u);
+        checkLog(hw, 0u, 1u);
+    }
+    FakeHw &v5 = gHw[1]; BwmonState &s5 = st[1];
+    setZone(v5, 2u, 0x8fffu);
+    assert(sampleBwmon(s5, *v5.r) == 4095u * kBwmonUnitMbps && s5.peakMbps == 65520u);
+    checkLog(v5, 0u, 1u);
+    assert(sampleBwmon(s5, *v5.r) == 0u && s5.lastMbps == 0u && s5.peakMbps == 65520u);
+    checkLog(v5, 0u, 1u);
+    setZone(v5, 0u, 125u);
+    assert(sampleBwmon(s5, *v5.r) == 125u * kBwmonUnitMbps && s5.lastMbps == 2000u && s5.peakMbps == 65520u);
+    checkLog(v5, 0u, 1u);
+}
+""", preamble=preamble)
 
 
 if __name__ == "__main__":

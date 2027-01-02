@@ -542,6 +542,8 @@ void activateLlccCpuss(LlccCpussState &s) {
 // Provenance: TB710FU adt-input.dts & Linux drivers/soc/qcom/icc-bwmon.c.
 //   bwmon-llcc (v4, CPU->LLCC): base 0x240b7400 (page 0x240b7000 + 0x400), count_unit=64 KiB
 //   bwmon-ddr  (v5, LLCC->DDR): base 0x24091000 (page 0x24091000 + 0x000), count_unit=64 KiB
+//   SM8650 LLCC->DDR uses the sc7280 V5 clear protocol (Linux v6.18
+//   sm8650.dtsi, icc-bwmon.c). Deassert both clears before re-enabling.
 //   hw_timer_hz = 19.2 MHz; sample_ms = 4 ms -> 1 count = 16 MB/s.
 struct BwmonRegs {
     uint64_t pagePhys;
@@ -558,6 +560,7 @@ struct BwmonRegs {
     uint32_t zoneActions;
     uint32_t thresCount;
     uint32_t zoneMax0;
+    bool needsForceClear; // V5 (qcom,sc7280-llcc-bwmon): clear/irqClear must return to 0
 };
 
 constexpr BwmonRegs kBwmonLlccRegs = {
@@ -565,7 +568,8 @@ constexpr BwmonRegs kBwmonLlccRegs = {
     0x108u, 0x10cu, 0xf0u,
     0x2a0u, 0x2a4u, 0x2a8u,
     0x2acu, 0x2b0u, 0x2b4u,
-    0x2b8u, 0x2bcu, 0x2e0u
+    0x2b8u, 0x2bcu, 0x2e0u,
+    false
 };
 
 constexpr BwmonRegs kBwmonDdrRegs = {
@@ -573,7 +577,8 @@ constexpr BwmonRegs kBwmonDdrRegs = {
     0x008u, 0x00cu, 0x0fu,
     0x010u, 0x014u, 0x020u,
     0x024u, 0x028u, 0x02cu,
-    0x030u, 0x034u, 0x044u
+    0x030u, 0x034u, 0x044u,
+    true
 };
 
 constexpr uint32_t kBwmonSampleMs = 4u;
@@ -611,7 +616,9 @@ void initBwmon(BwmonState &b, const BwmonRegs &r) {
     wr32(va, r.enable, 0u);
     wr32(va, r.irqEnable, 0u);
     wr32(va, r.irqClear, r.irqMask);
+    if (r.needsForceClear && r.irqMask) wr32(va, r.irqClear, 0u);
     wr32(va, r.clear, 0x3u); // BWMON_CLEAR_CLEAR | BWMON_CLEAR_CLEAR_ALL
+    if (r.needsForceClear) wr32(va, r.clear, 0u);
     wr32(va, r.sampleWin, kBwmonWindowTicks);
     wr32(va, r.thresLow, 0u);
     wr32(va, r.thresMed, 0u);
@@ -635,6 +642,7 @@ void initBwmon(BwmonState &b, const BwmonRegs &r) {
 void clearBwmonPeak(BwmonState &b, const BwmonRegs &r) {
     wr32(b.base, r.enable, 0u);
     wr32(b.base, r.clear, 0x1u); // BWMON_CLEAR_CLEAR
+    if (r.needsForceClear) wr32(b.base, r.clear, 0u);
     wr32(b.base, r.enable, 1u);
 }
 
