@@ -43,6 +43,8 @@ bool pmicPresent, rpmhPresent, lastMaskedState;
 int bootDepth, psciRet, alarmSetRet, (*tickSuspendHook)(void);
 uint32_t alarmSetCalls, alarmOffCalls, lastAlarmSeconds, wakeAfterSeconds, wakeAfterSetCalls;
 uint32_t forcedWakeSpi, psciSetCalls, lastPsciSet, osiCalls, lastOsiMode;
+uint32_t osiDenyMode, osiFailures, osiPauseUs, pendingAt;
+int32_t osiError;
 uint32_t rscWakeWrites, votesWrites, votesClears, spiMaskCalls, lastMaskedSpi, keyIrqStatus, alarmIrqStatus;
 
 bool PE_parse_boot_argn(const char *, int *out, size_t) { *out = bootDepth; return true; }
@@ -59,7 +61,18 @@ uint32_t armcpu_sleep_wake_after(int set, uint32_t seconds) {
 }
 uint32_t armcpu_sleep_force_wake_spi(int set, uint32_t intid) { if (set) forcedWakeSpi = intid; return forcedWakeSpi; }
 int armcpu_spi_mask(uint32_t intid, bool masked) { ++spiMaskCalls; lastMaskedSpi = intid; lastMaskedState = masked; return 0; }
-int32_t armcpu_sleep_set_osi(uint32_t mode) { ++osiCalls; lastOsiMode = mode; return 0; }
+int32_t armcpu_sleep_set_osi(uint32_t mode) {
+    ++osiCalls;
+    lastOsiMode = mode;
+    if (mode != osiDenyMode || !osiFailures) return 0;
+    --osiFailures;
+    return osiError;
+}
+uint32_t armcpu_gic_spi_status(uint32_t id) {
+    assert(id == kWakeSpiPmic);
+    return osiPauseUs >= pendingAt ? 3u : 2u;
+}
+uint64_t qtimerTicks() { return osiPauseUs * 96ull / 5ull; }
 uint32_t rd32(volatile uint8_t *base, uint32_t off) {
     return off == kSpmiIrqStatus ? (base == &keyChn ? keyIrqStatus : alarmIrqStatus) : 0u;
 }
@@ -80,7 +93,7 @@ bool ensureUfsMapped() { return true; }
 uint32_t armedState;
 void beginResidency(uint32_t state) { armedState = state; }
 void endResidency() { armedState = 0; }
-void spinUs(uint32_t) {}
+void spinUs(uint32_t us) { osiPauseUs += us; }
 void rscWriteNextWake(uint64_t) { ++rscWakeWrites; }
 bool waitAdspRest() { return true; }
 int ufsPark(int) { return 0; }
@@ -98,6 +111,7 @@ int main() {
         bootDepth = depth; psciRet = alarmSetRet = 0; tickSuspendHook = nullptr;
         alarmSetCalls = alarmOffCalls = lastAlarmSeconds = wakeAfterSeconds = wakeAfterSetCalls = 0;
         forcedWakeSpi = psciSetCalls = lastPsciSet = osiCalls = lastOsiMode = 0;
+        osiFailures = osiPauseUs = 0; osiDenyMode = 1; osiError = -3; pendingAt = UINT32_MAX;
         rscWakeWrites = votesWrites = votesClears = spiMaskCalls = lastMaskedSpi = keyIrqStatus = alarmIrqStatus = 0;
         for (auto &w : armcpu_sleep_deep) w = 0u;
         gPmicInited = gPmicArmed = gRpmhReady = false;
@@ -135,6 +149,38 @@ int main() {
     assert(gVotesActive && votesWrites == 1 && osiCalls == 2 && armedState == kSleepStates[3]);
     tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
     assert(!alarmOffCalls && !wakeAfterSetCalls && !gVotesActive && !armedState);
+
+    // Late CPU_OFF can keep either half of the handshake denied for >3 ms.
+    for (unsigned deny = 0; deny <= 1; ++deny) {
+        reset(true); tb710fu_lpm_init_boot(); tb710fu_lpm_before_sleep();
+        osiDenyMode = deny; osiFailures = 70;
+        assert(tickSuspendHook() == 0);
+        tb710fu_lpm_enter_masked();
+        assert(gLastOsiRc == 0 && !osiFailures && lastOsiMode == 1 && votesWrites == 1);
+        assert(osiPauseUs >= 3000 && osiPauseUs < 20000);
+        const unsigned calls = osiCalls;
+        tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+        assert(osiCalls == calls && votesClears == 1);
+    }
+
+    // Permanent failure and pending PON must not enter a long masked wait.
+    for (int error = -1; error >= -3; --error) {
+        reset(true); tb710fu_lpm_init_boot(); tb710fu_lpm_before_sleep();
+        osiError = error; osiFailures = 5000;
+        if (error == -3) pendingAt = 500;
+        assert(tickSuspendHook() == 0);
+        tb710fu_lpm_enter_masked();
+        assert(gLastOsiRc == error && !votesWrites && !gVotesActive);
+        assert(osiPauseUs == (error == -3 ? 500u : 0u));
+        tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+    }
+    reset(true); tb710fu_lpm_init_boot(); tb710fu_lpm_before_sleep();
+    osiFailures = 5000;
+    assert(tickSuspendHook() == 0);
+    tb710fu_lpm_enter_masked();
+    assert(gLastOsiRc == -3 && !votesWrites && !gVotesActive && osiCalls <= 400);
+    assert(osiPauseUs >= 3000 && osiPauseUs < 20000);
+    tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
 
     // A WFI cycle must not reuse a previous timed E3 arm.
     reset(true); tb710fu_lpm_init_boot();

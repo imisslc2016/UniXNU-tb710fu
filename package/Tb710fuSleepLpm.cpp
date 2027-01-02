@@ -1233,7 +1233,7 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
     const bool cluster = state == kSleepStates[2] || state == kSleepStates[3];
     const int rpmhMode = __atomic_load_n(&gSleepRpmhMode, __ATOMIC_ACQUIRE);
     const int ufsMode = __atomic_load_n(&gSleepUfsMode, __ATOMIC_ACQUIRE);
-    gLastOsiRc = 0;
+    gLastOsiRc = 1; // not requested on WFI/C4
     gLastVotesRc = 0;
     gVotesActive = 0u;
     gPmicWakeReason = 0u;
@@ -1249,14 +1249,18 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
     }
     bool osiOk = false;
     if (cluster) {
-        // Match Opd2515SleepPlan.h: toggle 0 -> 1 with bounded retry so Gunyah confirms all
-        // secondary vCPUs are OFF before entering cluster/SoC sleep.
+        // Recheck CPU_OFF on every sleep with a fresh 0 -> 1 handshake.
+        // DENIED can outlive the first 3 ms while Gunyah retires a vCPU.
+        // Bound both calls and elapsed time, and never wait out a wake IRQ.
+        constexpr int32_t denied = -3;
+        const uint64_t start = qtimerTicks();
         int32_t rc = -1;
-        for (uint32_t tries = 0u; tries < 60u; ++tries) {
+        for (uint32_t tries = 0u; tries < 200u; ++tries) {
             rc = armcpu_sleep_set_osi(0u);
             if (rc == 0) rc = armcpu_sleep_set_osi(1u);
-            if (rc == 0) break;
-            spinUs(50u);
+            if (rc != denied || tries == 199u || (armcpu_gic_spi_status(kWakeSpiPmic) & 1u) ||
+                qtimerTicks() - start >= 19200ull * 20ull) break;
+            spinUs(tries < 60u ? 50u : 100u);
         }
         gLastOsiRc = rc;
         osiOk = (rc == 0);
