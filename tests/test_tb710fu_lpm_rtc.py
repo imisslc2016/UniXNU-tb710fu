@@ -26,7 +26,7 @@ PmicSrc gPmicKey{0x013u, 0x80u, 1, 0u, nullptr, keyBuf, 0},
         gPmicClock{0x061u, 0x00u, 2, 0u, clkBuf, nullptr, 0},
         gPmicAlarm{0x062u, 0x02u, 3, 0u, nullptr, almBuf, 0};
 volatile uint8_t *gIntrVa = intrBuf, *gChnAll = allBuf;
-uint32_t gSpmiApids = 16u, keySt = 0u, almSt = 0u, intrWord = 0u;
+uint32_t gSpmiApids = 16u, keySt = 0u, almSt = 0u, intrWord = 0u, intrWord1 = 0u;
 volatile int32_t gAlarmRc = 1, gUfsUnparkRc = 1;
 bool gSleepKeyArmed, gEntryKeyWake;
 volatile uint32_t gPmicForeign = 0u, gPmicForeignLast = 0u, gPmicWakeReason = 0u;
@@ -46,13 +46,18 @@ uint32_t rd32(volatile uint8_t *base, uint32_t off) {
     if (base == gPmicKey.chn && off == kSpmiIrqStatus) return keySt;
     if (base == gPmicAlarm.chn && off == kSpmiIrqStatus) return almSt;
     if (base == gIntrVa && off == 0u) return intrWord;
+    if (base == gIntrVa && off == 4u) return intrWord1;
     assert(false); return 0u;
 }
 void wr32(volatile uint8_t *base, uint32_t off, uint32_t v) {
     writes.push_back({base, off, v, true});
     if (base == gPmicKey.chn && off == kSpmiIrqClear) keySt &= ~v;
     if (base == gPmicAlarm.chn && off == kSpmiIrqClear) almSt &= ~v;
-    if (base == gChnAll && (off % kSpmiChnStride) == kSpmiIrqClear) intrWord &= ~(1u << (off / kSpmiChnStride));
+    if (base == gChnAll && (off % kSpmiChnStride) == kSpmiIrqClear) {
+        const uint32_t apid = off / kSpmiChnStride;
+        if (apid < 32u) intrWord &= ~(1u << apid);
+        else if (apid < 64u) intrWord1 &= ~(1u << (apid - 32u));
+    }
 }
 int spmiRead8(volatile uint8_t *obs, uint8_t reg, uint8_t *val) {
     assert(obs == gPmicClock.obs && val &&
@@ -80,7 +85,7 @@ int spmiWrite8(volatile uint8_t *chn, uint8_t reg, uint8_t val) {
 int main() {
     auto reset = [&] {
         writes.clear(); clkReads.clear(); clkIdx = 0u;
-        keySt = almSt = intrWord = 0u; failReadAt = failWriteReg = failWriteVal = -1; failWriteOnce = false;
+        gSpmiApids = 16u; keySt = almSt = intrWord = intrWord1 = 0u; failReadAt = failWriteReg = failWriteVal = -1; failWriteOnce = false;
         gPmicClock.obs = clkBuf; gPmicAlarm.chn = almBuf; gPmicAlarm.rc = 0;
         gPmicKey.chn = keyBuf; gPmicRoute = PmicArmed; gAlarmRc = 1;
         gSleepKeyArmed = gEntryKeyWake = false;
@@ -181,6 +186,74 @@ int main() {
     reset(); gPmicRoute = PmicStorm; gAlarmRc = 0; almSt = 0x02u; keySt = 0x80u;
     assert(tb710fu_lpm_exit_masked() == 0 && gPmicWakeReason == 0u && gAlarmRc == 1 &&
            keySt == 0x80u && almSt == 0u && writes.size() == 4u && isOffSeq(0u));
+
+    // Unreadable 0xffffffff status: fail-safe wake without clearing latches or foreign APIDs.
+    reset(); keySt = UINT32_MAX; intrWord = 1u << 7;
+    assert(tb710fu_lpm_pmic_should_wake() == -1 && gPmicWakeReason == 0u &&
+           keySt == UINT32_MAX && gPmicForeign == 0u && intrWord == (1u << 7) && writes.empty());
+    reset(); almSt = UINT32_MAX; intrWord = 1u << 7;
+    assert(tb710fu_lpm_pmic_should_wake() == -1 && gPmicWakeReason == 0u &&
+           almSt == UINT32_MAX && gPmicForeign == 0u && intrWord == (1u << 7) && writes.empty());
+    reset(); keySt = UINT32_MAX; almSt = UINT32_MAX; intrWord = 1u << 7;
+    assert(tb710fu_lpm_pmic_should_wake() == -1 && gPmicWakeReason == 0u &&
+           keySt == UINT32_MAX && almSt == UINT32_MAX && gPmicForeign == 0u &&
+           intrWord == (1u << 7) && writes.empty());
+    reset(); keySt = UINT32_MAX; gPmicAlarm.rc = -2; intrWord = 1u << 7;
+    assert(tb710fu_lpm_pmic_should_wake() == -1 && gPmicWakeReason == 0u &&
+           keySt == UINT32_MAX && gPmicForeign == 0u && writes.empty());
+
+    // Unreadable source with valid simultaneous other source.
+    reset(); gAlarmRc = 0; keySt = UINT32_MAX; almSt = 0x06u;
+    assert(tb710fu_lpm_pmic_should_wake() == 2 && gPmicWakeReason == 2u && gAlarmRc == 1 &&
+           keySt == UINT32_MAX && almSt == 0u && writes.size() == 6u &&
+           isOp(0u, almBuf, true, kSpmiIrqClear, 0x04u) &&
+           isOp(1u, almBuf, false, 0x14u, 0x04u) && isOffSeq(2u));
+    reset(); keySt = 0x80u; almSt = UINT32_MAX;
+    assert(tb710fu_lpm_pmic_should_wake() == 1 && gPmicWakeReason == 1u &&
+           keySt == 0u && almSt == UINT32_MAX && writes.size() == 2u &&
+           isOp(0u, keyBuf, true, kSpmiIrqClear, 0x80u) && isOp(1u, keyBuf, false, 0x14u, 0x80u));
+    reset(); keySt = UINT32_MAX; almSt = 0x04u; intrWord = 1u << 7;
+    assert(tb710fu_lpm_pmic_should_wake() == -1 && gPmicWakeReason == 0u &&
+           keySt == UINT32_MAX && almSt == 0u && gPmicForeign == 0u && writes.size() == 2u &&
+           isOp(0u, almBuf, true, kSpmiIrqClear, 0x04u) && isOp(1u, almBuf, false, 0x14u, 0x04u));
+    reset(); keySt = 0x40u; almSt = UINT32_MAX; intrWord = 1u << 7;
+    assert(tb710fu_lpm_pmic_should_wake() == -1 && gPmicWakeReason == 0u &&
+           keySt == 0u && almSt == UINT32_MAX && gPmicForeign == 0u && writes.size() == 2u &&
+           isOp(0u, keyBuf, true, kSpmiIrqClear, 0x40u) && isOp(1u, keyBuf, false, 0x14u, 0x40u));
+
+    // Poisoned interrupt bank skipped in dropForeign; valid later bank still serviced.
+    reset(); intrWord = UINT32_MAX;
+    assert(tb710fu_lpm_pmic_should_wake() == 0 && gPmicWakeReason == 0u &&
+           gPmicForeign == 0u && gPmicForeignLast == 0u && intrWord == UINT32_MAX && writes.empty());
+    reset(); gSpmiApids = 40u; intrWord = UINT32_MAX; intrWord1 = 1u << 2;
+    assert(tb710fu_lpm_pmic_should_wake() == 0 && gPmicWakeReason == 0u &&
+           gPmicForeign == 1u && gPmicForeignLast == 34u &&
+           intrWord == UINT32_MAX && intrWord1 == 0u && writes.size() == 1u &&
+           isOp(0u, allBuf, true, 34u * kSpmiChnStride + kSpmiIrqClear, 0xffu));
+
+    // Masked exit with unreadable status: no bulk clears, preserve armed RTC cleanup and real reason.
+    reset(); keySt = UINT32_MAX; gPmicIdleRun = 999u;
+    assert(tb710fu_lpm_exit_masked() == 0 && gPmicWakeReason == 0u && gPmicIdleRun == 999u &&
+           keySt == UINT32_MAX && writes.empty());
+    reset(); gAlarmRc = 0; almSt = UINT32_MAX; gPmicIdleRun = 999u;
+    assert(tb710fu_lpm_exit_masked() == 0 && gPmicWakeReason == 0u && gPmicIdleRun == 999u &&
+           gAlarmRc == 1 && writes.size() == 4u && isOffSeq(0u));
+    reset(); gAlarmRc = 0; keySt = UINT32_MAX; almSt = UINT32_MAX; gPmicIdleRun = 999u;
+    assert(tb710fu_lpm_exit_masked() == 0 && gPmicWakeReason == 0u && gPmicIdleRun == 999u &&
+           gAlarmRc == 1 && keySt == UINT32_MAX && writes.size() == 4u && isOffSeq(0u));
+    reset(); gAlarmRc = 0; keySt = UINT32_MAX; almSt = 0x02u;
+    assert(tb710fu_lpm_exit_masked() == 2 && gPmicWakeReason == 2u && gAlarmRc == 1 &&
+           keySt == UINT32_MAX && almSt == 0u && writes.size() == 4u && isOffSeq(0u));
+    reset(); gAlarmRc = 0; keySt = 0x80u; almSt = UINT32_MAX;
+    assert(tb710fu_lpm_exit_masked() == 1 && gPmicWakeReason == 1u && gAlarmRc == 1 &&
+           keySt == 0u && writes.size() == 6u && isOffSeq(0u) &&
+           isOp(4u, keyBuf, true, kSpmiIrqClear, 0x80u) && isOp(5u, keyBuf, false, 0x14u, 0x80u));
+    reset(); gAlarmRc = 0; keySt = UINT32_MAX; almSt = 0x02u;
+    failWriteReg = 0x46; failWriteRc = -3; failWriteOnce = true;
+    assert(tb710fu_lpm_pmic_should_wake() == 2 && gPmicWakeReason == 2u && gAlarmRc == 0);
+    writes.clear();
+    assert(tb710fu_lpm_exit_masked() == 2 && gPmicWakeReason == 2u && gAlarmRc == 1 &&
+           keySt == UINT32_MAX && writes.size() == 4u && isOffSeq(0u));
 }
 """
         with tempfile.TemporaryDirectory() as temp:

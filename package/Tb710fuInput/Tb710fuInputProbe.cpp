@@ -4405,7 +4405,7 @@ int checkStandbyPower(uint32_t intid)
                 __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
                 return 1;
             }
-            if (why == 2) return 1; // RTC alarm
+            if (why == 2 || why < 0) return 1; // RTC alarm or unreadable latch
         }
         uint8_t value = 0;
         const int rc = tb710fu_spmi_read8(&gSpmi, gKeys.pon_apid, TB710FU_PON_RT_STS, &value);

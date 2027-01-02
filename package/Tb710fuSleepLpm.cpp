@@ -411,6 +411,7 @@ void dropForeign() {
     const uint32_t words = (gSpmiApids + 31u) / 32u;
     for (uint32_t w = 0u; w < words; ++w) {
         uint32_t pend = rd32(gIntrVa, 4u * w);
+        if (pend == UINT32_MAX) continue;
         while (pend) {
             const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(pend));
             pend &= pend - 1u;
@@ -1539,7 +1540,7 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
 }
 
 // Called from checkStandbyPower(513) on PMIC0 SPMI arbiter wake IRQ.
-// Returns 1=power key, 2=RTC alarm, 0=spurious/foreign.
+// Returns 1=power key, 2=RTC alarm, 0=spurious/foreign, -1=unreadable.
 extern "C" int tb710fu_lpm_pmic_should_wake(void) {
     const bool entryKey = gEntryKeyWake;
     gEntryKeyWake = false;
@@ -1548,21 +1549,24 @@ extern "C" int tb710fu_lpm_pmic_should_wake(void) {
         gPmicWakeReason = 1u;
         return 1;
     }
+    // Treat a failed read as an unclassified wake. Only actual latch
+    // bits can authorize a clear or identify a power-key press.
+    bool keyUnknown = false;
     if (gPmicKey.chn) {
         const uint32_t st = rd32(gPmicKey.chn, kSpmiIrqStatus);
-        if (st & gPmicKey.bit) {
+        keyUnknown = st == UINT32_MAX;
+        if (st && !keyUnknown) {
             wr32(gPmicKey.chn, kSpmiIrqClear, st);
             (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(st));
-            gPmicWakeReason = 1u;
-            return 1;
-        }
-        if (st) {
-            wr32(gPmicKey.chn, kSpmiIrqClear, st);
-            (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(st));
+            if (st & gPmicKey.bit) {
+                gPmicWakeReason = 1u;
+                return 1;
+            }
         }
     }
     if (gPmicAlarm.rc == 0 && gPmicAlarm.chn) {
         const uint32_t st = rd32(gPmicAlarm.chn, kSpmiIrqStatus);
+        if (st == UINT32_MAX) return -1;
         // dropForeign skips our APID. Drain unrelated latched bits here
         // so a level interrupt cannot bounce the CPU straight back out.
         const uint32_t other = st & ~static_cast<uint32_t>(gPmicAlarm.bit);
@@ -1577,6 +1581,7 @@ extern "C" int tb710fu_lpm_pmic_should_wake(void) {
             return 2;
         }
     }
+    if (keyUnknown) return -1;
     dropForeign();
     return 0;
 }
@@ -1592,14 +1597,16 @@ extern "C" int tb710fu_lpm_exit_masked(void) {
     // Capture the PMIC latches before the usual cleanup. Only this sleep's
     // armed RTC counts, and a power press takes priority over the timer.
     if (gAlarmRc == 0) {
-        if (armed && !reason && gPmicAlarm.rc == 0 && gPmicAlarm.chn &&
-            (rd32(gPmicAlarm.chn, kSpmiIrqStatus) & gPmicAlarm.bit)) reason = 2u;
+        if (armed && !reason && gPmicAlarm.rc == 0 && gPmicAlarm.chn) {
+            const uint32_t st = rd32(gPmicAlarm.chn, kSpmiIrqStatus);
+            if (st != UINT32_MAX && (st & gPmicAlarm.bit)) reason = 2u;
+        }
         spmiAlarmOff();
         gAlarmRc = 1;
     }
     if (armed && gPmicKey.chn) {
         const uint32_t st = rd32(gPmicKey.chn, kSpmiIrqStatus);
-        if (st) {
+        if (st && st != UINT32_MAX) {
             if (st & gPmicKey.bit) reason = 1u;
             wr32(gPmicKey.chn, kSpmiIrqClear, st);
             (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(st));
