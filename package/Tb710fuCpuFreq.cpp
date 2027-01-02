@@ -57,6 +57,9 @@ struct sysctl_oid gPowerModeOid;
 // PM changes this under gLock. Odd means parked. An even value identifies
 // one awake interval, so a sample spanning a complete suspend is stale too.
 uint32_t gSleepCycle = 0;
+// Snapshotted after the GPU parks. Its first lit job may precede CPU resume.
+uint64_t gSleepLitCursor = 0;
+uint64_t gSleepTouchCutoff = 0;
 int gSleepSavedDdr = -1;
 int gSleepSavedL3 = -1;
 int gSleepDdrRc = -1;
@@ -588,6 +591,12 @@ void initBwmon(BwmonState &b, const BwmonRegs &r) {
     b.stage = 3u;
 }
 
+void clearBwmonPeak(BwmonState &b, const BwmonRegs &r) {
+    wr32(b.base, r.enable, 0u);
+    wr32(b.base, r.clear, 0x1u); // BWMON_CLEAR_CLEAR
+    wr32(b.base, r.enable, 1u);
+}
+
 uint32_t sampleBwmon(BwmonState &b, const BwmonRegs &r) {
     if (!b.ready || !b.base) return 0u;
     uint32_t maxCnt = 0u;
@@ -595,9 +604,7 @@ uint32_t sampleBwmon(BwmonState &b, const BwmonRegs &r) {
         const uint32_t v = rd32(b.base, r.zoneMax0 + 4u * z) & 0xfffu;
         if (v > maxCnt) maxCnt = v;
     }
-    wr32(b.base, r.enable, 0u);
-    wr32(b.base, r.clear, 0x1u); // BWMON_CLEAR_CLEAR
-    wr32(b.base, r.enable, 1u);
+    clearBwmonPeak(b, r);
     const uint32_t mbps = maxCnt * kBwmonUnitMbps;
     __atomic_store_n(&b.lastMbps, mbps, __ATOMIC_RELAXED);
     if (mbps > __atomic_load_n(&b.peakMbps, __ATOMIC_RELAXED)) {
@@ -605,6 +612,12 @@ uint32_t sampleBwmon(BwmonState &b, const BwmonRegs &r) {
     }
     __atomic_fetch_add(&b.samples, 1u, __ATOMIC_RELAXED);
     return mbps;
+}
+
+void resetBwmon(BwmonState &b, const BwmonRegs &r) {
+    if (!b.ready || !b.base) return;
+    clearBwmonPeak(b, r);
+    __atomic_store_n(&b.lastMbps, 0u, __ATOMIC_RELAXED);
 }
 
 inline uint16_t le16p(const uint8_t *p) {
@@ -982,12 +995,15 @@ bool commitDomainVote(unsigned d, unsigned want, unsigned capIdx,
 }
 
 void updateWiActiveEnd(uint64_t deadline) {
+    const uint32_t cycle = sleepCycle();
+    if (cycle & 1u) return;
     const uint64_t now = mach_absolute_time();
     if (deadline <= now) return;
     const uint64_t maxEnd = now + gWiMaxHoldAbs;
     const uint64_t target = (deadline < maxEnd) ? deadline : maxEnd;
     uint64_t cur = __atomic_load_n(&gWiActiveEnd, __ATOMIC_RELAXED);
     while (target > cur) {
+        if (sleepCycle() != cycle) return;
         if (__atomic_compare_exchange_n(&gWiActiveEnd, &cur, target, true,
                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
             break;
@@ -1346,7 +1362,9 @@ void governorThread(void *, wait_result_t) {
         __atomic_store_n(&gScreenOffCached, screenOff ? 1u : 0u, __ATOMIC_RELAXED);
         const uint64_t dt = t - lastT;
         lastT = t;
-        if (!dt || (cycle & 1u)) continue;
+        // Even a same-tick resume must republish the caps removed for sleep.
+        const bool woke = cycle != submitCycle;
+        if ((cycle & 1u) || (!dt && !woke)) continue;
 
         // The pre-wait mode only chose a timeout. Sample the live mode
         // after the timestamp so a later change also interrupts the next wait.
@@ -1360,14 +1378,19 @@ void governorThread(void *, wait_result_t) {
             __atomic_store_n(&gPerfModeCached, static_cast<uint32_t>(mode), __ATOMIC_RELEASE);
         }
 
+        // Time and idle counters spanning a suspend are not a load sample.
+        // Rebase once, but still process fresh post-park submissions and caps.
         uint64_t ns = 0;
-        absolutetime_to_nanoseconds(dt, &ns);
-        winNs += ns;
-        bwmonElapsedNs += ns;
-        if (bwmonElapsedNs >= 5000000ull) {
-            bwmonElapsedNs = 0;
-            if (gBwmonLlcc.ready) llccBwMbps = sampleBwmon(gBwmonLlcc, kBwmonLlccRegs);
-            if (gBwmonDdr.ready) ddrBwMbps = sampleBwmon(gBwmonDdr, kBwmonDdrRegs);
+        if (woke) {
+            frameEnd = 0;
+            highFpsEnd = 0;
+            submitWindow.reset();
+            startup = {};
+            load = {};
+            fastPoll = false;
+            litCursor = __atomic_load_n(&gSleepLitCursor, __ATOMIC_ACQUIRE);
+        } else {
+            absolutetime_to_nanoseconds(dt, &ns);
         }
 
         // A dark burst can finish between two polls, including the wake poll.
@@ -1392,23 +1415,23 @@ void governorThread(void *, wait_result_t) {
             }
         }
         const uint64_t lastTouch = tb710fu_touch_last_mach();
-        const bool touchBoost = !screenOff && (lastTouch != 0 && t >= lastTouch && (t - lastTouch) < interactionAbs);
+        const uint64_t touchCutoff = __atomic_load_n(&gSleepTouchCutoff, __ATOMIC_ACQUIRE);
+        const bool touchBoost = !screenOff && lastTouch > touchCutoff && t >= lastTouch &&
+                                t - lastTouch < interactionAbs;
         const bool interacting = touchBoost || (mode == TbPower::Performance && t < highFpsEnd);
         const bool warming = startup.update(mode, !screenOff, touchBoost, ns);
         const uint64_t wiEndNow = __atomic_load_n(&gWiActiveEnd, __ATOMIC_ACQUIRE);
         const bool wiFraming = !screenOff && (wiEndNow != 0u && t < wiEndNow);
         const bool highFps = interacting || (warming && touchBoost);
         const bool framing = (t < frameEnd) || (t < highFpsEnd) || highFps || wiFraming;
-        __atomic_store_n(&gTouchActiveCached, touchBoost ? 1u : 0u, __ATOMIC_RELAXED);
-        __atomic_store_n(&gFramingCached, framing ? 1u : 0u, __ATOMIC_RELAXED);
-        if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
 
         uint64_t busy[kDomains] = {};
         for (unsigned c = 0; c < kCpus; ++c) {
             const uint64_t idle = tb710fu_cpu_idle_mach(static_cast<int>(c));
             const uint64_t di = idle - lastIdle[c];
             lastIdle[c] = idle;
-            const uint64_t b = di >= dt ? 0 : (dt - di) * 1000 / dt;
+            if (woke || di >= dt) continue;
+            const uint64_t b = (dt - di) * 1000 / dt;
             const unsigned d = gCpuDomain[c];
             if (b > busy[d]) busy[d] = b;
         }
@@ -1440,13 +1463,24 @@ void governorThread(void *, wait_result_t) {
             computeCpuThermalTaperPm(cpuTemp, effWarmTemp, effHotTemp);
         unsigned newlyReady = 0;
         if (!lockAwakeSample(cycle)) continue;
+        __atomic_store_n(&gTouchActiveCached, touchBoost ? 1u : 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gFramingCached, framing ? 1u : 0u, __ATOMIC_RELAXED);
+        if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
         const bool allowStart = mode == TbPower::Balanced && !screenOff && !resetFrames &&
-                                cycle == submitCycle && cpuTemp > 0 && !thermalTaperPm;
+                                !woke && cpuTemp > 0 && !thermalTaperPm;
         const unsigned recentJobs = submitStartup.update(t, ns, delta, allowStart);
         submitCycle = cycle;
         __atomic_store_n(&gSubmitStart, recentJobs ? submitStartup.start : 0ull, __ATOMIC_RELEASE);
         for (unsigned d = 0; d < kDomains; ++d) {
             __atomic_store_n(&gCurBusyPm[d], static_cast<uint32_t>(busy[d]), __ATOMIC_RELAXED);
+            if (woke) {
+                cur[d] = 0;
+                down[d] = 0;
+                activity[d].quietTicks = TbPower::cpuQuietFastTicks;
+                mhzNs[d] = 0;
+                busyNs[d] = 0;
+                changes[d] = 0;
+            }
             Window &w = gDomain[d];
             if (!w.va || (!ready[d] && !(rd32(w.va, kRegEnable) & 1))) continue;
             Levels &l = gLevels[d];
@@ -1524,6 +1558,20 @@ void governorThread(void *, wait_result_t) {
             if (firstVote && gPerfVoteLock[d])
                 __atomic_store_n(&gPerfDomainReady[d], 1u, __ATOMIC_RELEASE);
         }
+        // A BWMON peak can also span sleep. Clear it after restoring CPU caps,
+        // still under the lock that excludes power transitions.
+        winNs += ns;
+        bwmonElapsedNs += ns;
+        if (woke) {
+            winNs = bwmonElapsedNs = 0;
+            llccBwMbps = ddrBwMbps = 0;
+            resetBwmon(gBwmonLlcc, kBwmonLlccRegs);
+            resetBwmon(gBwmonDdr, kBwmonDdrRegs);
+        } else if (bwmonElapsedNs >= 5000000ull) {
+            bwmonElapsedNs = 0;
+            if (gBwmonLlcc.ready) llccBwMbps = sampleBwmon(gBwmonLlcc, kBwmonLlccRegs);
+            if (gBwmonDdr.ready) ddrBwMbps = sampleBwmon(gBwmonDdr, kBwmonDdrRegs);
+        }
         // Keep the two-sample cross-domain L3/DDR trigger independent of
         // the longer same-domain CPU peer history.
         uint64_t sumBusy = 0;
@@ -1536,14 +1584,16 @@ void governorThread(void *, wait_result_t) {
         // with a busy little cluster - exactly what a touch or a UI thread looks
         // like - must not count as deep idle.
         const bool allDomainsQuiet = !highFps && !framing && maxPBusy < kDeepIdleBusyPm && busy[0] < kDeepIdleBusyPm;
-        if (allDomainsQuiet) {
+        if (woke) {
+            deepIdleTicks = 0;
+        } else if (allDomainsQuiet) {
             if (deepIdleTicks < kDeepIdleTicks) ++deepIdleTicks;
         } else {
             deepIdleTicks = 0;
         }
         deepIdle = deepIdleTicks >= kDeepIdleTicks;
 
-        fastPoll = !screenOff && (highFps || maxPBusy >= 350 || (mode == TbPower::Performance && framing));
+        fastPoll = !screenOff && (woke || highFps || maxPBusy >= 350 || (mode == TbPower::Performance && framing));
 
         if (gL3.va && (l3Ready || (rd32(gL3.va, kRegEnable) & 1))) {
             if (!l3Ready) {
@@ -1555,6 +1605,11 @@ void governorThread(void *, wait_result_t) {
                 }
             }
             if (l3Ready && gL3Levels.count) {
+                if (woke) {
+                    curL3 = (gL3.voted >= 0 && static_cast<unsigned>(gL3.voted) < gL3Levels.count)
+                                ? static_cast<unsigned>(gL3.voted) : 0u;
+                    downL3 = 0;
+                }
                 unsigned wantL3 = gL3Levels.count - 1;
                 // Static-desktop fix: a lone core spiking to 100 % used to jump
                 // straight to the top L3 slot (2035 MHz measured on an idle
@@ -1603,7 +1658,7 @@ void governorThread(void *, wait_result_t) {
                     curL3 = wantL3;
                     downL3 = 0;
                     setL3Level(curL3);
-                } else if (wantL3 < curL3) {
+                } else if (wantL3 < curL3 && (!woke || screenOff)) {
                     // Hold L3 for about 66 ms when framing and 48 ms when quiet.
                     const unsigned holdL3 = screenOff ? 1u : (fastPoll ? 11u : 3u);
                     if (++downL3 >= holdL3) {
@@ -1723,7 +1778,13 @@ extern "C" void tb710fu_cpu_sleep_prepare(void) {
     }
     __atomic_add_fetch(&gSleepCycle, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSubmitStart, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWiActiveEnd, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFramingCached, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gTouchActiveCached, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSleepLitCursor, tb710fu_dcvs_sample()->submissions.snapshot(), __ATOMIC_RELEASE);
+    __atomic_store_n(&gSleepTouchCutoff, mach_absolute_time(), __ATOMIC_RELEASE);
     for (unsigned d = 0; d < kDomains; ++d) {
+        __atomic_store_n(&gCurBusyPm[d], 0u, __ATOMIC_RELAXED);
         if (!gDomain[d].va || !gLevels[d].count) continue;
         IOSimpleLock *lock = gPerfVoteLock[d];
         IOInterruptState state{};
@@ -1765,12 +1826,15 @@ extern "C" void tb710fu_cpu_sleep_resume(void) {
         setL3Level(static_cast<unsigned>(savedL3));
         l3Ok = true;
     }
+    // A work-interval callback can overlap the first clear in prepare.
+    __atomic_store_n(&gWiActiveEnd, 0ull, __ATOMIC_RELEASE);
     __atomic_add_fetch(&gSleepCycle, 1u, __ATOMIC_RELEASE);
     IOLockUnlock(gLock);
     snprintf(gSleepCpuReport, sizeof(gSleepCpuReport),
              "cpu_sleep: resume ddr=%d restore=%u l3=%d restore=%u",
              savedDdr, ddrOk ? 1u : 0u, savedL3, l3Ok ? 1u : 0u);
-    tb710fu_interaction_started(mach_absolute_time());
+    // Wake both idle and active waits, including a resample queued by GPU resume.
+    tb710fu_governor_policy_changed();
 }
 
 // The touch and display workloops only signal the governor threads. Never

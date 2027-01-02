@@ -37,15 +37,19 @@ struct sysctl_oid {};
 Window gDomain[kDomains], gL3;
 Levels gLevels[kDomains], gL3Levels;
 uint32_t gCapKHz, gFloorKHz, lut[kLutEntries], row, writes;
-uint64_t gSubmitStart;
+uint32_t gFramingCached, gTouchActiveCached, gCurBusyPm[kDomains];
+uint64_t gSubmitStart, gWiActiveEnd;
 bool held, *gLock = &held;
 void IOLockLock(bool *p) { assert(!*p); *p = true; }
 void IOLockUnlock(bool *p) { assert(*p); *p = false; }
 struct { bool ready; unsigned curLevel; } gDdr{};
+struct MockSubs { uint64_t snapshot() const { return 0; } };
+struct MockSample { MockSubs submissions; } gDcvsSample{};
+const MockSample *tb710fu_dcvs_sample() { return &gDcvsSample; }
 bool sendCpuDdrVote(unsigned) { assert(false); return false; }
 void setDomainLevel(unsigned, unsigned) { assert(false); }
 uint64_t mach_absolute_time() { return 1; }
-void tb710fu_interaction_started(uint64_t) { assert(!held); }
+void tb710fu_governor_policy_changed() { assert(!held); }
 uint32_t rd32(uintptr_t base, uint32_t reg) {
     const unsigned i = (reg - kRegFreqLut) / 4;
     assert(base == gL3.va && i < kLutEntries);
