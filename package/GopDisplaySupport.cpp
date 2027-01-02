@@ -43,6 +43,7 @@ extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 #include <ptrauth.h>
 #include "GopDisplayTraits.h"
 #include "GopPanelPower.h"
+#include "Tb710fuPowerPolicy.h"
 #include "Tb710fuDpApi.h"
 #include "Tb710fuInput/Tb710fuInput.h"
 extern "C" {
@@ -776,8 +777,6 @@ SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_ctrl,
 int gPromotionMode = 1; // 0=off, 1=balanced(default), 2=saver, 3=reading
 volatile unsigned gPromoDiv = 1u;
 volatile uint64_t gPromoSkipped = 0u;
-uint32_t gPromoLastFlips = 0u;
-uint64_t gPromoLastFlipMach = 0u;
 unsigned gPromoSkipCount = 0u;
 
 int promotionSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
@@ -3634,6 +3633,102 @@ extern "C" void native_legacy_gpu_fallback_observed(int status)
     (void)status;
 }
 
+// One owner, the internal display work loop. Use submitted swaps for the
+// first notification, including frames still waiting on a GPU fence.
+struct PanelCadence {
+    uint64_t lastNs, workNs, onsetNs, interval, probeNs;
+    uint32_t generation, work, flips, history;
+    bool off, presented;
+};
+PanelCadence gCadence = {};
+
+static unsigned panelDivider(uint64_t interval)
+{
+    const int promo = __atomic_load_n(&gPromotionMode, __ATOMIC_RELAXED);
+    if (!promo || !interval) {
+        gCadence = {};
+        return 1u;
+    }
+    const uint64_t now = mach_absolute_time();
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(now, &ns);
+    const bool off = tb710fu_backlight_is_off();
+    const uint32_t generation = tb710fu_backlight_power_gen();
+    const uint32_t flips = native_legacy_swapstat[9] + static_cast<uint32_t>(gFrames);
+    const uint32_t work = native_legacy_swapstat[0] + flips;
+    auto &c = gCadence;
+    constexpr uint64_t onsetNs = 48000000ull;
+    constexpr uint64_t quietNs = 350000000ull;
+    const bool reset = !c.lastNs || ns < c.lastNs || ns - c.lastNs > 100000000ull ||
+                       off != c.off || generation != c.generation || interval != c.interval;
+    if (reset) {
+        c = {ns, ns, ns, interval, 0ull, generation, work, flips, 0u, off, false};
+        return 1u;
+    }
+    uint64_t period = 0;
+    absolutetime_to_nanoseconds(interval, &period);
+    // Demand above half refresh must be backed by actual flips. An
+    // interrupted run cannot borrow high-rate history from before a stall.
+    const bool flipped = flips != c.flips;
+    if (ns - c.lastNs > 3u * period) c.history = 0u;
+    c.history = ((c.history << 1) | (flipped ? 1u : 0u)) & 0xffu;
+    c.flips = flips;
+    c.lastNs = ns;
+    if (c.work != work) {
+        c.work = work;
+        const bool cold = ns - c.workNs >= quietNs;
+        c.workNs = ns;
+        c.presented = flipped || (!cold && c.presented);
+        if (cold) {
+            c.onsetNs = ns;
+            return 1u;
+        }
+    }
+    const bool quiet = ns - c.workNs >= quietNs;
+    const unsigned idle = static_cast<unsigned>(promo) + 3u;
+    if (off) {
+        // Pace messages only. Leave the hardware tick, latch path, hotplug
+        // and DP desktop alone even when the internal backlight is off.
+        if (!quiet || tb710fu_ext_display_connected() ||
+            now < __atomic_load_n(&gExtHotplugGuardUntil, __ATOMIC_ACQUIRE)) return 1u;
+        return idle;
+    }
+
+    const uint64_t touch = tb710fu_touch_last_mach();
+    if (touch) {
+        uint64_t age = 0;
+        if (now >= touch) absolutetime_to_nanoseconds(now - touch, &age);
+        const uint64_t hold = promo == 1 ? 1500000000ull : promo == 2 ? 800000000ull : 600000000ull;
+        if (age < hold) return 1u;
+    }
+    // A single completed commit (e.g. a blinking cursor) need not keep
+    // video cadence for 350 ms. A submission alone cannot shorten it.
+    const bool sparse = c.presented && c.workNs - c.onsetNs <= onsetNs;
+    const bool fresh = ns - c.workNs < onsetNs;
+    if (quiet || (sparse && !fresh)) return idle;
+    if (promo == 1 && fresh) {
+        const int mode = tb710fu_power_mode();
+        if (mode == TbPower::Performance) return 1u;
+        if (mode == TbPower::Balanced) {
+            // At 60 Hz (or the provisional 144/2 cadence) an extra divide
+            // would pace active animation at 30/36 Hz.
+            if (period >= 13000000ull || ns - c.onsetNs < onsetNs ||
+                __builtin_popcount(c.history) > 4) return 1u;
+            // A notification-paced producer cannot show demand above
+            // half refresh while divided by two. After three alternating
+            // flips, offer the intervening tick and keep the next regular
+            // tick on phase. Bound retries for steady video.
+            if (c.probeNs && ns - c.probeNs < period + period / 2u) return 1u;
+            if ((c.history & 0x3fu) == 0x15u && !gPromoSkipCount &&
+                (!c.probeNs || ns - c.probeNs >= 120000000ull)) {
+                c.probeNs = ns;
+                return 1u;
+            }
+        }
+    }
+    return 2u;
+}
+
 static void dispatchLegacyVsync(void *display, uint64_t timestamp, uint64_t continuousTime,
                                 uint64_t interval, bool applyPromotion)
 {
@@ -3658,35 +3753,7 @@ static void dispatchLegacyVsync(void *display, uint64_t timestamp, uint64_t cont
     // Only the panel work loop owns this history. DP already has its own
     // gated cadence and must never consume a slot in the panel divider.
     if (applyPromotion) {
-        unsigned div = 1u;
-        const int promo = __atomic_load_n(&gPromotionMode, __ATOMIC_RELAXED);
-        if (promo > 0 && !tb710fu_backlight_is_off()) {
-            const uint64_t now = mach_absolute_time();
-            const uint32_t flips = native_legacy_swapstat[9] + static_cast<uint32_t>(gFrames);
-            if (flips != gPromoLastFlips) {
-                gPromoLastFlips = flips;
-                gPromoLastFlipMach = now;
-            }
-            uint64_t touchIdleNs = 10000000000ull;
-            const uint64_t lastTouch = tb710fu_touch_last_mach();
-            if (lastTouch && now >= lastTouch) {
-                absolutetime_to_nanoseconds(now - lastTouch, &touchIdleNs);
-            }
-            const uint64_t holdNs = (promo == 1) ? 1500000000ull : ((promo == 2) ? 800000000ull : 600000000ull);
-            if (touchIdleNs >= holdNs) {
-                uint64_t flipIdleNs = 10000000000ull;
-                if (gPromoLastFlipMach && now >= gPromoLastFlipMach) {
-                    absolutetime_to_nanoseconds(now - gPromoLastFlipMach, &flipIdleNs);
-                }
-                if (flipIdleNs < 350000000ull) {
-                    // Active video/animation without touch: halve VSync rate (144->72 or 120->60 Hz).
-                    div = 2u;
-                } else {
-                    // Static desktop/reading: step down to 24-36 Hz.
-                    div = (promo == 1) ? 4u : ((promo == 2) ? 5u : 6u);
-                }
-            }
-        }
+        const unsigned div = panelDivider(interval);
         __atomic_store_n(&gPromoDiv, div, __ATOMIC_RELAXED);
         if (div > 1u && ++gPromoSkipCount < div) {
             __atomic_fetch_add(&gPromoSkipped, uint64_t{1}, __ATOMIC_RELAXED);

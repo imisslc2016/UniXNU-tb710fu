@@ -3056,6 +3056,7 @@ def main():
         'archive_sha256': digest,
         'layout_header_sha256': sha(device / 'package/GopDisplayLayout.h'),
         'power_header_sha256': sha(device / 'package/GopPanelPower.h'),
+        'policy_header_sha256': sha(device / 'package/Tb710fuPowerPolicy.h'),
         'timing_header_sha256': sha(device / 'package/GopDisplayTiming.h'),
         'latch_header_sha256': sha(device / 'package/NativeLatchSchedule.h'),
         'gop_revision': expected_gop,
