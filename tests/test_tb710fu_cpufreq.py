@@ -39,6 +39,7 @@ enum { PERFCONTROL_CLASS_IDLE, PERFCONTROL_CLASS_BACKGROUND, PERFCONTROL_CLASS_U
 struct perfcontrol_thread_data {
     perfcontrol_class_t perfctl_class;
     uint64_t thread_id = 0;
+    uint64_t scheduling_latency_at_same_basepri = 0;
 };
 struct perfcontrol_cpu_counters {};
 """ + section("constexpr unsigned kDomains", "constexpr uint64_t kDomainBase") + section(
@@ -697,6 +698,106 @@ int main() {
     assert(sample(0, 64) == 9 && sample(0, 1) == 9);
     failed = false;
     assert(sample(9, 1, false, Balanced, false, 0, 875) == 8);
+}
+""")
+
+    def test_queued_foreground_dispatch(self):
+        self.run_cpp(r"""
+#include <limits>
+using perfcontrol_state_t = void *;
+using perfcontrol_work_interval_t = void *;
+using perfcontrol_work_interval_instance_t = void *;
+enum { SCHED_PERFCONTROL_CALLBACKS_VERSION_8 = 8 };
+struct sched_perfcontrol_callbacks {
+    unsigned version;
+    void (*work_interval_notify)(perfcontrol_state_t, perfcontrol_work_interval_t);
+    void (*csw)(perfcontrol_event, uint32_t, uint64_t, uint32_t,
+                perfcontrol_thread_data *, perfcontrol_thread_data *,
+                perfcontrol_cpu_counters *, uint64_t *);
+    void (*state_update)(perfcontrol_event, uint32_t, uint64_t, uint32_t,
+                         perfcontrol_thread_data *, uint64_t *);
+    void (*work_interval_ctl)(perfcontrol_state_t, perfcontrol_work_interval_instance_t);
+};
+void perfctlWorkIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t) {}
+void perfctlWorkIntervalCtl(perfcontrol_state_t, perfcontrol_work_interval_instance_t) {}
+void PE_parse_boot_argn(const char *, void *, int) {}
+IOSimpleLock *IOSimpleLockAlloc() { static unsigned next = 0; assert(next < 4); return &locks[next++]; }
+void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns * 192ull / 10000ull; }
+void sched_perfcontrol_register_callbacks(sched_perfcontrol_callbacks *cbs, unsigned) {
+    assert(cbs->csw == perfctlCsw && cbs->version == SCHED_PERFCONTROL_CALLBACKS_VERSION_8);
+}
+""" + section("void registerPerfControl(", "void setL3Level(") + r"""
+int main() {
+    using namespace TbPower;
+    constexpr uint64_t minWait = 38400ull;    // 2 ms at 19.2 MHz
+    constexpr uint64_t maxWait = 19200000ull; // 1 s at 19.2 MHz
+    for (unsigned d = 0; d < kDomains; ++d) setup(d);
+    // Use the sparse A720-high table where the existing cold vote differs.
+    const unsigned khz[] = {480000, 710400, 1497600, 1651200, 1996800,
+                            2112000, 2400000, 2600000, 2800000};
+    for (unsigned i = 0; i < 9; ++i) gLevels[3].khz[i] = khz[i];
+    initPerfLevels(3);
+    constexpr unsigned cpu = 1;
+    constexpr uint64_t stamp = maxWait * 2;
+    auto dispatch = [&](unsigned d, int cls, uint64_t wait, unsigned expected,
+                        int mode = Balanced, perfcontrol_event event = CONTEXT_SWITCH,
+                        uint64_t tid = 91, uint64_t now = stamp) {
+        unsigned cur = 0, down = 0;
+        gCpuDomain[cpu] = d;
+        gPowerMode = mode;
+        gPerfModeCached = static_cast<uint32_t>(mode);
+        commitDomainVote(d, 0, 8, 1, false, 0, cur, down);
+        checkVote(d, 0);
+        perfcontrol_thread_data task{cls, tid, wait};
+        perfctlCsw(event, cpu, now, 0, nullptr, &task, nullptr, nullptr);
+        checkVote(d, expected);
+    };
+
+    constexpr int ui = PERFCONTROL_CLASS_UI, user = PERFCONTROL_CLASS_USER_INITIATED;
+    dispatch(2, ui, minWait, 3); // thresholds not initialized
+    registerPerfControl();
+    assert(gPerfCtlRegistered);
+    for (uint64_t w : {0ull, minWait - 1, maxWait + 1, std::numeric_limits<uint64_t>::max()}) {
+        dispatch(2, ui, w, 3);
+        assert(gPerfCswCount[cpu].started == stamp);
+    }
+    for (uint64_t w : {minWait, maxWait}) {
+        dispatch(2, ui, w, 6);
+        assert(!gPerfCswCount[cpu].started);
+    }
+    dispatch(2, ui, minWait, 6, Balanced, CONTEXT_SWITCH, 91, minWait);
+    dispatch(2, ui, minWait + 1, 3, Balanced, CONTEXT_SWITCH, 91, minWait);
+
+    for (int cls : {ui, user}) {
+        dispatch(0, cls, minWait, 2);
+        for (unsigned d : {1u, 2u, 3u}) {
+            dispatch(d, cls, minWait, 6);
+            dispatch(d, cls, minWait, 6, Performance);
+        }
+        dispatch(2, cls, minWait, 2, Saver);
+        dispatch(2, cls, minWait, 3, Balanced, CONTEXT_SWITCH, 0);
+        for (auto event : {IDLE, QUANTUM_EXPIRY}) dispatch(2, cls, minWait, 3, Balanced, event);
+    }
+    dispatch(3, ui, 0, 2);
+    dispatch(3, user, 0, 5);
+    for (int cls : {PERFCONTROL_CLASS_ABOVEUI, PERFCONTROL_CLASS_REALTIME})
+        dispatch(2, cls, minWait, 3);
+    for (int cls : {PERFCONTROL_CLASS_NONUI, PERFCONTROL_CLASS_IDLE,
+                    PERFCONTROL_CLASS_BACKGROUND, PERFCONTROL_CLASS_UTILITY})
+        dispatch(2, cls, minWait, 0);
+
+    // The writer can still tighten a cap, go dark, change mode or sleep.
+    beforeTry = [] { gPerfCapLevel[2] = 4; };
+    dispatch(2, ui, minWait, 4); assert(!beforeTry);
+    beforeTry = [] { dark = true; };
+    dispatch(2, ui, minWait, 0); assert(!beforeTry);
+    dark = false;
+    beforeTry = [] { gPowerMode = Saver; };
+    dispatch(2, user, minWait, 0); assert(!beforeTry);
+    beforeTry = [] { gSleepCycle += 2; };
+    dispatch(2, user, minWait, 0); assert(!beforeTry);
+    gScreenOffCached = 1;
+    dispatch(2, ui, minWait, 0);
 }
 """)
 

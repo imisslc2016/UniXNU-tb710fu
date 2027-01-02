@@ -295,6 +295,7 @@ uint64_t gWiActiveEnd = 0;
 uint64_t gWiMaxHoldAbs = 0;
 uint64_t gSustainedRunAbs = 0;
 uint64_t gSubmitStart = 0, gSubmitDurationAbs = 0;
+uint64_t gQueueWaitMinAbs = 0, gQueueWaitMaxAbs = 0;
 struct alignas(64) PerfCswCounter {
     uint64_t value;
     uint64_t quantumRises;
@@ -1008,7 +1009,7 @@ void perfctlWorkIntervalCtl(perfcontrol_state_t, perfcontrol_work_interval_insta
     }
 }
 
-void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t,
+void perfctlCsw(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp, uint32_t,
                 struct perfcontrol_thread_data *,
                 struct perfcontrol_thread_data *oncore,
                 struct perfcontrol_cpu_counters *,
@@ -1037,15 +1038,25 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
     const bool perfMode = sampledMode == TbPower::Performance;
     const bool touchAct = __atomic_load_n(&gTouchActiveCached, __ATOMIC_RELAXED) != 0u;
     const bool initiated = cls == PERFCONTROL_CLASS_USER_INITIATED;
+    // XNU supplies the same-priority runnable delay in absolute ticks. A
+    // queued foreground task has already lost part of its first frame.
+    // Reuse the active row on P cores without waiting for a full quantum.
+    const uint64_t wait = oncore->scheduling_latency_at_same_basepri;
+    const bool queued = event == CONTEXT_SWITCH && oncore->thread_id != 0 && d != 0u &&
+                        (sampledMode == TbPower::Balanced || perfMode) &&
+                        (cls == PERFCONTROL_CLASS_UI || initiated) &&
+                        gQueueWaitMinAbs != 0 && wait >= gQueueWaitMinAbs &&
+                        wait <= gQueueWaitMaxAbs && wait <= timestamp;
     // Default-QoS clients can run both command encoding and completion work.
     // Only a recent accepted lit job qualifies them, never a display timer.
     const uint64_t start = sampledMode == TbPower::Balanced
         ? __atomic_load_n(&gSubmitStart, __ATOMIC_ACQUIRE) : 0;
     const bool submitting = start && timestamp >= start && timestamp - start < gSubmitDurationAbs;
     const bool foreground = sampledMode == TbPower::Balanced &&
-                            (submitting || initiated || (ui && (wiActive || touchAct || busyPm >= TbPower::cpuQuietPm)));
+                            (submitting || initiated || queued ||
+                             (ui && (wiActive || touchAct || busyPm >= TbPower::cpuQuietPm)));
     const PerfLevels &levels = foreground ? gBalancedForeground[d] : gPerfLevels[d][sampledMode];
-    const bool active = submitting || touchAct || busyPm >= 350u ||
+    const bool active = submitting || touchAct || queued || busyPm >= 350u ||
                         (foreground && (wiActive || busyPm >= TbPower::cpuQuietPm)) ||
                         (perfMode && __atomic_load_n(&gFramingCached, __ATOMIC_RELAXED) != 0u);
     uint32_t want = 0;
@@ -1107,6 +1118,8 @@ void registerPerfControl() {
     nanoseconds_to_absolutetime(33000000ull, &gWiMaxHoldAbs);
     nanoseconds_to_absolutetime(8000000ull, &gSustainedRunAbs);
     nanoseconds_to_absolutetime(TbPower::SubmitStartup::durationNs, &gSubmitDurationAbs);
+    nanoseconds_to_absolutetime(2000000ull, &gQueueWaitMinAbs);
+    nanoseconds_to_absolutetime(1000000000ull, &gQueueWaitMaxAbs);
     static struct sched_perfcontrol_callbacks cbs = {};
     cbs.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_8;
     cbs.work_interval_notify = perfctlWorkIntervalNotify;
