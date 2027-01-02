@@ -152,6 +152,59 @@ static NSDictionary *standbyInterval(NSDictionary *x, NSDictionary *y, double st
     return out;
 }
 
+// Cumulative masked-wait residency from kern.tb710fu_lpm_stats.
+// Missing channels never invalidate the remaining battery results.
+static NSDictionary *sleepResidencyInterval(NSDictionary *x, NSDictionary *y,
+                                            NSDictionary *standbyA, NSDictionary *standbyB,
+                                            NSDictionary *standby, uint64_t elapsedMs) {
+    const uint64_t exact = (1ull << 53) - 1;
+    if (!standby || ![counter(x, @"res_v") isEqual:@1] || ![counter(y, @"res_v") isEqual:@1]) return nil;
+    NSNumber *c0 = counter(x, @"res_cycles"), *c1 = counter(y, @"res_cycles");
+    NSNumber *a0 = counter(x, @"res_armed"), *a1 = counter(y, @"res_armed");
+    NSNumber *v0 = counter(x, @"res_valid"), *v1 = counter(y, @"res_valid");
+    NSNumber *m0 = unsignedField(x, @"res_ms", exact), *m1 = unsignedField(y, @"res_ms", exact);
+    NSNumber *cycles = increment(x, y, @"res_cycles");
+    NSNumber *armed = increment(x, y, @"res_armed");
+    NSNumber *valid = increment(x, y, @"res_valid");
+    if (!cycles.unsignedIntValue || !armed || ![valid isEqual:cycles] || !m0 || !m1 ||
+        a0.unsignedIntValue > c0.unsignedIntValue || a1.unsignedIntValue > c1.unsignedIntValue ||
+        v0.unsignedIntValue > c0.unsignedIntValue || v1.unsignedIntValue > c1.unsignedIntValue ||
+        armed.unsignedIntValue > cycles.unsignedIntValue ||
+        ![c0 isEqual:counter(standbyA, @"entries")] || ![c1 isEqual:counter(standbyB, @"entries")] ||
+        ![c0 isEqual:counter(standbyA, @"restores")] || ![c1 isEqual:counter(standbyB, @"restores")] ||
+        m1.unsignedLongLongValue <= m0.unsignedLongLongValue) return nil;
+    const uint64_t windowMs = m1.unsignedLongLongValue - m0.unsignedLongLongValue;
+    if (windowMs > elapsedMs) return nil;
+    NSMutableDictionary *out = [@{@"cycles":cycles, @"armed":armed, @"window_ms":@(windowMs)} mutableCopy];
+    // A reset-vector return and an inline return both finish one attempt.
+    // An inline E3 can be successful. Count errors separately.
+    NSNumber *attempts = increment(x,y,@"psci.att"), *resets = increment(x,y,@"psci.pd");
+    NSNumber *inlines = increment(x,y,@"psci.inl"), *errors = increment(x,y,@"psci.err");
+    NSNumber *refused = increment(x,y,@"psci.tickref");
+    if (attempts && resets && inlines && errors && refused &&
+        resets.unsignedLongLongValue + inlines.unsignedLongLongValue == attempts.unsignedLongLongValue &&
+        errors.unsignedIntValue <= inlines.unsignedIntValue && refused.unsignedIntValue <= cycles.unsignedIntValue)
+        out[@"psci"] = @{@"attempts":attempts, @"reset_wakes":resets, @"inline_returns":inlines,
+                         @"errors":errors, @"tick_refused":refused};
+    else
+        out[@"psci"] = NSNull.null;
+    for (NSString *name in @[@"apss", @"adsp", @"aosd", @"cxsd", @"ddr"]) {
+        NSString *okKey = [name stringByAppendingString:@"_ok"];
+        NSString *msKey = [name stringByAppendingString:@"_ms"];
+        NSNumber *ok0 = counter(x, okKey), *ok1 = counter(y, okKey), *ok = increment(x, y, okKey);
+        NSNumber *ch0 = unsignedField(x, msKey, exact), *ch1 = unsignedField(y, msKey, exact);
+        if ([ok isEqual:cycles] &&
+            ok0.unsignedIntValue <= v0.unsignedIntValue && ok1.unsignedIntValue <= v1.unsignedIntValue &&
+            ch0 && ch1 && ch1.unsignedLongLongValue >= ch0.unsignedLongLongValue &&
+            ch0.unsignedLongLongValue <= m0.unsignedLongLongValue && ch1.unsignedLongLongValue <= m1.unsignedLongLongValue &&
+            ch1.unsignedLongLongValue - ch0.unsignedLongLongValue <= windowMs + 1)
+            out[msKey] = @(ch1.unsignedLongLongValue - ch0.unsignedLongLongValue);
+        else
+            out[msKey] = NSNull.null;
+    }
+    return out;
+}
+
 // Each version has its own required set. Never combine different policies
 // or discard independent battery and backlight observations on failure.
 static NSDictionary *idleCounters(NSDictionary *a, NSDictionary *b) {
@@ -234,8 +287,13 @@ static NSDictionary *idleInterval(NSDictionary *a, NSDictionary *b) {
     }
     if (p0 && p1) points = @(p0.intValue - p1.intValue);
     if (!loss && !points) return nil;
+    NSDictionary *standby = standbyInterval(a[@"standby"], b[@"standby"], u0.doubleValue, u1.doubleValue);
+    NSDictionary *residency = sleepResidencyInterval(a[@"sleepResidency"], b[@"sleepResidency"],
+                                                     a[@"standby"], b[@"standby"], standby,
+                                                     c1.unsignedLongLongValue - c0.unsignedLongLongValue);
     return @{@"schema":@1, @"type":@"battery-interval", @"kernel":kernel, @"powerMode":mode,
-             @"standby":standbyInterval(a[@"standby"], b[@"standby"], u0.doubleValue, u1.doubleValue) ?: NSNull.null,
+             @"standby":standby ?: NSNull.null,
+             @"sleepResidency":residency ?: NSNull.null,
              @"penSleep":penInterval(a[@"penSleep"], b[@"penSleep"]) ?: NSNull.null,
              @"idleStats":idleCounters(a[@"idleStats"], b[@"idleStats"]) ?: NSNull.null,
              @"seconds":@(elapsed), @"awake_seconds":@(awake), @"reported_sleep_seconds":@(elapsed - awake),
@@ -394,6 +452,7 @@ static void idleTest(void) {
     NSDictionary *out = idleInterval(a, b);
     assert([out[@"reported_sleep_seconds"] isEqual:@7180] && [out[@"awake_seconds"] isEqual:@20]);
     assert(out[@"standby"] == NSNull.null);
+    assert(out[@"sleepResidency"] == NSNull.null);
     assert(out[@"idleStats"] == NSNull.null);
     assert(out[@"penSleep"] == NSNull.null);
     NSDictionary *pen0 = @{@"v":@1, @"enabled":@1, @"ready":@1, @"active":@0, @"pending":@0, @"pen":@1,
@@ -491,7 +550,78 @@ static void idleTest(void) {
         assert(idleInterval(withPanel, b)[@"standby"] == NSNull.null);
         q[key] = old;
     }
+    q[@"entries"] = @4; q[@"restores"] = @4;
+    NSMutableDictionary *r0 = [@{@"res_v":@1, @"res_cycles":@1, @"res_armed":@0, @"res_valid":@1,
+        @"res_ms":@1000, @"apss_ok":@1, @"apss_ms":@500, @"adsp_ok":@1, @"adsp_ms":@0,
+        @"aosd_ok":@0, @"aosd_ms":@0, @"cxsd_ok":@1, @"cxsd_ms":@100, @"ddr_ok":@1, @"ddr_ms":@10} mutableCopy];
+    NSMutableDictionary *r1 = [@{@"res_v":@1, @"res_cycles":@4, @"res_armed":@2, @"res_valid":@4,
+        @"res_ms":@3601000, @"apss_ok":@4, @"apss_ms":@3600501, @"adsp_ok":@4, @"adsp_ms":@0,
+        @"aosd_ok":@3, @"aosd_ms":@0, @"cxsd_ok":@4, @"cxsd_ms":@1800100, @"ddr_ok":@4, @"ddr_ms":@900010} mutableCopy];
+    withPanel[@"sleepResidency"] = r0;
+    b[@"sleepResidency"] = r1;
+    NSDictionary *sr = idleInterval(withPanel, b)[@"sleepResidency"];
+    assert(sr.count == 9 && sr[@"psci"] == NSNull.null && [sr[@"cycles"] isEqual:@3] && [sr[@"armed"] isEqual:@2] &&
+           [sr[@"window_ms"] isEqual:@3600000] && [sr[@"apss_ms"] isEqual:@3600001] &&
+           [sr[@"adsp_ms"] isEqual:@0] && [sr[@"aosd_ms"] isEqual:@0] &&
+           [sr[@"cxsd_ms"] isEqual:@1800000] && [sr[@"ddr_ms"] isEqual:@900000]);
+    r0[@"psci"] = @{@"att":@0, @"pd":@0, @"inl":@0, @"err":@0, @"tickref":@1};
+    r1[@"psci"] = @{@"att":@4, @"pd":@0, @"inl":@4, @"err":@1, @"tickref":@2};
+    NSDictionary *psci = idleInterval(withPanel, b)[@"sleepResidency"][@"psci"];
+    assert([psci[@"attempts"] isEqual:@4] && [psci[@"inline_returns"] isEqual:@4] &&
+           [psci[@"reset_wakes"] isEqual:@0] && [psci[@"errors"] isEqual:@1] && [psci[@"tick_refused"] isEqual:@1]);
+    r1[@"psci"] = @{@"att":@4, @"pd":@1, @"inl":@4, @"err":@1, @"tickref":@2};
+    assert(idleInterval(withPanel, b)[@"sleepResidency"][@"psci"] == NSNull.null);
+    q[@"restores"] = @3;
+    assert(idleInterval(withPanel, b)[@"sleepResidency"] == NSNull.null);
+    q[@"restores"] = @4;
+    r1[@"res_armed"] = @0;
+    assert([idleInterval(withPanel, b)[@"sleepResidency"][@"armed"] isEqual:@0]);
+    r1[@"res_armed"] = @2;
+    NSMutableDictionary *badCh = [r1 mutableCopy];
+    [badCh removeObjectForKey:@"ddr_ms"];
+    badCh[@"cxsd_ms"] = @50; badCh[@"aosd_ok"] = @2; badCh[@"apss_ms"] = @3600502; badCh[@"adsp_ms"] = @YES;
+    b[@"sleepResidency"] = badCh;
+    NSDictionary *chOut = idleInterval(withPanel, b);
+    assert([chOut[@"gauge_loss_mah"] isEqual:@120] && [chOut[@"sleepResidency"][@"cycles"] isEqual:@3]);
+    for (NSString *k in @[@"apss_ms", @"adsp_ms", @"aosd_ms", @"cxsd_ms", @"ddr_ms"])
+        assert(chOut[@"sleepResidency"][k] == NSNull.null);
+    b[@"sleepResidency"] = r1;
+    r0[@"adsp_ok"] = @2; r1[@"adsp_ok"] = @5;
+    assert(idleInterval(withPanel, b)[@"sleepResidency"][@"adsp_ms"] == NSNull.null &&
+           [idleInterval(withPanel, b)[@"sleepResidency"][@"cxsd_ms"] isEqual:@1800000]);
+    r0[@"adsp_ok"] = @1; r1[@"adsp_ok"] = @4;
+    NSDictionary *badRes = @{@"res_v":@2, @"res_cycles":@3, @"res_armed":@4, @"res_valid":@3, @"res_ms":@1000};
+    for (NSString *key in badRes) {
+        id old = r1[key];
+        r1[key] = badRes[key];
+        NSDictionary *partial = idleInterval(withPanel, b);
+        assert(partial[@"sleepResidency"] == NSNull.null && [partial[@"gauge_loss_mah"] isEqual:@120]);
+        r1[key] = old;
+    }
+    for (id badMs in @[@999, @7201001, @YES, @12345.5, NSNull.null]) {
+        r1[@"res_ms"] = badMs;
+        NSDictionary *partial = idleInterval(withPanel, b);
+        assert(partial[@"sleepResidency"] == NSNull.null && [partial[@"gauge_loss_mah"] isEqual:@120]);
+    }
+    r1[@"res_ms"] = @3601000;
+    r0[@"res_cycles"] = @0; r1[@"res_cycles"] = @3; r0[@"res_valid"] = @0; r1[@"res_valid"] = @3;
+    assert(idleInterval(withPanel, b)[@"sleepResidency"] == NSNull.null); // misaligned with standby entries
+    r0[@"res_cycles"] = @1; r1[@"res_cycles"] = @1; r0[@"res_valid"] = @1; r1[@"res_valid"] = @1;
+    r1[@"res_armed"] = @0; q[@"entries"] = @1;
+    assert(idleInterval(withPanel, b)[@"sleepResidency"] == NSNull.null); // no completed cycle
+    q[@"entries"] = @4; r1[@"res_cycles"] = @4; r1[@"res_valid"] = @4;
+    r0[@"res_armed"] = @2; r1[@"res_armed"] = @5;
+    assert(idleInterval(withPanel, b)[@"sleepResidency"] == NSNull.null); // endpoint armed > cycles
+    r0[@"res_armed"] = @0; r1[@"res_armed"] = @2;
+    [b removeObjectForKey:@"sleepResidency"];
+    NSDictionary *crossed = idleInterval(withPanel, b);
+    assert(crossed[@"sleepResidency"] == NSNull.null && [crossed[@"gauge_loss_mah"] isEqual:@120]);
+    b[@"sleepResidency"] = r1;
     [b removeObjectForKey:@"standby"];
+    NSDictionary *noStandby = idleInterval(withPanel, b);
+    assert(noStandby[@"sleepResidency"] == NSNull.null && [noStandby[@"gauge_loss_mah"] isEqual:@120]);
+    [b removeObjectForKey:@"sleepResidency"];
+    puts("PASS sleep residency: multi-cycle, zero/rounding, per-channel and whole-group rejection");
     assert([out[@"gauge_loss_mah"] isEqual:@120] && [out[@"interval_mah_per_hour"] isEqual:@60]);
     assert([out[@"gauge_loss_points"] isEqual:@2] && [out[@"system_percent_end"] isEqual:@77]);
     assert(out[@"sample_age_start_ms"] == NSNull.null && out[@"sample_age_end_ms"] == NSNull.null);

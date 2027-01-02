@@ -383,6 +383,20 @@ static NSDictionary *idleStats(void) {
     return parseIdleStats(sysString("kern.tb710fu_idle_stats"));
 }
 
+static NSDictionary *parseSleepResidency(NSString *s) {
+    NSMutableDictionary *d = [numeric(s, @"res_v res_cycles res_armed res_valid res_ms "
+        @"apss_ok apss_ms adsp_ok adsp_ms aosd_ok aosd_ms cxsd_ok cxsd_ms ddr_ok ddr_ms") mutableCopy];
+    if (![d[@"res_v"] isEqual:@1]) return nil;
+    // The PMIC group has a different "att" field.
+    NSString *deep = group(s, @"(?:^| )deep=\\(([^()]*)\\)");
+    d[@"psci"] = numeric(deep, @"att pd inl err tickref");
+    return d;
+}
+
+static NSDictionary *sleepResidency(void) {
+    return parseSleepResidency(sysString("kern.tb710fu_lpm_stats"));
+}
+
 static NSDictionary *snapshot(void) {
     NSString *dp = sysString("kern.tb710fu_dp_status");
     NSString *cam = sysString("kern.tb710fu_cam_status");
@@ -410,6 +424,7 @@ static NSDictionary *snapshot(void) {
                        @"tx_direct tx_linearized tx_refused tx_down ctrl_ok starts rx_delivered rx_refused actions action_drops")),
         @"hid":h, @"power":value(power), @"otg":value(otg),
         @"standby":value(standby()), @"idleStats":value(idleStats()), @"penSleep":value(penSleep()),
+        @"sleepResidency":value(sleepResidency()),
         @"panel":value(numeric(sysString("hw.tb710fu_panel_status"),
                        @"mode flags sw sh dw dh direct ubwc linear rotated partial scaled cpu8 cpu16 gpu8 gpu16 handoffs format_refused mapfail retired missed8 fit inset_requests inset_x inset_y")),
         @"torchMa":value(sysInt("kern.tb710fu_torch")),
@@ -537,6 +552,16 @@ static void selfTest(void) {
     assert(current.count == 14 && [current[@"v"] isEqual:@2] && [current[@"fast_up2"] isEqual:@3] &&
            [current[@"ssc_dark"] isEqual:@11] && [current[@"cdc_dark_waits"] isEqual:@(-1)] &&
            !current[@"ssc_dark_long"] && !current[@"unknown"]);
+    assert(!parseSleepResidency(nil) && !parseSleepResidency(@"enter=4 exit=4") &&
+           !parseSleepResidency(@"res_v=2 res_cycles=1 res_armed=1 res_valid=1 res_ms=10"));
+    NSDictionary *sr = parseSleepResidency(@"pmic=(rdy=1 att=0) deep=(att=7 pd=1 inl=6 err=2 rc=0x1 tickref=3 src=513) "
+        @"res_v=1 res_cycles=4294967295 res_armed=2 res_valid=3 res_ms=9007199254740991 "
+        @"apss_ok=3 apss_ms=100 adsp_ok=3 adsp_ms=0 aosd_ok=2 aosd_ms=50 cxsd_ok=3 cxsd_ms=25 ddr_ok=3 ddr_ms=10 extra=99");
+    assert(sr.count == 16 && [sr[@"res_v"] isEqual:@1] && [sr[@"res_cycles"] isEqual:@4294967295ull] &&
+           [sr[@"res_ms"] isEqual:@9007199254740991ull] && [sr[@"adsp_ms"] isEqual:@0] &&
+           [sr[@"psci"][@"att"] isEqual:@7] && [sr[@"psci"][@"tickref"] isEqual:@3] &&
+           !sr[@"psci"][@"src"] && !sr[@"extra"]);
+    assert(!parseSleepResidency(@"res_v=1 pmic=(att=0)")[@"psci"]);
     puts("PASS power readings, notification stages, panel, pen and camera counters");
 }
 
@@ -572,7 +597,8 @@ static int powerLog(unsigned seconds) {
                     @"timestamp":[clock stringFromDate:NSDate.date], @"elapsedMs":@((int64_t)(elapsed * 1000)),
                     @"clocks":value(powerClocks()), @"powerMode":value(sysInt("kern.tb710fu_power_mode")),
                     @"kernel":value(kernel), @"boot":value(boot), @"power":value(rows),
-                    @"standby":value(panel), @"idleStats":value(idleStats()), @"penSleep":value(penSleep())};
+                    @"standby":value(panel), @"idleStats":value(idleStats()), @"penSleep":value(penSleep()),
+                    @"sleepResidency":value(sleepResidency())};
                 NSData *json = [NSJSONSerialization dataWithJSONObject:frame options:NSJSONWritingSortedKeys error:NULL];
                 if (!json || fwrite(json.bytes, 1, json.length, stdout) != json.length ||
                     putchar('\n') == EOF || fflush(stdout)) return 1;

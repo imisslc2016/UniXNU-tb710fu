@@ -104,6 +104,24 @@ without a timer. Its awake clock excludes platform sleep.
 - `pogo_dark_waits` counts detached keyboard worker waits with
   GPIO81 detection shared by the key poller. Missing values are null.
 
+The optional `sleepResidency` group in `--idle` uses two endpoint reads of
+`kern.tb710fu_lpm_stats`. It requires completed board waits matching
+`standby.entries` and `standby.restores` at both endpoints. Older kernels,
+missing or reset counters, incomplete clock coverage and intervals with
+no completed wait produce a null group. Battery results remain independent.
+
+- `window_ms` covers the masked wait and its board preparation and restore,
+  summed over `cycles`. The board approved suspending the polling tick on
+  `armed` cycles. Each approval can lead to several PSCI attempts.
+- `psci` counts attempts, reset-vector wakes, inline returns, errors and
+  refused tick suspension. A normal E3 return can be inline. Neither the
+  absence of a reset wake nor a successful PSCI call measures residency.
+- `apss_ms`, `adsp_ms`, `aosd_ms`, `cxsd_ms` and `ddr_ms` come from the
+  respective subsystem or RPMh accumulated times. Divide each separately
+  by `window_ms` to estimate its share of the window. These states overlap.
+  Independent rounding can add 1 ms. A zero is a measured zero. A null
+  means the channel lacked a trustworthy pair for at least one cycle.
+
 The optional `penSleep` group is separate from the sleep clocks and power
 source. It takes numeric snapshots of `kern.tb710fu_pen_sleep_status` and
 does not access reports. Keep pen support on at both endpoints. `enabled`
