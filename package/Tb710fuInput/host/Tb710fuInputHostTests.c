@@ -2640,7 +2640,7 @@ static void test_pogo_led(void)
     tb710fu_pogo_led_note_link_refresh(&led);
     CHECK_EQ(led.link_epoch, 1u);
     CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 1);
-    tb710fu_pogo_led_note_send(&led, 1);
+    tb710fu_pogo_led_note_send(&led, 0u, 1);
     CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 0);
     CHECK_EQ(led.applied_caps, 0u);
 
@@ -2648,13 +2648,13 @@ static void test_pogo_led(void)
     tb710fu_pogo_led_note_host_caps(&led, 1u);
     CHECK_EQ(led.desired_caps, 1u);
     CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 1);
-    tb710fu_pogo_led_note_send(&led, 1);
+    tb710fu_pogo_led_note_send(&led, 1u, 1);
     CHECK_EQ(led.applied_caps, 1u);
     CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 0);
     tb710fu_pogo_led_note_host_caps(&led, 0u);
     CHECK_EQ(led.desired_caps, 0u);
     CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 1);
-    tb710fu_pogo_led_note_send(&led, 1);
+    tb710fu_pogo_led_note_send(&led, 0u, 1);
     CHECK_EQ(led.applied_caps, 0u);
     CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 0);
 
@@ -2664,7 +2664,7 @@ static void test_pogo_led(void)
 
     /* A failed write leaves the value pending and cannot claim it applied. */
     tb710fu_pogo_led_note_host_caps(&led, 1u);
-    tb710fu_pogo_led_note_send(&led, 0);
+    tb710fu_pogo_led_note_send(&led, 1u, 0);
     CHECK_EQ(led.applied_epoch, 0u);
     CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 1);
     CHECK_EQ(led.send_failures, 1u);
@@ -2677,7 +2677,7 @@ static void test_pogo_led(void)
     tb710fu_pogo_led_note_link_refresh(&led);
     CHECK_EQ(led.link_epoch, 2u);
     CHECK_EQ(led.desired_caps, 1u);
-    tb710fu_pogo_led_note_send(&led, 1);
+    tb710fu_pogo_led_note_send(&led, 1u, 1);
     CHECK_EQ(led.applied_caps, 1u);
     CHECK_EQ(led.applied_epoch, 2u);
     CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 0);
@@ -2686,7 +2686,7 @@ static void test_pogo_led(void)
     tb710fu_pogo_led_note_link_refresh(&led);
     CHECK_EQ(led.link_epoch, 3u);
     CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 1);
-    tb710fu_pogo_led_note_send(&led, 1);
+    tb710fu_pogo_led_note_send(&led, 1u, 1);
     CHECK_EQ(led.resends, 1u);
 
     /* Rapid host changes coalesce to the last state. */
@@ -2694,7 +2694,7 @@ static void test_pogo_led(void)
         tb710fu_pogo_led_note_host_caps(&led, (i & 1u) == 0u ? 1u : 0u);
     }
     CHECK_EQ(led.desired_caps, 0u);
-    tb710fu_pogo_led_note_send(&led, 1);
+    tb710fu_pogo_led_note_send(&led, 0u, 1);
     CHECK_EQ(led.applied_caps, 0u);
     CHECK_EQ(tb710fu_pogo_led_wants_send(&led), 0);
 
@@ -2712,7 +2712,7 @@ static void test_pogo_led(void)
     struct tb710fu_pogo_led_state mirrored;
     tb710fu_pogo_led_init(&mirrored);
     tb710fu_pogo_led_note_link_refresh(&mirrored);
-    tb710fu_pogo_led_note_send(&mirrored, 1);
+    tb710fu_pogo_led_note_send(&mirrored, 0u, 1);
 
     tb710fu_pogo_led_note_local_toggle(&mirrored);
     CHECK_EQ(mirrored.desired_caps, 1u);
@@ -2720,7 +2720,7 @@ static void test_pogo_led(void)
     tb710fu_pogo_led_note_host_caps_suppressed(&mirrored);
     CHECK_EQ(mirrored.desired_caps, 1u);
     CHECK_EQ(mirrored.system_updates, 1u);
-    tb710fu_pogo_led_note_send(&mirrored, 1);
+    tb710fu_pogo_led_note_send(&mirrored, 1u, 1);
     CHECK_EQ(mirrored.applied_caps, 1u);
     CHECK_EQ(tb710fu_pogo_led_wants_send(&mirrored), 0);
 
@@ -2729,14 +2729,14 @@ static void test_pogo_led(void)
     CHECK_EQ(mirrored.desired_caps, 0u);
     tb710fu_pogo_led_note_host_caps_suppressed(&mirrored);
     CHECK_EQ(mirrored.desired_caps, 0u);
-    tb710fu_pogo_led_note_send(&mirrored, 1);
+    tb710fu_pogo_led_note_send(&mirrored, 0u, 1);
     CHECK_EQ(mirrored.applied_caps, 0u);
 
     /* Window expiry: explicit host changes take effect again. */
     tb710fu_pogo_led_note_host_caps(&mirrored, 1u);
     CHECK_EQ(mirrored.desired_caps, 1u);
     CHECK_EQ(tb710fu_pogo_led_wants_send(&mirrored), 1);
-    tb710fu_pogo_led_note_send(&mirrored, 1);
+    tb710fu_pogo_led_note_send(&mirrored, 1u, 1);
     CHECK_EQ(mirrored.applied_caps, 1u);
 
     /* Local toggle state survives detach/attach and is re-sent on relink. */
@@ -2745,9 +2745,31 @@ static void test_pogo_led(void)
     tb710fu_pogo_led_note_link_refresh(&mirrored);
     CHECK_EQ(mirrored.desired_caps, 1u);
     CHECK_EQ(tb710fu_pogo_led_wants_send(&mirrored), 1);
-    tb710fu_pogo_led_note_send(&mirrored, 1);
+    tb710fu_pogo_led_note_send(&mirrored, 1u, 1);
     CHECK_EQ(mirrored.applied_caps, 1u);
     CHECK_EQ(mirrored.link_epoch, 2u);
+
+    /* Racing host LED change during an in-flight send credits the sent
+     * byte rather than overwriting the newer desired state. */
+    struct tb710fu_pogo_led_state racing;
+    tb710fu_pogo_led_init(&racing);
+    tb710fu_pogo_led_note_link_refresh(&racing);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&racing), 1);
+    tb710fu_pogo_led_note_host_caps(&racing, 1u);
+    tb710fu_pogo_led_note_send(&racing, 0u, 1);
+    CHECK_EQ(racing.desired_caps, 1u);
+    CHECK_EQ(racing.applied_caps, 0u);
+    CHECK_EQ(racing.last_success_caps, 0u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&racing), 1);
+    tb710fu_pogo_led_note_host_caps(&racing, 0u);
+    tb710fu_pogo_led_note_send(&racing, 1u, 1);
+    CHECK_EQ(racing.desired_caps, 0u);
+    CHECK_EQ(racing.applied_caps, 1u);
+    CHECK_EQ(racing.last_success_caps, 1u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&racing), 1);
+    tb710fu_pogo_led_note_send(&racing, 0u, 1);
+    CHECK_EQ(racing.applied_caps, 0u);
+    CHECK_EQ(tb710fu_pogo_led_wants_send(&racing), 0);
 }
 
 static void test_pogo_trackpad_pure_move_and_freeze(void)

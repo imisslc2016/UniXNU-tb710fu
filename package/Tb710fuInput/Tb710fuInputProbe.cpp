@@ -580,8 +580,18 @@ uint64_t now_ns(void);
 /* macOS routes physical Caps Lock to input-source switching and echoes an LED
  * Output report with Caps=0 (or no report). Keep the locally mirrored Caps bit
  * for this window; host LED updates outside it stay authoritative. */
-volatile uint64_t gPogoLedLocalToggleNs = 0u;
+uint64_t gPogoLedLocalToggleNs = 0u;
 #define TB710FU_POGO_LED_LOCAL_WINDOW_NS 1000000000ull
+// The attached UART worker polls every millisecond. Keep the common
+// no-change check lock-free. All writers publish while holding the lock.
+static uint32_t gPogoLedWantSend = 0u;
+
+static inline void pogo_led_publish_want_locked(void)
+{
+    __atomic_store_n(&gPogoLedWantSend,
+                     tb710fu_pogo_led_wants_send(&gPogoLed) ? 1u : 0u,
+                     __ATOMIC_RELEASE);
+}
 
 static IOLock *pogo_led_lock(void)
 {
@@ -602,27 +612,29 @@ static void pogo_led_note_host(uint8_t led)
 {
     IOLock *lock = pogo_led_lock();
     if (!lock) return;
+    IOLockLock(lock);
     const uint64_t now = now_ns();
-    const uint64_t toggled = __atomic_load_n(&gPogoLedLocalToggleNs, __ATOMIC_ACQUIRE);
+    const uint64_t toggled = gPogoLedLocalToggleNs;
     const bool suppressCaps = toggled != 0u && now >= toggled &&
                               (now - toggled) < TB710FU_POGO_LED_LOCAL_WINDOW_NS;
-    IOLockLock(lock);
     if (suppressCaps) {
         tb710fu_pogo_led_note_host_caps_suppressed(&gPogoLed);
     } else {
         tb710fu_pogo_led_note_host_caps(&gPogoLed,
                                         (led & TB710FU_HID_KEYBOARD_LED_CAPS) != 0u);
     }
+    pogo_led_publish_want_locked();
     IOLockUnlock(lock);
 }
 
 static void pogo_led_note_local_toggle(void)
 {
-    __atomic_store_n(&gPogoLedLocalToggleNs, now_ns(), __ATOMIC_RELEASE);
     IOLock *lock = pogo_led_lock();
     if (!lock) return;
     IOLockLock(lock);
+    gPogoLedLocalToggleNs = now_ns();
     tb710fu_pogo_led_note_local_toggle(&gPogoLed);
+    pogo_led_publish_want_locked();
     IOLockUnlock(lock);
 }
 
@@ -632,6 +644,7 @@ static void pogo_led_note_link_lost(void)
     if (!lock) return;
     IOLockLock(lock);
     tb710fu_pogo_led_note_link_lost(&gPogoLed);
+    pogo_led_publish_want_locked();
     IOLockUnlock(lock);
 }
 
@@ -641,11 +654,13 @@ static void pogo_led_note_link_refresh(void)
     if (!lock) return;
     IOLockLock(lock);
     tb710fu_pogo_led_note_link_refresh(&gPogoLed);
+    pogo_led_publish_want_locked();
     IOLockUnlock(lock);
 }
 
 static int pogo_led_wants_send(uint8_t *desired_caps)
 {
+    if (!__atomic_load_n(&gPogoLedWantSend, __ATOMIC_ACQUIRE)) return 0;
     IOLock *lock = pogo_led_lock();
     int want = 0;
     if (!lock) return 0;
@@ -656,12 +671,13 @@ static int pogo_led_wants_send(uint8_t *desired_caps)
     return want;
 }
 
-static void pogo_led_note_send(int ok)
+static void pogo_led_note_send(uint8_t sent_caps, int ok)
 {
     IOLock *lock = pogo_led_lock();
     if (!lock) return;
     IOLockLock(lock);
-    tb710fu_pogo_led_note_send(&gPogoLed, ok);
+    tb710fu_pogo_led_note_send(&gPogoLed, sent_caps, ok);
+    pogo_led_publish_want_locked();
     IOLockUnlock(lock);
 }
 uint32_t gPogoPadEpoch;
@@ -5098,6 +5114,8 @@ void keys_start(void)
         if (ledLock) {
             IOLockLock(ledLock);
             tb710fu_pogo_led_init(&gPogoLed);
+            gPogoLedLocalToggleNs = 0u;
+            pogo_led_publish_want_locked();
             __atomic_store_n(&gPogoLedResyncPending, 0u, __ATOMIC_RELEASE);
             IOLockUnlock(ledLock);
         }
@@ -5546,15 +5564,14 @@ void keys_start(void)
                 /* Apply the host's latest LED Output.  A successful UART write
                  * means the command left the kernel, not that firmware ACKed
                  * it; a failed write stays pending and is retried on a bounded
-                 * cadence.  New host output and a new link epoch bypass the
-                 * cadence immediately. */
+                 * cadence. A link refresh cancels the old retry delay. */
                 if (connected && now >= nextLedAttemptNs) {
                     uint8_t wantLed = 0u;
                     if (pogo_led_wants_send(&wantLed)) {
                         uint8_t ledCmd[5] = { 0x6Au, 0x03u, 0x27u, 0x01u, 0x00u };
                         ledCmd[4] = wantLed;
                         const int sent = pogo_send_cmd(&gPogoState, ledCmd, sizeof(ledCmd)) ? 1 : 0;
-                        pogo_led_note_send(sent);
+                        pogo_led_note_send(wantLed, sent);
                         nextLedAttemptNs = sent ? 0u : now + 250000000ull;
                     }
                 }

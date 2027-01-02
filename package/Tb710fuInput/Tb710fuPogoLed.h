@@ -49,7 +49,8 @@ void tb710fu_pogo_led_note_local_toggle(struct tb710fu_pogo_led_state *state);
 void tb710fu_pogo_led_note_link_lost(struct tb710fu_pogo_led_state *state);
 void tb710fu_pogo_led_note_link_refresh(struct tb710fu_pogo_led_state *state);
 int tb710fu_pogo_led_wants_send(const struct tb710fu_pogo_led_state *state);
-void tb710fu_pogo_led_note_send(struct tb710fu_pogo_led_state *state, int ok);
+void tb710fu_pogo_led_note_send(struct tb710fu_pogo_led_state *state,
+                                unsigned sent_caps, int ok);
 void tb710fu_pogo_led_snapshot(const struct tb710fu_pogo_led_state *state,
                                struct tb710fu_pogo_led_status *out);
 

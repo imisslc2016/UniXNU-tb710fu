@@ -56,8 +56,11 @@ int tb710fu_pogo_led_wants_send(const struct tb710fu_pogo_led_state *state)
     return state->applied_caps != state->desired_caps;
 }
 
-void tb710fu_pogo_led_note_send(struct tb710fu_pogo_led_state *state, int ok)
+void tb710fu_pogo_led_note_send(struct tb710fu_pogo_led_state *state,
+                                unsigned sent_caps, int ok)
 {
+    uint8_t applied;
+
     if (!state) return;
     ++state->send_attempts;
     if (!ok) {
@@ -66,9 +69,10 @@ void tb710fu_pogo_led_note_send(struct tb710fu_pogo_led_state *state, int ok)
         ++state->send_failures;
         return;
     }
-    state->applied_caps = state->desired_caps;
+    applied = sent_caps ? 1u : 0u;
+    state->applied_caps = applied;
     state->applied_epoch = state->link_epoch;
-    state->last_success_caps = state->desired_caps;
+    state->last_success_caps = applied;
     state->had_success = 1u;
     ++state->send_successes;
 }

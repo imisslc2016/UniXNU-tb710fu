@@ -230,8 +230,10 @@ def check_probe_contract():
             'TB710FU_HID_KEYBOARD_LED_CAPS' in text and
             'pogo_led_note_host(led)' in text and
             '0x27u' in text and
+            'ledCmd[4] = wantLed' in text and
             'pogo_send_cmd(&gPogoState, ledCmd, sizeof(ledCmd))' in text and
-            'pogo_led_note_send(sent)' in text),
+            'pogo_led_note_send(wantLed, sent)' in text and
+            'tb710fu_pogo_led_note_send(&gPogoLed, sent_caps, ok)' in text),
         # Physical Caps key-down mirrors the indicator and opens a 1s window
         # that suppresses macOS's immediate Caps=0 input-source echo. Host
         # LED Output outside that window remains authoritative, and the old

@@ -1,9 +1,120 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Host test for the Pogo detached idle wait and key-poll piggyback helpers."""
+"""Exercise Pogo detach timing, shared key polling and the attached LED path."""
 import os, shlex, subprocess, tempfile, unittest
 from pathlib import Path
 
 PROBE = Path(__file__).resolve().parents[1] / "package/Tb710fuInput/Tb710fuInputProbe.cpp"
+POGO_LED_DIR = PROBE.parent
+
+LED_HARNESS = r"""
+#include <cassert>
+#include <cstdint>
+#include <string.h>
+
+struct IOLock {};
+static IOLock gLedLockObj;
+static uint64_t gNowNs;
+static uint32_t gLockAllocs, gLockCalls, gUnlockCalls;
+constexpr uint8_t TB710FU_HID_KEYBOARD_LED_CAPS = 0x02u;
+
+extern "C" {
+#include "Tb710fuPogoLed.h"
+#include "Tb710fuPogoLed.c"
+}
+
+static IOLock *IOLockAlloc() { ++gLockAllocs; return &gLedLockObj; }
+static void IOLockFree(IOLock *) {}
+static void (*beforeLock)();
+static void IOLockLock(IOLock *lock) {
+    assert(lock == &gLedLockObj);
+    if (beforeLock) {
+        auto hook = beforeLock;
+        beforeLock = nullptr;
+        hook();
+    }
+    ++gLockCalls;
+}
+static void IOLockUnlock(IOLock *lock) { assert(lock == &gLedLockObj); ++gUnlockCalls; }
+
+@HELPER@
+
+uint64_t now_ns(void) { return gNowNs; }
+
+int main() {
+    uint8_t want = 0u;
+    struct tb710fu_pogo_led_status snap;
+    tb710fu_pogo_led_init(&gPogoLed);
+    gNowNs = 2000000000ull;
+
+    // Initial state takes no lock.
+    assert(!pogo_led_wants_send(&want));
+    assert(gLockCalls == 0u && gLockAllocs == 0u);
+
+    // Link refresh arms send; once synced, polling skips the lock.
+    pogo_led_note_link_refresh();
+    assert(pogo_led_wants_send(&want) && want == 0u);
+    pogo_led_note_send(want, 1);
+    gLockCalls = gUnlockCalls = 0u;
+    for (unsigned i = 0; i < 60000; ++i)
+        assert(!pogo_led_wants_send(&want));
+    assert(gLockCalls == 0u && gUnlockCalls == 0u);
+
+    // Racing host change during UART send must not be lost.
+    pogo_led_note_link_refresh();
+    assert(pogo_led_wants_send(&want) && want == 0u);
+    pogo_led_note_host(TB710FU_HID_KEYBOARD_LED_CAPS);
+    pogo_led_note_send(want, 1);
+    assert(pogo_led_wants_send(&want) && want == 1u);
+    pogo_led_note_send(want, 1);
+    gLockCalls = gUnlockCalls = 0u;
+    assert(!pogo_led_wants_send(&want));
+    assert(gLockCalls == 0u && gUnlockCalls == 0u);
+
+    // Failure keeps the hint armed until a retry succeeds.
+    pogo_led_note_host(0u);
+    assert(pogo_led_wants_send(&want) && want == 0u);
+    pogo_led_note_send(want, 0);
+    gLockCalls = gUnlockCalls = 0u;
+    assert(pogo_led_wants_send(&want) && want == 0u);
+    assert(gLockCalls == 1u && gUnlockCalls == 1u);
+    pogo_led_note_send(want, 1);
+    gLockCalls = gUnlockCalls = 0u;
+    assert(!pogo_led_wants_send(&want));
+    assert(gLockCalls == 0u && gUnlockCalls == 0u);
+
+    // A local toggle can acquire the lock first even when the echo
+    // entered note_host earlier. Decide suppression with the lock held.
+    beforeLock = pogo_led_note_local_toggle;
+    pogo_led_note_host(0u);
+    assert(pogo_led_wants_send(&want) && want == 1u);
+    pogo_led_note_send(want, 1);
+    gLockCalls = gUnlockCalls = 0u;
+    assert(!pogo_led_wants_send(&want));
+    assert(gLockCalls == 0u && gUnlockCalls == 0u);
+
+    // Detach/relink reactivates send preserving desired state.
+    pogo_led_note_link_lost();
+    pogo_led_note_link_refresh();
+    assert(pogo_led_wants_send(&want) && want == 1u);
+    pogo_led_note_send(want, 1);
+    gLockCalls = gUnlockCalls = 0u;
+    assert(!pogo_led_wants_send(&want));
+    assert(gLockCalls == 0u && gUnlockCalls == 0u);
+
+    // Host update after local toggle window reactivates send.
+    gNowNs += TB710FU_POGO_LED_LOCAL_WINDOW_NS;
+    pogo_led_note_host(0u);
+    assert(pogo_led_wants_send(&want) && want == 0u);
+    pogo_led_note_send(want, 1);
+    tb710fu_pogo_led_snapshot(&gPogoLed, &snap);
+    assert(snap.desired_caps == 0u && snap.applied_caps == 0u);
+    assert(snap.link_epoch == 3u && snap.applied_epoch == 3u);
+    assert(snap.send_attempts == 8u && snap.send_successes == 7u && snap.send_failures == 1u);
+    assert(snap.link_losses == 1u && snap.resends == 2u && snap.system_updates == 4u);
+    assert(gLockAllocs == 1u);
+}
+"""
+
 HARNESS = r"""
 #include <cassert>
 #include <cstdint>
@@ -159,6 +270,20 @@ class PogoIdleTest(unittest.TestCase):
             cxxflags = shlex.split(os.environ.get("CXXFLAGS", ""))
             subprocess.run([*cxx, *cxxflags, "-std=c++17", "-UNDEBUG", "-Wall", "-Wextra",
                             "-Werror", str(source), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_pogo_led_fast_path(self):
+        src = PROBE.read_text(encoding="utf-8")
+        start = src.index("struct tb710fu_pogo_led_state gPogoLed;")
+        end = src.index("uint32_t gPogoPadEpoch;", start)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "pogo_led_fast_path.cpp"
+            source.write_text(LED_HARNESS.replace("@HELPER@", src[start:end]), encoding="utf-8")
+            exe = Path(tmp) / ("pogo_led_fast_path.exe" if os.name == "nt" else "pogo_led_fast_path")
+            cxx = shlex.split(os.environ.get("CXX", "c++"))
+            cxxflags = shlex.split(os.environ.get("CXXFLAGS", ""))
+            subprocess.run([*cxx, *cxxflags, "-std=c++17", "-UNDEBUG", "-Wall", "-Wextra",
+                            "-Werror", "-I", str(POGO_LED_DIR), str(source), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 
 if __name__ == "__main__":
