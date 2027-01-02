@@ -689,7 +689,8 @@ int main() {
         } else if (s.pos == 7) s.busyPct = 100;
     };
     run();
-    assert(s.ticks[6].wait == 6u && s.ticks[7].level == 5u);
+    assert(s.ticks[6].wait == 2u && s.ticks[7].wait == 4u && s.ticks[7].level == 6u &&
+           s.ticks[8].wait == 16u && s.ticks[8].level == 9u);
     for (int mode : {TbPower::Balanced, TbPower::Saver}) {
         init(8);
         s.mode = mode;
@@ -947,6 +948,118 @@ int main() {
         assert(s.ticks[15].wait == 24u && s.ticks[15].level == 1u);
         assert(s.ticks[16].wait == 6u && s.ticks[16].level == (h ? 5u : 1u));
     }
+}
+""")
+
+    def test_cold_probe_and_confirm(self):
+        replay(r"""
+enum Case { Probe, ShortMin, MinBound, MaxBound, OverMax, Tiny, Mid, Unlocked,
+            StillUnknown, Retired, Completed, ConfirmDone, Dark, NoBcl, Forced,
+            PolicyWake, PolicyProbe, EarlyVote, Saver, WarmWake, SoftHot,
+            HardHot, BadTemp, PairWake, Cold6ms, More, LateStart, LateTrain };
+Case scenario;
+unsigned t0, t1;
+void step() {
+    auto &t = s.ticks[s.pos - 1];
+    const unsigned wake = scenario == Cold6ms ? 2u : 6u;
+    if (s.pos == wake) {
+        assert(gDcvsIdleArmed);
+        t.blocked = scenario == WarmWake ? 48u : 12u;
+        if (scenario == WarmWake) s.temp = 810;
+        if (scenario == Dark) s.dark = true;
+        if (scenario == NoBcl) gDcvsBcl = 2;
+        if (scenario == Forced) gDcvsForceLevel = 3;
+        if (scenario == PolicyWake) s.mode = TbPower::Performance;
+        if (scenario == Unlocked || scenario == StillUnknown) s.unknown = true;
+        submit(scenario == Retired);
+        if (scenario == PairWake) submit(false);
+    } else if (s.pos == wake + 1u) {
+        t0 = s.temperatures;
+        if (scenario == Unlocked) s.unknown = false;
+        if (scenario == Completed) s.retired = s.submits;
+        if (scenario == PolicyProbe) s.mode = TbPower::Performance;
+        if (scenario == SoftHot) s.temp = 840;
+        if (scenario == HardHot) s.temp = 940;
+        if (scenario == BadTemp) s.badTemp = true;
+        if (scenario == ShortMin || scenario == MinBound || scenario == OverMax) {
+            t.blocked = 0;
+            s.now += scenario == ShortMin ? 1499999ull
+                   : (scenario == MinBound ? 1500000ull : 6000001ull);
+            s.counter += scenario == ShortMin ? 28799u
+                       : (scenario == MinBound ? 28800u : 115200u);
+        } else {
+            if (scenario == MaxBound) t.blocked = 6;
+            s.busyPct = scenario == Tiny ? 75u : (scenario == Mid ? 89u : 100u);
+            if (scenario == LateStart || scenario == LateTrain) s.busyPct = 0;
+            if (scenario == More || scenario == LateTrain) {
+                submit(false);
+                submit(false);
+            }
+        }
+    } else if (s.pos == wake + 2u) {
+        t1 = s.temperatures;
+        if (scenario == Probe) assert(gDcvsPeerThermal.ready(s.now, 0u));
+        s.busyPct = 100u;
+        if (scenario == ConfirmDone) s.retired = s.submits;
+    }
+}
+void check(Case c, unsigned w1, unsigned w2, unsigned l2, unsigned w3 = 0, unsigned l3 = 0) {
+    init(c == Cold6ms ? 5u : 9u);
+    scenario = c;
+    t0 = t1 = 0;
+    s.mode = c == Saver ? TbPower::Saver : TbPower::Balanced;
+    gLatencyPolicy = TbPower::A720Dispatch | TbPower::BrightIdleStreak |
+                     (c == EarlyVote ? TbPower::EarlyGpuVote : 0);
+    s.onBlock = step;
+    run();
+    const unsigned i = c == Cold6ms ? 2u : 6u;
+    assert(s.ticks[i].wait == w1 && s.ticks[i + 1u].wait == w2 && s.ticks[i + 1u].level == l2);
+    if (w3) assert(s.ticks[i + 2u].wait == w3 && s.ticks[i + 2u].level == l3);
+}
+int main() {
+    check(Probe, 2u, 4u, 6u, 16u, 9u);
+    assert(t1 == t0 + 1u);
+    check(ShortMin, 2u, 4u, 1u, 16u, 5u);
+    assert(t1 == t0);
+    check(MinBound, 2u, 4u, 6u, 16u, 9u);
+    assert(t1 == t0 + 1u);
+    check(MaxBound, 2u, 4u, 6u, 16u, 9u);
+    assert(t1 == t0 + 1u);
+    check(OverMax, 2u, 4u, 1u, 16u, 5u);
+    assert(t1 == t0);
+    check(Tiny, 2u, 4u, 1u, 16u, 5u);
+    assert(t1 == t0);
+    check(Mid, 2u, 4u, 1u, 16u, 5u);
+    assert(t1 == t0 + 1u);
+    check(Unlocked, 2u, 4u, 6u, 16u, 9u);
+    // Two busy samples permit the normal proportional step, not the extra vote.
+    check(StillUnknown, 2u, 4u, 1u, 16u, 4u);
+    check(Retired, 16u, 16u, 1u);
+    check(Completed, 2u, 14u, 1u);
+    check(ConfirmDone, 2u, 4u, 6u, 16u, 1u);
+    check(Dark, 250u, 32u, 1u);
+    check(NoBcl, 16u, 16u, 1u);
+    check(Forced, 16u, 16u, 3u);
+    check(PolicyWake, 6u, 16u, 5u);
+    check(PolicyProbe, 2u, 16u, 1u);
+    check(EarlyVote, 6u, 16u, 6u);
+    assert(s.ticks[6].level == 4u);
+    check(Saver, 16u, 16u, 1u);
+    assert(s.ticks[5].wait == 96u);
+    check(WarmWake, 6u, 16u, 5u);
+    check(SoftHot, 2u, 16u, 1u);
+    assert(t1 == t0 + 1u);
+    check(HardHot, 2u, 16u, 1u);
+    assert(t1 == t0 + 1u);
+    check(BadTemp, 2u, 16u, 1u);
+    assert(t1 == t0 + 1u);
+    check(PairWake, 6u, 16u, 6u);
+    assert(s.ticks[6].level == 4u);
+    check(Cold6ms, 6u, 16u, 5u);
+    // More work during startup must not postpone the follow-up by a full frame.
+    check(More, 2u, 4u, 6u, 16u, 9u);
+    check(LateStart, 2u, 4u, 1u, 16u, 5u);
+    check(LateTrain, 2u, 4u, 4u, 16u, 6u);
 }
 """)
 

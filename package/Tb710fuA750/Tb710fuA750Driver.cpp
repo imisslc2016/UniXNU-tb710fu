@@ -1934,6 +1934,9 @@ void dcvsWorker(void *, wait_result_t)
     uint64_t parkedNs = 0;
     bool hadLoad = false;
     int parkedMode = -1, cleanMode = -1;
+    int confirmMode = -1;
+    constexpr unsigned kFastSampleMs = 2u;
+    constexpr unsigned kConfirmMs = 6u - kFastSampleMs;
     int quietMode = -1;
     for (;;) {
         if (idleSleepMs == 1000u)
@@ -1944,6 +1947,9 @@ void dcvsWorker(void *, wait_result_t)
         const int measuredMode = burstMode;
         const int priorClean = cleanMode;
         cleanMode = -1;
+        const bool measuredFast = measuredMode >= 0 && idleSleepMs == kFastSampleMs;
+        const int confirming = confirmMode;
+        confirmMode = -1;
         const int previousQuietMode = quietMode;
         burstMode = -1;
         quietMode = -1;
@@ -2012,7 +2018,10 @@ void dcvsWorker(void *, wait_result_t)
         /* Sample all 8 TSENS registers every ~48 ms below soft taper approach, or
          * every tick once approaching thermal taper, cutting 120/144 Hz MMIO polling ~8x. */
         tempAgeNs += ns;
-        const bool burstWindow = measuredMode == mode && ns >= 5000000ull && ns <= 12000000ull;
+        const bool remainder = measuredMode == mode && idleSleepMs == kConfirmMs;
+        const bool burstWindow = measuredMode == mode &&
+            (measuredFast ? ns >= 1500000ull && ns <= 6000000ull
+                          : ns >= (remainder ? 3000000ull : 5000000ull) && ns <= 12000000ull);
         // Only an eligible extra rise needs an early thermal read. A short
         // completed job can use the normal TSENS cadence.
         const bool burstLoad = burstWindow && busyNs * 100u >= ns * 76u;
@@ -2094,10 +2103,14 @@ void dcvsWorker(void *, wait_result_t)
                                             highRateAgeNs <= timing.highRateNs);
         const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
         const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
-        // 4-sample (~24 ms, ~2-frame) EWMA prevents 6 ms single-tick aliasing from
-        // pinning GPU at 903 MHz during moderate 3D loads, while >=2 consecutive
-        // >=90% ticks (~12 ms) jump straight to 903 MHz ceiling for heavy scenes.
-        ewmaPct = ok ? ((ewmaPct * 3u + pct + 2u) / 4u) : 0u;
+        // Smooth ordinary demand, but keep two consecutive saturated
+        // intervals on the existing fast ramp.
+        // Weight short windows by their share of the ordinary 6 ms
+        // sample. A tiny burst should not inhibit CPU power collapse.
+        const bool split = measuredFast || confirming == mode || remainder;
+        const unsigned demandPct = split && ns < 6000000ull
+                                       ? static_cast<unsigned>(busy / 60000u) : pct;
+        ewmaPct = ok ? ((ewmaPct * 3u + demandPct + 2u) / 4u) : 0u;
         highTicks = (ok && pct >= 90u) ? (highTicks < 8u ? highTicks + 1u : 8u) : 0u;
         const unsigned effPct = (highTicks >= 2u) ? pct : ewmaPct;
 
@@ -2125,10 +2138,11 @@ void dcvsWorker(void *, wait_result_t)
         const bool eligible = unboosted && !litJobs && level > timing.idleFloor && lastFenceTime;
         const bool settled = eligible && !busyNs && priorClean == mode && effPct < 20u &&
                              fenceAgeNs >= TbPower::sparseQuietNs && tb710fu_cpu_frame_idle();
+        const bool completing = eligible && confirming == mode && ns <= 8000000ull;
         const bool normalArm = screenOn && !cooling && !overrideLevel && !touchBoost && !dispBoost &&
                                level <= timing.idleFloor && effPct < 3u &&
                                (fenceAgeNs >= timing.idlePollNs || (earlyArm && tb710fu_cpu_frame_idle()));
-        const bool arm = normalArm || settled ||
+        const bool arm = normalArm || settled || completing ||
                          (fromIdle && unboosted && level == timing.idleFloor && !litJobs && !busyNs);
         if (arm) __atomic_store_n(&gDcvsIdleArmed, 1u, __ATOMIC_RELEASE);
         uint32_t curSub = 0, curRet = 0;
@@ -2168,7 +2182,7 @@ void dcvsWorker(void *, wait_result_t)
         __atomic_store_n(&gDcvsEwmaBusy, ewmaPct, __ATOMIC_RELAXED);
         // Only genuine heavy 3D rendering suppresses secondary-core PSCI C4;
         // desktop, web, and video compositing stay below 30% GPU utilization.
-        const bool activeRender = (pct >= 35u) || (ewmaPct >= 30u);
+        const bool activeRender = (demandPct >= 35u) || (ewmaPct >= 30u);
         __atomic_store_n(&gDcvsActiveRender, activeRender ? 1u : 0u, __ATOMIC_RELAXED);
         const bool verifiedQuiet = watching && normalArm && quietSample &&
                                    gDcvsSample.submissions.snapshot() == litCursor;
@@ -2196,6 +2210,10 @@ void dcvsWorker(void *, wait_result_t)
             if (darkIdle || (drained && ok && level == 1u && pct < 3u && ewmaPct < 3u))
                 idleSleepMs = 1000u;
             else idleSleepMs = (level > 1u || activeRender) ? 32u : 250u;
+        } else if (accepted && previousQuietMode == mode && litJobs == 1u && unboosted &&
+                   !startupFloor && !recover && level == timing.idleFloor && temp < kSoftTemp - 30) {
+            // One early measurement, never a recurring 2 ms timer.
+            idleSleepMs = kFastSampleMs;
         } else if (burstMode >= 0 ||
                    (extended && (touchBoost || (mode == TbPower::Performance && dispBoost)) && !cooling))
             idleSleepMs = 6u;
@@ -2204,10 +2222,10 @@ void dcvsWorker(void *, wait_result_t)
             // Require two quiet intervals in one mode and a fresh TSENS
             // sample before backing off inside the 128 ms peer horizon.
             idleSleepMs = extended ? policy.idleGpuMs : 40u;
-            if (fromIdle && extended && mode != TbPower::Performance &&
+            if (fromIdle && extended &&
                 !busyNs && !litJobs && !resetFrames && temp < kSoftTemp - 30) {
                 quietMode = mode;
-                if (sampled && previousQuietMode == mode)
+                if (sampled && previousQuietMode == mode && mode != TbPower::Performance)
                     idleSleepMs = (mode == TbPower::Saver) ? 96u : 64u;
             }
         } else idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
@@ -2281,9 +2299,29 @@ void dcvsWorker(void *, wait_result_t)
             while (target < kMediumLevel && target < ceiling && kTbGpuMHz[target] < need)
                 ++target;
         }
+        if (measuredFast && measuredMode == mode && canMeasure && sameCursor &&
+            level == timing.idleFloor) {
+            // A sub-frame sample cannot establish sustained load. Require
+            // a fresh temperature and a live fence, then check again at
+            // the normal 6 ms mark before holding the extra vote.
+            if (burstLoad && known && !drained && pct >= 90u) {
+                target = kMediumLevel;
+                confirmMode = mode;
+                idleSleepMs = kConfirmMs;
+            } else {
+                if (unboosted && !litJobs) target = level;
+                // The engine may still be starting or the ring lock busy.
+                // Check the remainder once instead of waiting another frame.
+                if (!drained) {
+                    burstMode = mode;
+                    idleSleepMs = kConfirmMs;
+                }
+            }
+        }
+        if (completing && quietQueue && target > level) target = level;
         // A submit racing the downvote clears the watch. governor_wait
         // rechecks it after enqueue, including a same-tick submission.
-        if (settled && watching && sameCursor && uiFloor == timing.idleFloor &&
+        if ((settled || completing) && watching && sameCursor && uiFloor == timing.idleFloor &&
             target > timing.idleFloor && mode == tb710fu_power_mode() && !tb710fu_backlight_is_off() &&
             __atomic_load_n(&gDcvsForceLevel, __ATOMIC_RELAXED) == forced &&
             __atomic_load_n(&gDcvsIdleArmed, __ATOMIC_ACQUIRE) &&
@@ -2292,6 +2330,7 @@ void dcvsWorker(void *, wait_result_t)
             parkedMode = mode;
             parkedNs = timing.idleNs;
             target = timing.idleFloor;
+            if (completing) idleSleepMs = 16u;
         }
         if (recover > target) target = recover;
         // Apply the interaction floor even when the proportional ramp starts
