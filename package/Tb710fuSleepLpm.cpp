@@ -619,7 +619,7 @@ inline uint64_t qtimerTicks() {
     return t;
 }
 
-SocMode readSubsystem(uint16_t host, uint16_t item) {
+SocMode readSubsystem(uint16_t host, uint16_t item, bool *asleep = nullptr) {
     uint32_t w[8] = {}, check[8] = {};
     if (!tb710fu_adsp_smem_peek || tb710fu_adsp_smem_peek(host, item, w, 8u) != 8 ||
         tb710fu_adsp_smem_peek(host, item, check, 8u) != 8 || memcmp(w, check, sizeof w)) return {};
@@ -633,6 +633,7 @@ SocMode readSubsystem(uint16_t host, uint16_t item) {
     if (in > out && item == 631u) return {};
     const uint64_t open = in > out ? now - in : 0;
     if (acc > UINT64_MAX - open) return {};
+    if (asleep) *asleep = in > out;
     return {w[1], acc + open, true};
 }
 
@@ -715,33 +716,28 @@ void rscWriteNextWake(uint64_t ticks) {
     wr32(gRscVa, kRscCtlDataHi, (static_cast<uint32_t>(ticks >> 32) & 0xffffffu) | 0x80000000u);
 }
 
-// Read subsystem sleep stats from SMEM (wpss=13/605, adsp=2/606, soccp=19/607, apss=0xffff/631).
-uint32_t subsAwakeMask() {
-    if (!tb710fu_adsp_smem_peek) return 0u;
-    static constexpr struct { uint16_t host; uint16_t item; } kCheck[3] = {
-        {13u, 605u}, {2u, 606u}, {19u, 607u},
-    };
-    uint32_t awake = 0u;
-    for (uint32_t i = 0u; i < 3u; ++i) {
-        uint32_t w[8] = {};
-        if (tb710fu_adsp_smem_peek(kCheck[i].host, kCheck[i].item, w, 8u) <= 0) continue;
-        const uint64_t in = static_cast<uint64_t>(w[2]) | (static_cast<uint64_t>(w[3]) << 32);
-        const uint64_t out = static_cast<uint64_t>(w[4]) | (static_cast<uint64_t>(w[5]) << 32);
-        if (in <= out) awake |= (1u << i);
-    }
-    return awake;
+// Read subsystem sleep stats once for each diagnostic. Bits 0..2 are
+// awake WPSS, ADSP and SOCCP. Bits 8..10 mark missing or torn records.
+uint32_t subsystemStatus(uint16_t host, uint16_t item, unsigned bit) {
+    bool asleep = false;
+    if (!readSubsystem(host, item, &asleep).valid) return 1u << (bit + 8u);
+    return asleep ? 0u : 1u << bit;
 }
 
 bool waitAdspRest() {
     const uint64_t t0 = qtimerTicks();
-    uint32_t mask = 0u;
-    do {
-        mask = subsAwakeMask();
-        if ((mask & (1u << 1)) == 0u) break; // bit 1 = ADSP asleep
-    } while ((qtimerTicks() - t0) < 19200ull * 500ull);
-    gAdspAwakeMask = mask;
+    // Only ADSP gates this wait. Pace its SMEM reads and leave immediately
+    // on an unknown state or a pending PMIC interrupt.
+    uint32_t adsp = subsystemStatus(2u, 606u, 1u);
+    for (unsigned i = 0; i < 500 && adsp == 2u; ++i) {
+        if (qtimerTicks() - t0 >= 19200ull * 499ull ||
+            (armcpu_gic_spi_status(kWakeSpiPmic) & 1u)) break;
+        spinUs(1000u);
+        adsp = subsystemStatus(2u, 606u, 1u);
+    }
+    gAdspAwakeMask = subsystemStatus(13u, 605u, 0u) | adsp | subsystemStatus(19u, 607u, 2u);
     gAdspWaitMs = static_cast<uint32_t>((qtimerTicks() - t0) / 19200ull);
-    return (mask & (1u << 1)) == 0u;
+    return adsp == 0u && !(armcpu_gic_spi_status(kWakeSpiPmic) & 1u);
 }
 
 bool ensureUfsMapped() {
@@ -1251,6 +1247,8 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
     const int ufsMode = __atomic_load_n(&gSleepUfsMode, __ATOMIC_ACQUIRE);
     gLastOsiRc = 1; // not requested on WFI/C4
     gLastVotesRc = 0;
+    gAdspWaitMs = 0u;
+    gAdspAwakeMask = 0x700u; // unchecked this cycle
     gVotesActive = 0u;
     gPmicWakeReason = 0u;
     gUfsParkRc = 1;

@@ -44,6 +44,9 @@ Residency gResidency = {};
 constexpr uint32_t kMs = 19200u;
 struct Slot { uint32_t tag, cnt, hi, lo; int hiChurn, cntChurn; } slots[3];
 struct Sub { int rc; bool torn; uint32_t w[8]; } apssSub, adspSub;
+uint32_t smemReads, gAdspAwakeMask, gAdspWaitMs, pauses, sleepAfter, wakeAfter;
+constexpr uint32_t kWakeSpiPmic = 513;
+uint32_t armcpu_gic_spi_status(uint32_t id) { assert(id == kWakeSpiPmic); return pauses >= wakeAfter ? 3u : 2u; }
 int (*tb710fu_adsp_smem_peek)(uint16_t, uint16_t, uint32_t *, uint32_t) = nullptr;
 
 uint64_t qtimerTicks() { return nowTicks; }
@@ -59,6 +62,7 @@ uint32_t rd32(volatile uint8_t *, uint32_t off) {
     return 0u;
 }
 int mockSmemPeek(uint16_t host, uint16_t item, uint32_t *out, uint32_t count) {
+    assert(++smemReads < 2000);
     Sub *s = (host == 0xffffu && item == 631u) ? &apssSub : (host == 2u && item == 606u) ? &adspSub : nullptr;
     if (!s || s->rc != 8 || count < 8u) return s ? s->rc : -1;
     memcpy(out, s->w, 8u * sizeof(uint32_t));
@@ -70,9 +74,14 @@ Sub makeSub(uint32_t c, uint64_t in, uint64_t out, uint64_t acc, int rc = 8, boo
     auto hi = [](uint64_t v) { return static_cast<uint32_t>(v >> 32); };
     return {rc, torn, {0u, c, lo(in), hi(in), lo(out), hi(out), lo(acc), hi(acc)}};
 }
+void spinUs(uint32_t us) {
+    nowTicks += us * 96ull / 5;
+    if (++pauses == sleepAfter) adspSub = makeSub(4, nowTicks, 1, 80);
+}
 """
             + part("void readSocModes(SocMode out[3]) {", "volatile uint8_t *mapPageSlice(")
             + part("SocMode readSubsystem(", "inline void spinUs(")
+            + part("// Read subsystem sleep stats", "bool ensureUfsMapped()")
             + part("int formatResidency(", "int lpmStatsSysctl(")
             + r"""
 } // namespace
@@ -177,6 +186,25 @@ int main() {
     endResidency();
     assert(r.cycles == 3u && r.armed == 2u && r.valid == 2u && r.ticks == 150u * kMs && !r.lastTicks && !r.lastMask);
     assert(r.lastState == 0x00000004u && !r.samples[kDdr] && r.total[kAdsp] == 120u * kMs && !r.last[kAdsp] && !r.lastCount[kAdsp]);
+
+    // Only coherent, positive evidence of ADSP rest permits bus voting.
+    // Missing WPSS and SOCCP remain visible separately in the diagnostic.
+    wakeAfter = sleepAfter = UINT32_MAX;
+    tb710fu_adsp_smem_peek = nullptr;
+    assert(!waitAdspRest() && (gAdspAwakeMask & 0x200u) && !pauses);
+    tb710fu_adsp_smem_peek = mockSmemPeek;
+    adspSub = makeSub(3, 5, 1, 70, 4);
+    assert(!waitAdspRest() && (gAdspAwakeMask & 0x200u) && !pauses);
+    adspSub = makeSub(3, 5, 1, 70, 8, true);
+    assert(!waitAdspRest() && (gAdspAwakeMask & 0x200u) && !pauses);
+    adspSub = makeSub(3, 5, 10, 70); sleepAfter = 4;
+    assert(waitAdspRest() && gAdspAwakeMask == 0x500u && pauses == 4 && gAdspWaitMs == 4u);
+    assert(waitAdspRest() && gAdspWaitMs == 0u && pauses == 4);
+    adspSub = makeSub(3, 5, 10, 70); pauses = 0; sleepAfter = UINT32_MAX; wakeAfter = 2;
+    assert(!waitAdspRest() && (gAdspAwakeMask & 2u) && pauses == 2 && gAdspWaitMs == 2);
+    pauses = smemReads = 0; wakeAfter = UINT32_MAX;
+    assert(!waitAdspRest() && (gAdspAwakeMask & 2u) && gAdspWaitMs <= 500 && gAdspWaitMs >= 499);
+    assert(smemReads <= 1004); // two reads per ms and one check of each other subsystem
 }
 """
         )

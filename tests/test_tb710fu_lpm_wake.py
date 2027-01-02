@@ -96,6 +96,7 @@ bool ensureRpmhInited() { return (gRpmhReady = rpmhPresent); }
 bool ensureStatsMapped() { return true; }
 bool ensureUfsMapped() { return true; }
 uint32_t armedState;
+uint32_t gAdspWaitMs, gAdspAwakeMask;
 void beginResidency(uint32_t state) { armedState = state; }
 void endResidency() { armedState = 0; }
 void spinUs(uint32_t us) { osiPauseUs += us; }
