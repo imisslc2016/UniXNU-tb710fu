@@ -710,6 +710,14 @@ struct Tb710fuBtVscShim {
                opcode == 0x043du || opcode == 0x043eu;
     }
 
+    // The worker can skip an empty TTY pull only with no partial H4
+    // frame, queued data, internal command, credit wait or timeout to service.
+    bool transportIdle() const {
+        return !rxLen && !deferredRxLen && !rxFramer.pos && !droppingTail &&
+               !txHave && !txReady && !txStreamRemain &&
+               !le.pending.before && !le.pending.wire && !le.waitCredit && !le.ready;
+    }
+
     size_t rxSpace() const { return sizeof(rxBuf) - rxLen; }
 
     bool enqueueDeferredRx(const uint8_t *data, size_t len) {

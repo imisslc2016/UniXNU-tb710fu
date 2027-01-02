@@ -1223,7 +1223,7 @@ void btWorker(void *, wait_result_t)
     static TbBtGeniRx duringTx = {};
     uint32_t rxOffset = 0;
 
-    auto processUartRx = [&](bool deliverToTty) -> bool {
+    auto processUartRx = [&](bool deliverToTty, bool *emptyFifo = nullptr) -> bool {
         if (deliverToTty) {
             gVscShim.drainRx(deliverShimRx);
             if (gVscShim.rxSpace() < Tb710fuBtVscShim::rxReserve) return false;
@@ -1241,6 +1241,7 @@ void btWorker(void *, wait_result_t)
         } else {
             const int rrc = tb_bt_geni_read(&gGeni, buf, sizeof(buf), &rxLen);
             if (rrc != TB_BT_GENI_OK) native_tb710fu_bt_stats[1] = -rrc;
+            else if (emptyFifo) *emptyFifo = (rxLen == 0);
         }
         if (!rxLen) return false;
         for (uint32_t i = 0; i < rxLen; ++i) {
@@ -1301,7 +1302,8 @@ void btWorker(void *, wait_result_t)
         // invalidate the wait, including a close/reopen or a new TX command.
         const uint64_t ticket = __atomic_load_n(&gBtIdleEvent, __ATOMIC_ACQUIRE);
         bool busy = false;
-        const uint64_t session = qbt_transport_session();
+        bool txPending = false;
+        const uint64_t session = qbt_transport_session_state(&txPending);
         const bool active = session != 0;
         if (session != bridgeSession) {
             // Finish the old wire prefix without handing old bytes to a
@@ -1319,13 +1321,23 @@ void btWorker(void *, wait_result_t)
             btprintf("h4 bridge active=%u ibs_asleep=%u\n", (unsigned)active, (unsigned)ibsAsleep);
             bridgeSession = session;
         }
-        if (processUartRx(active)) busy = true;
+        // A quiet open TTY otherwise takes the TX lock again and issues
+        // two back-to-back GENI reads and barriers. Keep the first read
+        // unconditional. A writer or reopen will also invalidate btIdleWait.
+        const uint64_t check = active && idleTicks >= 400u && !txPending &&
+                               !reportedShortWrite && !duringTx.len && gVscShim.transportIdle()
+                                   ? nowNs() : 0;
+        bool emptyFifo = false;
+        if (processUartRx(active, &emptyFifo)) busy = true;
         if (active) {
             gVscShim.curTimeNs = nowNs();
+            // Retain both passes after preemption, even on an empty FIFO.
+            const bool quiet = check && emptyFifo && gVscShim.curTimeNs - check < 50000ull &&
+                               __atomic_load_n(&gBtIdleEvent, __ATOMIC_ACQUIRE) == ticket;
             gVscShim.drainRx(deliverShimRx);
             if (gVscShim.le.path == Tb710fuBtExtended::Unselected)
                 gVscShim.le.requested = __atomic_load_n(&qbt_le_compat,__ATOMIC_RELAXED) == 1;
-            for (unsigned frames = 0; frames < 8u && !duringTx.len; ++frames) {
+            for (unsigned frames = 0; !quiet && frames < 8u && !duringTx.len; ++frames) {
                 const int action = gVscShim.pullFrame(takeShimTx,
                     __atomic_load_n(&qbt_sco_block, __ATOMIC_RELAXED) == 1);
                 if (action == 2) {
@@ -1367,7 +1379,7 @@ void btWorker(void *, wait_result_t)
                 }
                 break;
             }
-            if (processUartRx(true)) busy = true;
+            if (!quiet && processUartRx(true)) busy = true;
             if (gVscShim.flushDeferredRx()) busy = true;
             if (gVscShim.tickPhyTimeouts(nowNs())) busy = true;
             gVscShim.drainRx(deliverShimRx);

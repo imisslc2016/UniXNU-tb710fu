@@ -156,11 +156,16 @@ uint32_t qbt_transport_tx_take(uint8_t *data,uint32_t max)
 {
     return qbt_transport_tx_take_session(0,data,max);
 }
-uint64_t qbt_transport_session(void)
+uint64_t qbt_transport_session_state(bool *tx_pending)
 {
     lck_mtx_lock(&bt_tty_lock);
     uint64_t session=bt_tty.open && !bt_tty.closing && !bt_tty.boot ? bt_tty.session : 0;
+    if(tx_pending) *tx_pending=bt_tty.tx_len!=0;
     lck_mtx_unlock(&bt_tty_lock);return session;
+}
+uint64_t qbt_transport_session(void)
+{
+    return qbt_transport_session_state(NULL);
 }
 bool qbt_transport_active(void)
 {

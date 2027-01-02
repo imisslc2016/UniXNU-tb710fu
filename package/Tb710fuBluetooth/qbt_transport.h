@@ -34,6 +34,8 @@ uint32_t qbt_transport_tx_take(uint8_t *, uint32_t);
 bool qbt_transport_active(void);
 /* Zero while closed or powered down. Changes even on a fast close/reopen. */
 uint64_t qbt_transport_session(void);
+/* Sample session and TX occupancy under the same TTY lock. */
+uint64_t qbt_transport_session_state(bool *tx_pending);
 uint32_t qbt_transport_receive_session(uint64_t, const uint8_t *, uint32_t);
 uint32_t qbt_transport_tx_take_session(uint64_t, uint8_t *, uint32_t);
 #ifdef __cplusplus
