@@ -1284,6 +1284,8 @@ int suspendStandbyPoll() {
     if (__atomic_load_n(&gSleepConfigBusy, __ATOMIC_ACQUIRE)) return -1;
     if (!state || pmicRoute() != PmicArmed || gPmicKey.rc || !gPmicKey.chn ||
         armcpu_sleep_force_wake_spi(0, 0u) != kWakeSpiPmic) return -1;
+    // A key already in flight needs neither deep entry nor a new RTC alarm.
+    if (rd32(gPmicKey.chn, kSpmiIrqStatus) & gPmicKey.bit) return -1;
     const uint32_t seconds = armcpu_sleep_wake_after(0, 0u);
     if (seconds) {
         gAlarmRc = spmiAlarmSet(seconds);
@@ -1348,13 +1350,18 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
     gPmicWakeReason = 0u;
     gUfsParkRc = 1;
     gUfsUnparkRc = 1;
-    if (pmicRoute() == PmicArmed && gPmicKey.chn) {
-        wr32(gPmicKey.chn, kSpmiIrqClear, 0xffu);
-        (void)spmiWrite8(gPmicKey.chn, 0x14u, gPmicKey.bit);
-    }
     beginResidency(state);
+    // A new rising edge can arrive after normal IRQ delivery stops. Never
+    // clear it on entry, even if the status read still returned zero.
+    const auto wakeLatched = [] {
+        if (pmicRoute() != PmicArmed || selectedWakeIrq() != 1) return false;
+        if (gPmicKey.chn && (rd32(gPmicKey.chn, kSpmiIrqStatus) & gPmicKey.bit)) return true;
+        return gAlarmRc == 0 && gPmicAlarm.chn && (rd32(gPmicAlarm.chn, kSpmiIrqStatus) & gPmicAlarm.bit);
+    };
+    if (wakeLatched()) return;
     if (ufsMode >= 1) {
         gUfsParkRc = ufsPark(ufsMode);
+        if (wakeLatched()) return;
     }
     bool osiOk = false;
     if (cluster) {
@@ -1374,7 +1381,7 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
         gLastOsiRc = rc;
         osiOk = (rc == 0);
     }
-    if (state == kSleepStates[3] && gRpmhReady) {
+    if (state == kSleepStates[3] && gRpmhReady && !wakeLatched()) {
         // Always inform AOP/RPMh that APPS has no immediate scheduled wakeup (~0ULL).
         rscWriteNextWake(~0ULL);
         if (rpmhMode >= 1 && osiOk) {
@@ -1425,7 +1432,8 @@ extern "C" int tb710fu_lpm_pmic_should_wake(void) {
             (void)spmiWrite8(gPmicAlarm.chn, 0x14u, static_cast<uint8_t>(other));
         }
         if (st & gPmicAlarm.bit) {
-            (void)spmiAlarmOff();
+            // Keep restore as a retry only if this masked disarm fails.
+            if (spmiAlarmOff() == 0) gAlarmRc = 1;
             gPmicWakeReason = 2u;
             return 2;
         }

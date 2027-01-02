@@ -27,6 +27,7 @@ PmicSrc gPmicKey{0x013u, 0x80u, 1, 0u, nullptr, keyBuf, 0},
         gPmicAlarm{0x062u, 0x02u, 3, 0u, nullptr, almBuf, 0};
 volatile uint8_t *gIntrVa = intrBuf, *gChnAll = allBuf;
 uint32_t gSpmiApids = 16u, keySt = 0u, almSt = 0u, intrWord = 0u;
+volatile int32_t gAlarmRc = 1;
 volatile uint32_t gPmicForeign = 0u, gPmicForeignLast = 0u, gPmicWakeReason = 0u;
 struct WriteOp { volatile uint8_t *base; uint32_t reg, val; bool mmio; };
 std::vector<WriteOp> writes;

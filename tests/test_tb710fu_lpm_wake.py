@@ -60,7 +60,8 @@ bool (*tb710fu_a750_sleep_ready)();
 bool (*tb710fu_gop_sleep_ready)();
 int bootDepth, psciRet, alarmSetRet, (*tickSuspendHook)(void);
 uint32_t alarmSetCalls, alarmOffCalls, lastAlarmSeconds, wakeAfterSeconds, wakeAfterSetCalls;
-bool stormOnSet;
+bool stormOnSet, injectKeyOnRead, injectKeyOnPark;
+unsigned keyClears, ufsParkCalls, ufsUnparkCalls, alarmOffFailures;
 uint32_t psciSetCalls, lastPsciSet, osiCalls, lastOsiMode;
 uint32_t osiDenyMode, osiFailures, osiPauseUs, pendingAt;
 int32_t osiError;
@@ -93,12 +94,24 @@ uint32_t armcpu_gic_spi_status(uint32_t id) {
 }
 uint64_t qtimerTicks() { return osiPauseUs * 96ull / 5ull; }
 uint32_t rd32(volatile uint8_t *base, uint32_t off) {
-    return off == kSpmiIrqStatus ? (base == &keyChn ? keyIrqStatus : alarmIrqStatus) : 0u;
+    if (off != kSpmiIrqStatus) return 0;
+    if (base != &keyChn) return alarmIrqStatus;
+    const uint32_t val = keyIrqStatus;
+    if (injectKeyOnRead) {
+        injectKeyOnRead = false;
+        keyIrqStatus |= 0x80u;
+    }
+    return val;
 }
-void wr32(volatile uint8_t *, uint32_t, uint32_t) {}
-int spmiWrite8(volatile uint8_t *, uint8_t, uint8_t) { return 0; }
+void wr32(volatile uint8_t *base, uint32_t off, uint32_t mask) {
+    if (base == &keyChn && off == kSpmiIrqClear) { ++keyClears; keyIrqStatus &= ~mask; }
+}
+int spmiWrite8(volatile uint8_t *base, uint8_t reg, uint8_t mask) {
+    if (base == &keyChn && reg == 0x14u) { ++keyClears; keyIrqStatus &= ~mask; }
+    return 0;
+}
 int spmiAlarmSet(uint32_t seconds) { ++alarmSetCalls; lastAlarmSeconds = seconds; return alarmSetRet; }
-int spmiAlarmOff() { ++alarmOffCalls; return 0; }
+int spmiAlarmOff() { return ++alarmOffCalls <= alarmOffFailures ? -4 : 0; }
 void dropForeign() {}
 bool ensurePmicIrqInited() {
     if (gPmicInited) return (pmicRoute() == PmicArmed);
@@ -118,8 +131,13 @@ void endResidency() { armedState = 0; }
 void spinUs(uint32_t us) { osiPauseUs += us; }
 void rscWriteNextWake(uint64_t) { ++rscWakeWrites; }
 bool waitAdspRest() { ++audioChecks; return audioAtRest; }
-int ufsPark(int) { return storageRc; }
-int ufsUnpark() { return 0; }
+int ufsPark(int) {
+    ++ufsParkCalls;
+    if (injectKeyOnPark) keyIrqStatus |= 0x80;
+    gUfsState.parked = !storageRc;
+    return storageRc;
+}
+int ufsUnpark() { ++ufsUnparkCalls; gUfsState.parked = false; return 0; }
 SleepVoteTable snapshotWakeVotes(const SleepVoteTable &t) { return t; }
 int tcsSetsWrite(const SleepVoteTable &) { ++votesWrites; return 3; }
 void tcsSetsOff() { ++votesClears; }
@@ -133,6 +151,8 @@ void tcsSetsOff() { ++votesClears; }
             + r"""
 int main() {
     auto reset = [&](bool hasPmic, int depth = 3) {
+        injectKeyOnRead = injectKeyOnPark = false;
+        keyClears = ufsParkCalls = ufsUnparkCalls = alarmOffFailures = 0;
         pmicMapFails = rpmhCalls = 0;
         pmicPresent = hasPmic; rpmhPresent = true; lastMaskedState = false;
         gpuAtRest = displayAtRest = audioAtRest = true; audioChecks = 0; storageRc = 0;
@@ -225,6 +245,42 @@ int main() {
     reset(true); tb710fu_lpm_init_boot(); stormOnSet = true;
     assert(writeSysctl(sleepDepthSysctl, 2) == ENODEV);
     assertWfi(); assert(!gSleepForceWakeSpi && !selectedWakeIrq());
+
+    // A fresh PON edge must survive the transition to masked IRQs. It can
+    // race the status read itself, or arrive while UFS enters Hibern8.
+    for (int edge = 0; edge <= 5; ++edge) {
+        reset(true); tb710fu_lpm_init_boot();
+        gSleepUfsMode = 2;
+        wakeAfterSeconds = 15;
+        tb710fu_lpm_before_sleep();
+        if (edge == 0) keyIrqStatus = 0x80;
+        assert(tickSuspendHook() == (edge == 0 ? -1 : 0));
+        if (edge == 1) keyIrqStatus = 0x80;
+        if (edge == 2) injectKeyOnRead = true;
+        if (edge == 3) injectKeyOnPark = true;
+        if (edge >= 4) alarmIrqStatus = 0x02;
+        // A failed alarm disarm is retried once during restore.
+        if (edge == 5) alarmOffFailures = 1;
+        tb710fu_lpm_enter_masked();
+        assert(!keyClears && !injectKeyOnRead && !osiCalls && !votesWrites && !rscWakeWrites);
+        assert(ufsParkCalls == (edge == 2 || edge == 3 ? 1u : 0u));
+        assert(tb710fu_lpm_pmic_should_wake() == (edge >= 4 ? 2 : 1));
+        assert(!keyIrqStatus && keyClears == (edge >= 4 ? 0u : 2u));
+        tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+        assert(!armedState && ufsUnparkCalls == ufsParkCalls && !wakeAfterSeconds);
+        assert(alarmSetCalls == (edge == 0 ? 0u : 1u));
+        assert(alarmOffCalls == alarmSetCalls + alarmOffFailures);
+    }
+    // Neither an already-serviced press nor another bit on the PON APID
+    // should suppress the normal E3 sequence.
+    reset(true); tb710fu_lpm_init_boot();
+    keyIrqStatus = 0x80; onPmicIrq(nullptr);
+    assert(!keyIrqStatus && gPmicKeyHits == 1u);
+    keyIrqStatus = 0x40;
+    tb710fu_lpm_before_sleep(); assert(tickSuspendHook() == 0);
+    tb710fu_lpm_enter_masked();
+    assert(gVotesActive && votesWrites == 1 && !tb710fu_lpm_pmic_should_wake() && !keyIrqStatus);
+    tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
 
     // A cancelled PM notification never reaches tick suspension.
     reset(true); tb710fu_lpm_init_boot();
