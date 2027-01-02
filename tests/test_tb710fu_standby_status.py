@@ -188,6 +188,92 @@ int main() {
 """
         self.compile_and_run(source)
 
+    def test_panel_loan_respects_sleep_and_pending_wake(self):
+        source = r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include "../GopPanelPower.h"
+using IOLock = int;
+IOLock lockWord;
+bool held, stopOk, startOk;
+unsigned stops, starts, offCalls, onCalls, pauses, onAck;
+uint32_t gSleepScanoutStoppedMask, ctlRegs[4];
+Tb710fuPanelPower gPanelPower{};
+enum { kCtlFlushStatus = 0 };
+constexpr unsigned kIntfBlockBase[2] = {1, 2};
+IOLock *tb710fuPanelLock() { return &lockWord; }
+bool IOLockTryLock(IOLock *) { assert(!held); held = true; return true; }
+void IOLockLock(IOLock *) { assert(!held); held = true; }
+void IOLockUnlock(IOLock *) { assert(held); held = false; }
+void IODelay(unsigned) { assert(held); }
+void IOSleep(unsigned ms) { assert(ms == 2 && held); ++pauses; }
+volatile uint32_t *scanoutCtl() { return ctlRegs; }
+uint32_t scanoutWord(volatile uint32_t *ctl, unsigned off) { return ctl[off]; }
+unsigned dsiSendShortDcsPair(uint8_t cmd) {
+    assert(held);
+    if (cmd == 0x28u) { ++offCalls; return 1; }
+    assert(cmd == 0x29u);
+    ++onCalls;
+    return onAck;
+}
+bool sleepToggleScanout(bool stop) {
+    assert(held);
+    if (stop) {
+        ++stops;
+        if (!stopOk) return false;
+        gSleepScanoutStoppedMask = 3;
+        return true;
+    }
+    ++starts;
+    if (startOk) gSleepScanoutStoppedMask = 0;
+    return startOk;
+}
+"""
+        source += part("../GopDisplaySupport.cpp", "static unsigned dsiSendShortDcsRetry(",
+                       "// An acknowledged DCS command")
+        source += part("../GopDisplaySupport.cpp", "static volatile uint32_t gPanelSwitchInFlight;",
+                       'extern "C" void tb710fu_gop_sleep_suspend(')
+        source += r"""
+int main() {
+    ctlRegs[1] = ctlRegs[2] = 1;
+    onAck = 1;
+    stopOk = startOk = true;
+    // Blocked while sleeping or pending wake retry.
+    gPanelPower = {true, false};
+    assert(!tb710fu_gop_lend_panel(true) && !gLentToDp && !gPanelSwitchInFlight && !held);
+    gPanelPower = {false, true};
+    assert(!tb710fu_gop_lend_panel(true) && !gLentToDp && !gPanelSwitchInFlight && !held);
+    assert(!offCalls && !onCalls && !stops && !starts);
+    // Successful loan and return.
+    gPanelPower = {};
+    assert(tb710fu_gop_lend_panel(true) && gLentToDp && gPanelSwitchInFlight && !held);
+    assert(!tb710fu_panel_flip_enter());
+    assert(!tb710fu_gop_lend_panel(true) && gLentToDp);
+    assert(tb710fu_gop_lend_panel(false) && !gLentToDp && !gPanelSwitchInFlight && !gPanelPower.pendingOn);
+    assert(tb710fu_panel_flip_enter());
+    tb710fu_panel_flip_leave();
+    // Failed acquire rollback that blocks further loans pending wake retry.
+    stopOk = false;
+    onAck = 5;
+    assert(!tb710fu_gop_lend_panel(true) && !gLentToDp && !gPanelSwitchInFlight && !held);
+    assert(gPanelPower.needsWakeRetry() && pauses == 2);
+    const auto prevOff = offCalls, prevOn = onCalls;
+    assert(!tb710fu_gop_lend_panel(true) && offCalls == prevOff && onCalls == prevOn);
+    // Failed return that blocks further loans pending wake retry.
+    gPanelPower = {};
+    assert(!gSleepScanoutStoppedMask);
+    stopOk = true;
+    startOk = false;
+    onAck = 1;
+    assert(tb710fu_gop_lend_panel(true) && gLentToDp && gPanelSwitchInFlight);
+    assert(!tb710fu_gop_lend_panel(false) && !gLentToDp && !gPanelSwitchInFlight && !held);
+    assert(gPanelPower.needsWakeRetry() && gSleepScanoutStoppedMask == 3);
+    assert(!tb710fu_gop_lend_panel(true) && !gLentToDp && !gPanelSwitchInFlight);
+}
+"""
+        self.compile_and_run(source)
+
     def test_power_notices_with_and_without_a_board_restore(self):
         source = r"""
 #include <cassert>

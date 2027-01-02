@@ -2648,7 +2648,7 @@ extern "C" bool tb710fu_gop_lend_panel(bool acquire)
         if (!IOLockTryLock(lock)) return false;
     } else IOLockLock(lock);
     bool ok = false;
-    if (acquire && !gLentToDp && gPanelPower.canSwitch() && !gSleepPanelOff) {
+    if (acquire && !gLentToDp && gPanelPower.canSwitch()) {
         volatile uint32_t *ctl = scanoutCtl();
         __atomic_store_n(&gPanelSwitchInFlight, 1u, __ATOMIC_SEQ_CST);
         for (unsigned i = 0; ctl && i < 2000; ++i) {
@@ -2664,10 +2664,7 @@ extern "C" bool tb710fu_gop_lend_panel(bool acquire)
             } else {
                 const bool restarted = sleepToggleScanout(false);
                 const unsigned rc = dsiSendShortDcsRetry(0x29u);
-                if (!restarted || rc != 1u) {
-                    gPanelPower.pendingOn = true;
-                    __atomic_store_n(&gSleepPanelOff, 1u, __ATOMIC_RELEASE);
-                }
+                gPanelPower.pendingOn = !restarted || rc != 1u;
             }
             break;
         }
@@ -2677,7 +2674,6 @@ extern "C" bool tb710fu_gop_lend_panel(bool acquire)
         const unsigned rc = dsiSendShortDcsRetry(0x29u);
         ok = running && rc == 1u;
         gPanelPower.pendingOn = !ok;
-        if (!ok) __atomic_store_n(&gSleepPanelOff, 1u, __ATOMIC_RELEASE);
         gLentToDp = false;
         __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_SEQ_CST);
         printf("TB710FU DP: panel return scan=%u on=%u\n", running, rc);
