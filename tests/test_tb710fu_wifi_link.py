@@ -23,14 +23,17 @@ enum { THREAD_UNINT, THREAD_WAITING, THREAD_AWAKENED, THREAD_CONTINUE_NULL,
        kMillisecondScale };
 uint64_t gWifiIdleEvent;
 unsigned blocked, cleared, resumes, phase, parks;
-bool wakeDuringRegistration, scanning, failWait;
+bool wakeDuringRegistration, scanning, failWait, allowKeep80;
+unsigned lastWait;
 uint32_t gWifiBurstWaits, gWifiQuietWaits, gWifiDarkWaits;
 int nw_wifi_scan_pending() { return scanning; }
 void wifiIdleWake();
 void thread_wakeup(event_t e);
 int current_thread() { return 1; }
 int assert_wait_timeout(event_t e, int, unsigned ms, int) {
-  assert(e == &gWifiIdleEvent && (ms == 2 || ms == 5 || ms == 8 || ms == 40 || ms == 100));
+  assert(e == &gWifiIdleEvent && (ms == 2 || ms == 5 || ms == 8 || ms == 40 ||
+                                  ms == 100 || (allowKeep80 && ms == 80)));
+  lastWait = ms;
   if (wakeDuringRegistration) wifiIdleWake();
   return failWait ? THREAD_AWAKENED : THREAD_WAITING;
 }
@@ -385,6 +388,83 @@ int main() {
 }
 """,
         ])
+
+    def test_standby_park_across_unseen_wake_and_keep_assoc(self):
+        board = (ROOT / "package/Tb710fuWifi/Tb710fuWifiDriver.cpp").read_text()
+        helpers = board[board.index("void wifiIdleWake(void)\n{"):
+                        board.index("void wifiScanBackoffReset(void)\n{")]
+        parking = board[board.index("static uint32_t gSleepGeneration;"):
+                        board.index("int stageAth12k(")]
+        start = board.index("\n", board.index("uint64_t nextReport =")) + 1
+        worker = board[start:board.index("const int busy = nw_wifi_step();")]
+        self.run_cpp([IDLE_HARNESS, helpers, parking, r"""
+static volatile int gWifiSleepMode;
+static bool radioOff;
+static unsigned powerOffs, powerOns, steps, scenario;
+void sheng_wifi_system_power(bool awake) {
+  assert(awake ? radioOff : !radioOff);
+  radioOff = !awake;
+  if (awake) ++powerOns; else ++powerOffs;
+}
+int nw_wifi_step() { assert(!radioOff); ++steps; return 0; }
+void notice(unsigned m) {
+  assert(wifiSleepNotice(nullptr, nullptr, m, nullptr, nullptr, 0) == kIOReturnSuccess);
+}
+void thread_wakeup(event_t e) {
+  if (e == &gSleepGeneration) ++resumes; else assert(e == &gWifiIdleEvent);
+}
+int assert_wait(event_t e, int how) {
+  assert(e == &gSleepGeneration && how == THREAD_UNINT);
+  ++parks;
+  if (scenario == 2) { assert(gSleepAck == 1 && radioOff); notice(kIOMessageSystemWillNotSleep); }
+  return THREAD_WAITING;
+}
+void thread_block(int) {
+  ++blocked;
+  assert(scenario != 2);
+  if (scenario == 3) {
+    assert(blocked == 1 && gSleepAck == 1 && !radioOff && lastWait == 80 && steps == 1);
+    notice(kIOMessageSystemHasPoweredOn);
+    return;
+  }
+  if (blocked == 1) {
+    assert(gSleepAck == 1 && radioOff);
+    notice(kIOMessageSystemWillPowerOn);
+    if (scenario == 1) gWifiSleepMode = 1;
+    // Next sleep published by PM while the worker is still blocked.
+    gSleepGeneration = 3;
+  } else {
+    assert(blocked == 2 && gSleepAck == 3 && radioOff);
+    notice(kIOMessageSystemHasPoweredOn);
+  }
+}
+void runWorker() {
+  WifiTraffic traffic = {};
+""", worker, r"""
+    (void)ticket;
+    break; // Reached the normal awake worker path.
+  }
+}
+int main() {
+  for (scenario = 0; scenario <= 3; ++scenario) {
+    blocked = cleared = resumes = parks = powerOffs = powerOns = steps = lastWait = 0;
+    radioOff = false; allowKeep80 = scenario == 3;
+    gWifiSleepMode = scenario == 3 ? 1 : 0;
+    gSleepGeneration = 1; gSleepAck = 0;
+    runWorker();
+    assert(!radioOff);
+    if (scenario <= 1)
+      assert(powerOffs == 1 && powerOns == 1 && !steps && parks == 2 && blocked == 2 &&
+             resumes == 2 && gSleepGeneration == 4 && gSleepAck == 3);
+    else if (scenario == 2)
+      assert(powerOffs == 1 && powerOns == 1 && !steps && parks == 1 && !blocked &&
+             cleared == 1 && resumes == 1 && gSleepGeneration == 2 && gSleepAck == 1);
+    else
+      assert(!powerOffs && !powerOns && steps == 1 && lastWait == 80 && !parks &&
+             blocked == 1 && resumes == 1 && gSleepGeneration == 2 && gSleepAck == 1);
+  }
+}
+"""])
 
     def run_cpp(self, parts, *, as_c=False):
         with tempfile.TemporaryDirectory() as tmp:

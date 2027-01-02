@@ -1888,14 +1888,21 @@ int stageAth12k(uint32_t mode)
     WifiTraffic traffic = {};
     uint8_t radioMac[6] = {};
     uint64_t nextReport = pNow() + 15000ull;
+    // Stay physically parked across unseen wake+sleep transitions until an
+    // even generation is observed, even if gWifiSleepMode flips to keep-assoc.
+    bool radioParked = false;
     for (;;) {
         const uint64_t ticket = wifiIdleTicket();
         const uint32_t request = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
         if (request & 1u) {
             traffic = {};
-            const bool keepAssoc = __atomic_load_n(&gWifiSleepMode, __ATOMIC_ACQUIRE) != 0;
+            const bool keepAssoc = !radioParked &&
+                __atomic_load_n(&gWifiSleepMode, __ATOMIC_ACQUIRE) != 0;
             if (!keepAssoc) {
-                sheng_wifi_system_power(false);
+                if (!radioParked) {
+                    sheng_wifi_system_power(false);
+                    radioParked = true;
+                }
                 printf("TB710FU Wifi: standby radio parked generation=%u\n", request);
                 __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
                 wifiParkUntilResume(request);
@@ -1909,10 +1916,12 @@ int stageAth12k(uint32_t mode)
                     wifiIdleWait(80u, parkedTicket, false, true);
                 }
             }
-            if (!keepAssoc && !(__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) & 1u)) {
-                sheng_wifi_system_power(true);
-                printf("TB710FU Wifi: standby worker resumed generation=%u\n", request);
-            }
+            continue;
+        }
+        if (radioParked) {
+            sheng_wifi_system_power(true);
+            radioParked = false;
+            printf("TB710FU Wifi: standby worker resumed generation=%u\n", request);
             continue;
         }
         const int busy = nw_wifi_step();
