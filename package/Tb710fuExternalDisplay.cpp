@@ -60,7 +60,7 @@ uint32_t native_legacy_surface_format(OSObject *surface);
 uint32_t native_legacy_surface_planes(OSObject *surface);
 OSObject *native_legacy_default_surface_create(OSObject *root, uint32_t width, uint32_t height);
 
-void native_legacy_vsync_notify(void *display, uint64_t timestamp, uint64_t continuousTime, uint64_t interval);
+void tb710fu_external_vsync_notify(void *display, uint64_t timestamp, uint64_t continuousTime, uint64_t interval);
 bool native_legacy_set_refresh_properties(void *display);
 void native_legacy_swap_info_dispatch(void *display, void *blob);
 void native_legacy_hotplug_notify(void *display, uint64_t state);
@@ -1030,7 +1030,7 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
         }
         lastVsyncSent = absTime;
         __atomic_fetch_add(&gExtStats[10], 1u, __ATOMIC_RELAXED);
-        native_legacy_vsync_notify(this, absTime, contTime, vsyncInterval);
+        tb710fu_external_vsync_notify(this, absTime, contTime, vsyncInterval);
         if (swapInFlight) checkLatchOnGate(absTime);
         else if (pendingSwapRequest()) kickOnceLocked();
     }

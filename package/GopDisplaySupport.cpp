@@ -3475,7 +3475,8 @@ extern "C" void tb710fu_gop_display_report(void)
            "relbuf=%llu guards=%llu vsync_obs=%u:%llu/%llu/%llu/%llu/%llu/%llu\n",
            (unsigned long long)gClientEntries, (unsigned long long)gFrames,
            (unsigned long long)gTransfers, (unsigned long long)gRetirements,
-           (unsigned long long)gVsyncSends, (unsigned long long)gVsyncDelivered,
+           (unsigned long long)__atomic_load_n(&gVsyncSends, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&gVsyncDelivered, __ATOMIC_RELAXED),
            (unsigned long long)gRejectedSurfaces, (unsigned long long)gHotplugSends,
            (unsigned long long)gSwapInfoSends, (unsigned long long)gSwapInfoDelivered,
            (unsigned long long)gRelbufDelivered,
@@ -3631,68 +3632,81 @@ extern "C" void native_legacy_gpu_fallback_observed(int status)
     (void)status;
 }
 
-extern "C" void native_legacy_vsync_notify(void *display, uint64_t timestamp, uint64_t continuousTime,
-                                           uint64_t interval)
+static void dispatchLegacyVsync(void *display, uint64_t timestamp, uint64_t continuousTime,
+                                uint64_t interval, bool applyPromotion)
 {
     /* The family's own display-refresh sender. The render server paces its
      * display timer by these messages; pl46's no-op left it without a vblank. */
-    gVsyncSends = gVsyncSends + 1;
+    __atomic_fetch_add(&gVsyncSends, uint64_t{1}, __ATOMIC_RELAXED);
     typedef void (*Fn)(void *, uint64_t, uint64_t, uint64_t);
     Fn send = legacyFamilyFunction<Fn>(kLegacySwapNotifyDispatchFixture);
+    const bool first = !__atomic_load_n(&gVsyncLogged, __ATOMIC_RELAXED) &&
+                       !__atomic_exchange_n(&gVsyncLogged, true, __ATOMIC_RELAXED);
     if (!display || !send) {
-        if (!gVsyncLogged) {
-            gVsyncLogged = true;
+        if (first) {
             printf("TB710FU GopDisplay: vsync sender unavailable (display=%p slide=%llx), clients get no vblank\n",
                    (void *)display, (unsigned long long)gIoavSlide);
         }
         return;
     }
-    if (!gVsyncLogged) {
-        gVsyncLogged = true;
+    if (first) {
         printf("TB710FU GopDisplay: vsync sender live (fixture %llx + slide %llx)\n",
                (unsigned long long)kLegacySwapNotifyDispatchFixture, (unsigned long long)gIoavSlide);
     }
-    unsigned div = 1u;
-    const int promo = __atomic_load_n(&gPromotionMode, __ATOMIC_RELAXED);
-    if (promo > 0 && !tb710fu_backlight_is_off()) {
-        const uint64_t now = mach_absolute_time();
-        const uint32_t flips = native_legacy_swapstat[9] + static_cast<uint32_t>(gFrames);
-        if (flips != gPromoLastFlips) {
-            gPromoLastFlips = flips;
-            gPromoLastFlipMach = now;
-        }
-        uint64_t touchIdleNs = 10000000000ull;
-        const uint64_t lastTouch = tb710fu_touch_last_mach();
-        if (lastTouch && now >= lastTouch) {
-            absolutetime_to_nanoseconds(now - lastTouch, &touchIdleNs);
-        }
-        const uint64_t holdNs = (promo == 1) ? 1500000000ull : ((promo == 2) ? 800000000ull : 600000000ull);
-        if (touchIdleNs >= holdNs) {
-            uint64_t flipIdleNs = 10000000000ull;
-            if (gPromoLastFlipMach && now >= gPromoLastFlipMach) {
-                absolutetime_to_nanoseconds(now - gPromoLastFlipMach, &flipIdleNs);
+    // Only the panel work loop owns this history. DP already has its own
+    // gated cadence and must never consume a slot in the panel divider.
+    if (applyPromotion) {
+        unsigned div = 1u;
+        const int promo = __atomic_load_n(&gPromotionMode, __ATOMIC_RELAXED);
+        if (promo > 0 && !tb710fu_backlight_is_off()) {
+            const uint64_t now = mach_absolute_time();
+            const uint32_t flips = native_legacy_swapstat[9] + static_cast<uint32_t>(gFrames);
+            if (flips != gPromoLastFlips) {
+                gPromoLastFlips = flips;
+                gPromoLastFlipMach = now;
             }
-            if (flipIdleNs < 350000000ull) {
-                // Active video/animation without touch: halve VSync rate (144->72 or 120->60 Hz).
-                div = 2u;
-            } else {
-                // Static desktop/reading: step down to 24-36 Hz.
-                div = (promo == 1) ? 4u : ((promo == 2) ? 5u : 6u);
+            uint64_t touchIdleNs = 10000000000ull;
+            const uint64_t lastTouch = tb710fu_touch_last_mach();
+            if (lastTouch && now >= lastTouch) {
+                absolutetime_to_nanoseconds(now - lastTouch, &touchIdleNs);
+            }
+            const uint64_t holdNs = (promo == 1) ? 1500000000ull : ((promo == 2) ? 800000000ull : 600000000ull);
+            if (touchIdleNs >= holdNs) {
+                uint64_t flipIdleNs = 10000000000ull;
+                if (gPromoLastFlipMach && now >= gPromoLastFlipMach) {
+                    absolutetime_to_nanoseconds(now - gPromoLastFlipMach, &flipIdleNs);
+                }
+                if (flipIdleNs < 350000000ull) {
+                    // Active video/animation without touch: halve VSync rate (144->72 or 120->60 Hz).
+                    div = 2u;
+                } else {
+                    // Static desktop/reading: step down to 24-36 Hz.
+                    div = (promo == 1) ? 4u : ((promo == 2) ? 5u : 6u);
+                }
             }
         }
-    }
-    __atomic_store_n(&gPromoDiv, div, __ATOMIC_RELAXED);
-    if (div > 1u) {
-        if (++gPromoSkipCount < div) {
-            gPromoSkipped = gPromoSkipped + 1u;
+        __atomic_store_n(&gPromoDiv, div, __ATOMIC_RELAXED);
+        if (div > 1u && ++gPromoSkipCount < div) {
+            __atomic_fetch_add(&gPromoSkipped, uint64_t{1}, __ATOMIC_RELAXED);
             return;
         }
         gPromoSkipCount = 0u;
-    } else {
-        gPromoSkipCount = 0u;
+        interval *= div;
     }
-    send(display, timestamp, continuousTime, interval * div);
-    gVsyncDelivered = gVsyncDelivered + 1;
+    send(display, timestamp, continuousTime, interval);
+    __atomic_fetch_add(&gVsyncDelivered, uint64_t{1}, __ATOMIC_RELAXED);
+}
+
+extern "C" void native_legacy_vsync_notify(void *display, uint64_t timestamp, uint64_t continuousTime,
+                                           uint64_t interval)
+{
+    dispatchLegacyVsync(display, timestamp, continuousTime, interval, true);
+}
+
+extern "C" void tb710fu_external_vsync_notify(void *display, uint64_t timestamp, uint64_t continuousTime,
+                                              uint64_t interval)
+{
+    dispatchLegacyVsync(display, timestamp, continuousTime, interval, false);
 }
 
 extern "C" bool native_legacy_set_refresh_properties(void *display)
