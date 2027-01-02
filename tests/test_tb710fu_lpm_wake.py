@@ -20,17 +20,16 @@ class LpmWakeGuard(unittest.TestCase):
     def test_standby_poll_guard_and_wake_lifecycle(self):
         source = (
             "#include <cassert>\n#include <stddef.h>\n#include <stdint.h>\nnamespace {\n"
-            + part("constexpr uint32_t kSpmiAccEnable =", "constexpr uint32_t kPdcVersion =")
+            + part("constexpr uint32_t kSpmiIrqStatus =", "constexpr uint32_t kPdcVersion =")
             + part("constexpr uint32_t kSleepStates[4] =", "// RPMh TCS layout")
             + r"""
-struct SocMode {};
 struct SleepVoteTable {};
 struct PmicSrc { uint8_t bit; int32_t rc; volatile uint8_t *chn; };
 
 volatile uint32_t armcpu_sleep_deep[8];
 volatile uint8_t keyChn, alarmChn;
 PmicSrc gPmicKey, gPmicAlarm;
-bool gPmicInited, gRpmhReady, gHaveDelta;
+bool gPmicInited, gRpmhReady;
 volatile bool gPmicArmed;
 volatile int gSleepDepth, gSleepWakeIrq, gSleepRpmhMode, gSleepUfsMode;
 volatile int32_t gLastOsiRc, gLastVotesRc, gUfsParkRc, gUfsUnparkRc, gAlarmRc;
@@ -38,7 +37,6 @@ volatile uint32_t gVotesActive, gPmicIrqs, gPmicKeyHits, gPmicAlarmHits;
 volatile uint32_t gPmicIdleRun, gPmicStorm, gPmicWakeReason;
 uint32_t gArmedState;
 struct { bool parked; } gUfsState;
-SocMode gBefore[3], gAfter[3];
 SleepVoteTable gDdrTable, gBusTable, gFullTable;
 
 bool pmicPresent, rpmhPresent, lastMaskedState;
@@ -79,7 +77,9 @@ bool ensurePmicIrqInited() {
 bool ensureRpmhInited() { return (gRpmhReady = rpmhPresent); }
 bool ensureStatsMapped() { return true; }
 bool ensureUfsMapped() { return true; }
-void readSocModes(SocMode[3]) {}
+uint32_t armedState;
+void beginResidency(uint32_t state) { armedState = state; }
+void endResidency() { armedState = 0; }
 void spinUs(uint32_t) {}
 void rscWriteNextWake(uint64_t) { ++rscWakeWrites; }
 bool waitAdspRest() { return true; }
@@ -100,7 +100,7 @@ int main() {
         forcedWakeSpi = psciSetCalls = lastPsciSet = osiCalls = lastOsiMode = 0;
         rscWakeWrites = votesWrites = votesClears = spiMaskCalls = lastMaskedSpi = keyIrqStatus = alarmIrqStatus = 0;
         for (auto &w : armcpu_sleep_deep) w = 0u;
-        gPmicInited = gPmicArmed = gRpmhReady = gHaveDelta = false;
+        gPmicInited = gPmicArmed = gRpmhReady = false;
         gPmicKey = {0x80u, 1, nullptr}; gPmicAlarm = {0x02u, 1, nullptr};
         gSleepDepth = 3; gSleepWakeIrq = gSleepUfsMode = 0; gSleepRpmhMode = 1;
         gLastOsiRc = gLastVotesRc = 0; gUfsParkRc = gUfsUnparkRc = gAlarmRc = 1;
@@ -132,9 +132,9 @@ int main() {
     tb710fu_lpm_before_sleep();
     assert(!tickSuspendHook() && !alarmSetCalls);
     tb710fu_lpm_enter_masked();
-    assert(gVotesActive && votesWrites == 1 && osiCalls == 2);
+    assert(gVotesActive && votesWrites == 1 && osiCalls == 2 && armedState == kSleepStates[3]);
     tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
-    assert(!alarmOffCalls && !wakeAfterSetCalls && !gVotesActive);
+    assert(!alarmOffCalls && !wakeAfterSetCalls && !gVotesActive && !armedState);
 
     // A WFI cycle must not reuse a previous timed E3 arm.
     reset(true); tb710fu_lpm_init_boot();

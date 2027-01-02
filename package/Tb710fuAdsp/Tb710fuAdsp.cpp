@@ -933,9 +933,9 @@ extern "C" int tb710fu_adsp_smem_peek(uint16_t remote, uint16_t item, uint32_t *
         if (qcom_smem_find(&gSmem, &part, item, &off, &size) != QcomSmemOk)
             return -3;
     }
-    for (uint32_t i = 0u; i < count; ++i) {
-        words[i] = (i * 4u + 4u <= size) ? qcom_smem_read32(&gSmem, off + i * 4u) : 0u;
-    }
+    // Missing high words must not look like measured zero sleep time.
+    if (count > size / 4u) return -22;
+    for (uint32_t i = 0u; i < count; ++i) words[i] = qcom_smem_read32(&gSmem, off + i * 4u);
     return static_cast<int>(count);
 }
 

@@ -89,6 +89,19 @@ constexpr uint32_t kVoteHigh = 0x675edd7bu;
 struct SocMode {
     uint32_t count;
     uint64_t accum;
+    bool valid;
+};
+
+// The five counters describe overlapping states. Each has independent
+// coverage because a missing SMEM item says nothing about the other four.
+enum { kAosd, kCxsd, kDdr, kApss, kAdsp, kResidencyModes };
+struct Residency {
+    uint32_t cycles, armed, valid;
+    uint64_t ticks;
+    uint32_t samples[kResidencyModes], lastCount[kResidencyModes];
+    uint64_t total[kResidencyModes], last[kResidencyModes];
+    uint32_t lastMask, lastState;
+    uint64_t lastTicks;
 };
 
 struct RpmhVote {
@@ -212,9 +225,10 @@ volatile int32_t gAlarmRc = 1;
 volatile int32_t gAlarmTestRc = 1;
 uint32_t gArmedState = 0u; // handed from tick suspend to prepare on the masked boot core
 
-SocMode gBefore[3] = {};
-SocMode gAfter[3] = {};
-bool gHaveDelta = false;
+SocMode gBefore[kResidencyModes] = {};
+uint64_t gWindowStart = 0;
+uint32_t gWindowState = 0;
+Residency gResidency = {};
 
 inline uint32_t rd32(volatile uint8_t *base, uint32_t off) {
     uint32_t v = 0u;
@@ -235,24 +249,40 @@ inline uint32_t le32p(const uint8_t *p) {
 }
 
 bool ensureStatsMapped() {
-    if (gStatsMap && gStatsVa) return true;
+    if (__atomic_load_n(&gStatsVa, __ATOMIC_ACQUIRE)) return true;
     IODeviceMemory *mem = IODeviceMemory::withRange(kStatsPhys, kStatsSize);
     if (!mem) return false;
     IOMemoryMap *m = mem->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapInhibitCache);
     mem->release();
     if (!m) return false;
-    gStatsMap = m;
-    gStatsVa = reinterpret_cast<volatile uint8_t *>(m->getVirtualAddress());
-    return gStatsVa != nullptr;
+    auto *va = reinterpret_cast<volatile uint8_t *>(m->getVirtualAddress());
+    volatile uint8_t *expected = nullptr;
+    if (va && __atomic_compare_exchange_n(&gStatsVa, &expected, va, false,
+                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        gStatsMap = m;
+    else
+        m->release();
+    return __atomic_load_n(&gStatsVa, __ATOMIC_ACQUIRE) != nullptr;
 }
 
+// Mapping is restricted to blocking PM or sysctl context. Never allocate
+// from the boot CPU's interrupt-masked entry or restore callbacks.
 void readSocModes(SocMode out[3]) {
-    if (!ensureStatsMapped()) return;
+    static constexpr uint32_t tags[] = {0x64736f61u, 0x64737863u, 0x20726464u}; // aosd, cxsd, ddr
+    auto *va = __atomic_load_n(&gStatsVa, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0u; i < 3u; ++i) {
+        out[i] = {};
+        if (!va) continue;
         const uint32_t at = 0x48u + 0x20u * i;
-        out[i].count = rd32(gStatsVa, at + 4u);
-        out[i].accum = static_cast<uint64_t>(rd32(gStatsVa, at + 0x18u)) |
-                       (static_cast<uint64_t>(rd32(gStatsVa, at + 0x1cu)) << 32);
+        if ((rd32(va, at) | 0x20202020u) != tags[i]) continue;
+        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+            const uint32_t count = rd32(va, at + 4u);
+            const uint32_t hi = rd32(va, at + 0x1cu);
+            const uint32_t lo = rd32(va, at + 0x18u);
+            if (hi != rd32(va, at + 0x1cu) || count != rd32(va, at + 4u)) continue;
+            out[i] = {count, (static_cast<uint64_t>(hi) << 32) | lo, true};
+            break;
+        }
     }
 }
 
@@ -585,6 +615,63 @@ inline uint64_t qtimerTicks() {
     uint64_t t = 0u;
     __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t));
     return t;
+}
+
+SocMode readSubsystem(uint16_t host, uint16_t item) {
+    uint32_t w[8] = {}, check[8] = {};
+    if (!tb710fu_adsp_smem_peek || tb710fu_adsp_smem_peek(host, item, w, 8u) != 8 ||
+        tb710fu_adsp_smem_peek(host, item, check, 8u) != 8 || memcmp(w, check, sizeof w)) return {};
+    const uint64_t in = (static_cast<uint64_t>(w[3]) << 32) | w[2];
+    const uint64_t out = (static_cast<uint64_t>(w[5]) << 32) | w[4];
+    const uint64_t acc = (static_cast<uint64_t>(w[7]) << 32) | w[6];
+    const uint64_t now = qtimerTicks();
+    if ((!in && !out && !acc && !w[1]) || in > now || out > now) return {};
+    // An ADSP interval may already be open at either endpoint. Its
+    // accumulator only includes completed intervals. APSS is awake here.
+    if (in > out && item == 631u) return {};
+    const uint64_t open = in > out ? now - in : 0;
+    if (acc > UINT64_MAX - open) return {};
+    return {w[1], acc + open, true};
+}
+
+void readResidency(SocMode modes[kResidencyModes]) {
+    readSocModes(modes);
+    modes[kApss] = readSubsystem(0xffffu, 631u);
+    modes[kAdsp] = readSubsystem(2u, 606u);
+}
+
+void beginResidency(uint32_t state) {
+    gWindowState = state;
+    gWindowStart = qtimerTicks();
+    readResidency(gBefore);
+}
+
+void endResidency() {
+    SocMode after[kResidencyModes] = {};
+    readResidency(after);
+    const uint64_t end = qtimerTicks();
+    const uint64_t span = end > gWindowStart ? end - gWindowStart : 0;
+    auto &r = gResidency;
+    r.lastState = gWindowState;
+    r.lastTicks = span;
+    r.lastMask = 0;
+    if (gWindowState) ++r.armed;
+    if (span) ++r.valid;
+    r.ticks += span;
+    for (unsigned i = 0; i < kResidencyModes; ++i) {
+        const SocMode &a = gBefore[i], &b = after[i];
+        r.last[i] = r.lastCount[i] = 0;
+        if (!span || !a.valid || !b.valid || b.count < a.count || b.accum < a.accum ||
+            b.accum - a.accum > span) continue;
+        ++r.samples[i];
+        r.lastMask |= 1u << i;
+        r.lastCount[i] = b.count - a.count;
+        r.last[i] = b.accum - a.accum;
+        r.total[i] += r.last[i];
+    }
+    // Only the masked boot core runs here. Publish the cycle last so a
+    // sysctl reader interrupted by an entire sleep can reject a mixed row.
+    __atomic_add_fetch(&r.cycles, 1u, __ATOMIC_RELEASE);
 }
 
 inline void spinUs(uint32_t us) {
@@ -951,15 +1038,36 @@ int usbProbeSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return rc == 0 ? 0 : EIO;
 }
 
+int formatResidency(char *buf, size_t capacity, const Residency &r, uint32_t cycles) {
+    const auto ms = [](uint64_t ticks) { return static_cast<unsigned long long>(ticks / 19200u); };
+    static constexpr const char *names[] = {"aosd", "cxsd", "ddr", "apss", "adsp"};
+    int n = snprintf(buf, capacity,
+        " res_v=1 res_cycles=%u res_armed=%u res_valid=%u res_ms=%llu"
+        " last_state=%#x last_mask=%#x last_ms=%llu",
+        cycles, r.armed, r.valid, ms(r.ticks), r.lastState, r.lastMask, ms(r.lastTicks));
+    if (n < 0 || static_cast<size_t>(n) >= capacity) return -1;
+    size_t pos = static_cast<size_t>(n);
+    for (unsigned i = 0; i < kResidencyModes; ++i) {
+        n = snprintf(buf + pos, capacity - pos, " %s_ok=%u %s_ms=%llu last_%s_ms=%llu",
+                     names[i], r.samples[i], names[i], ms(r.total[i]), names[i], ms(r.last[i]));
+        if (n < 0 || static_cast<size_t>(n) >= capacity - pos) return -1;
+        pos += static_cast<size_t>(n);
+    }
+    return static_cast<int>(pos);
+}
+
 int lpmStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (req->newptr) return EPERM;
+    const uint32_t cycles = __atomic_load_n(&gResidency.cycles, __ATOMIC_ACQUIRE);
     SocMode now[3] = {};
+    (void)ensureStatsMapped();
     readSocModes(now);
-    const bool ready = ensureRpmhInited();
-    const bool pmicRdy = ensurePmicIrqInited();
+    // Observing a battery endpoint must not attach an IRQ or set up votes.
+    const bool ready = gRpmhReady;
+    const bool pmicRdy = gPmicArmed;
     const uint32_t st513 = armcpu_gic_spi_status(kWakeSpiPmic);
     const uint32_t st240 = armcpu_gic_spi_status(kWakeSpiTlmm);
-    char buf[768];
+    char buf[1536];
     const int len = snprintf(
         buf, sizeof(buf),
         "depth=%d psci=%#x wake_s=%u wirq=%d rpmh=%d(rdy=%u bus=%u rail=%u rc=%d osi=%d) "
@@ -985,11 +1093,13 @@ int lpmStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
         now[0].count, static_cast<unsigned long long>(now[0].accum / 19200ull),
         now[1].count, static_cast<unsigned long long>(now[1].accum / 19200ull),
         now[2].count, static_cast<unsigned long long>(now[2].accum / 19200ull),
-        gHaveDelta ? (gAfter[0].count - gBefore[0].count) : 0u,
-        gHaveDelta ? (gAfter[1].count - gBefore[1].count) : 0u,
-        gHaveDelta ? (gAfter[2].count - gBefore[2].count) : 0u);
+        gResidency.lastCount[kAosd], gResidency.lastCount[kCxsd], gResidency.lastCount[kDdr]);
     if (len < 0 || static_cast<size_t>(len) >= sizeof(buf)) return EOVERFLOW;
-    return SYSCTL_OUT(req, buf, static_cast<size_t>(len) + 1u);
+    const int extra = formatResidency(buf + len, sizeof(buf) - static_cast<size_t>(len), gResidency, cycles);
+    if (extra < 0) return EOVERFLOW;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (cycles != __atomic_load_n(&gResidency.cycles, __ATOMIC_RELAXED)) return EAGAIN;
+    return SYSCTL_OUT(req, buf, static_cast<size_t>(len + extra) + 1u);
 }
 
 int ddrStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1112,8 +1222,6 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
     if (__atomic_load_n(&gSleepUfsMode, __ATOMIC_ACQUIRE) >= 1) {
         (void)ensureUfsMapped();
     }
-    readSocModes(gBefore);
-    gHaveDelta = false;
 }
 
 // Masked boot-core context (secondary cores already CPU_OFF): arm OSI + UFS park + RPMh sleep TCS.
@@ -1135,7 +1243,7 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
         wr32(gPmicKey.chn, kSpmiIrqClear, 0xffu);
         (void)spmiWrite8(gPmicKey.chn, 0x14u, gPmicKey.bit);
     }
-    readSocModes(gBefore);
+    beginResidency(state);
     if (ufsMode >= 1) {
         gUfsParkRc = ufsPark(ufsMode);
     }
@@ -1231,8 +1339,7 @@ extern "C" void tb710fu_lpm_exit_masked(void) {
     if (gUfsState.parked) {
         gUfsUnparkRc = ufsUnpark();
     }
-    readSocModes(gAfter);
-    gHaveDelta = true;
+    endResidency();
 }
 
 // Clear one-shot wake_after timer on resume so test timers never loop dark-wake forever.
