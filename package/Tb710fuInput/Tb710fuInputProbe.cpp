@@ -4614,6 +4614,19 @@ void keys_submit(unsigned keys)
     gKeysReportSent = true;
 }
 
+static unsigned keys_poll_wait_ms(bool active, uint64_t now, uint64_t power, uint64_t sleep,
+                                  uint64_t promote, uint64_t torch)
+{
+    if (active) return TB710FU_KEY_POLL_MS;
+    constexpr unsigned idleMs = 2u * TB710FU_KEY_POLL_MS;
+    const uint64_t deadlines[] = {power, sleep, promote, torch};
+    for (uint64_t deadline : deadlines) {
+        if (deadline && (deadline <= now || deadline - now <= idleMs * 1000000ull))
+            return TB710FU_KEY_POLL_MS;
+    }
+    return idleMs;
+}
+
 void keys_loop(void)
 {
     uint8_t prevStable = 0u;
@@ -4887,14 +4900,16 @@ void keys_loop(void)
             if (dl && now >= dl) torchExpire(keysSampled);
         }
 
-        // A 100 ms dark wait could lose an entire press or miss two Hall
-        // samples. Poll at half rate when idle and return to 10 ms as soon
-        // as a key, a cover transition or a bounded torch pulse is pending.
-        const bool keyActive = !keysSampled || pressed || prevStable || releasingWake ||
-                               pwrSleepDeadlineNs || sysSleepDeadlineNs || wakePromoteRetryNs ||
-                               (coverCount > 0 && coverCount < TB710FU_COVER_DEBOUNCE_TICKS) ||
-                               __atomic_load_n(&gTorchDeadlineNs, __ATOMIC_ACQUIRE);
-        IOSleep(keyActive ? TB710FU_KEY_POLL_MS : 2u * TB710FU_KEY_POLL_MS);
+        // A distant timeout (including the 60 s torch limit) needs no extra
+        // polls. Keep both edges of a key, its HID hold and Hall debounce at
+        // 10 ms. Re-read time after I/O only if a pending deadline needs it.
+        const bool active = !keysSampled || pressed || prevStable || releasingWake ||
+                            (now < holdUntilNs && !pwrSwallowed) ||
+                            (coverCount > 0 && coverCount < TB710FU_COVER_DEBOUNCE_TICKS);
+        const uint64_t torch = __atomic_load_n(&gTorchDeadlineNs, __ATOMIC_ACQUIRE);
+        const bool pending = pwrSleepDeadlineNs || sysSleepDeadlineNs || wakePromoteRetryNs || torch;
+        IOSleep(keys_poll_wait_ms(active, !active && pending ? now_ns() : now,
+                                  pwrSleepDeadlineNs, sysSleepDeadlineNs, wakePromoteRetryNs, torch));
     }
     __atomic_store_n(&gKeysReady, 0u, __ATOMIC_RELEASE);
     torchPark(true);
