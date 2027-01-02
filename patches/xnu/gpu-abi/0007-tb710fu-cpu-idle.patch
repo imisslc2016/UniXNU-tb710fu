@@ -1,37 +1,54 @@
-Subject: [PATCH] tb710fu: export per-CPU idle mach time helper for SM8650 EPSS DVFS
+Subject: [PATCH] tb710fu: read live processor idle time for SM8650 EPSS DVFS
 
 Origin-Commit: breezeczz/UniXNU-caihong@5052611 (patches/xnu/opd2404-cpu-idle.patch)
-Reason: TB710FU SM8650Q-AB boots A720-high cluster (domain 3, cpu1/cpu2) at a
-499 MHz hardware floor, causing 17.9 ms scanout copies and UI stutter whenever
-threads schedule onto those cores. Exporting tb710fu_cpu_idle_mach() lets
-package/Tb710fuCpuFreq.cpp drive dynamic 4-domain EPSS + L3 DVFS cleanly
-without exposing private struct processor fields to IOKit.
-Verification: git apply --check on post-core XNU tree + CI kernel prelink.
+Reason: Keep the four EPSS domains and L3 responsive when work migrates to
+the A720-high cluster. The governor needs only idle mach ticks. Share the
+native live-idle calculation with processor statistics without copying or
+retrying a remote active usage track on each per-CPU sample.
+Verification: apply on post-platform XNU, compare both idle and aggregate
+snapshots, then build and prelink the native kernel.
 
-diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
-index 1111111..2222222 100644
---- a/osfmk/kern/processor.c
-+++ b/osfmk/kern/processor.c
-@@ -2032,3 +2032,22 @@ sched_perfcontrol_inherit_recommendation_from_tg(__unused perfcontrol_class_t pe
+diff --git a/osfmk/kern/recount.c b/osfmk/kern/recount.c
+index ea2e2c015e3d..e2b468b2b1d2 100644
+--- a/osfmk/kern/recount.c
++++ b/osfmk/kern/recount.c
+@@ -1396,9 +1396,7 @@
  }
- 
- #endif /* defined(__arm64__) */
+
+-void
+-recount_processor_usage(struct recount_processor *pr,
+-    struct recount_usage *usage, uint64_t *idle_time_out)
+-{
+-	recount_sum(&recount_processor_plan, &pr->rpr_active, usage);
+-	_fix_time_precision(usage);
++static inline uint64_t
++_processor_idle_mach(struct recount_processor *pr)
++{
++	/* Independent of the active-time track and its generation counter. */
+
+@@ -1414,5 +1412,24 @@
+-	*idle_time_out = idle_time;
++	return idle_time;
++}
 +
-+/*
-+ * Board CPU governor helper: a CPU's idle time so far in mach absolute time units
-+ * (recount brings it up to now while the CPU idles), for board code that cannot see
-+ * struct processor. Returns 0 for a CPU number without a processor.
-+ */
++void
++recount_processor_usage(struct recount_processor *pr,
++    struct recount_usage *usage, uint64_t *idle_time_out)
++{
++	recount_sum(&recount_processor_plan, &pr->rpr_active, usage);
++	_fix_time_precision(usage);
++
++	*idle_time_out = _processor_idle_mach(pr);
++}
++
++/* EPSS needs idle time only. Do not take a snapshot of the active track. */
 +uint64_t tb710fu_cpu_idle_mach(int cpu);
 +uint64_t
 +tb710fu_cpu_idle_mach(int cpu)
 +{
 +	processor_t p = cpu_to_processor(cpu);
-+	if (p == PROCESSOR_NULL) {
-+		return 0;
-+	}
-+	struct recount_usage usage = {};
-+	uint64_t idle = 0;
-+	recount_processor_usage(&p->pr_recount, &usage, &idle);
-+	return idle;
-+}
++	return p != PROCESSOR_NULL ? _processor_idle_mach(&p->pr_recount) : 0;
+ }
+
+ uint64_t
+ recount_current_processor_interrupt_duration_mach(void)

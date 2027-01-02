@@ -11,7 +11,7 @@ All other macOS 27.3 GPU kernel infrastructure (`zzy-native-gpu-addon-mount`, `z
 - `0004-tb710fu-smp-secondary-ttbr-clean.patch` — Flushes `cpu_ttep` to PoC before secondary PSCI `CPU_ON` in `osfmk/arm64/cpu.c` (gated by `XNU_TB710FU_GPU_ABI=1 && !CONFIG_SPTM`) so SM8650 secondary CPUs never read stale/zero TTBR1 with MMU/D-cache off.
 - `0005-tb710fu-workloop-and-pmap-batch.patch` — Keeps `IOInterruptEventSource` / `AppleUSBRequestCompleter` active under arm64e type-discriminated member function pointers (`iokit/Kernel/IOWorkLoop.cpp`) and enables 128-page `pmap_remove_options()` batching.
 - `0006-tb710fu-verified-cryptex-auth.patch` — Recognizes `VerifiedRoot` read-only IPSW APFS volumes (`OS`, `SystemOS`, `AppCryptex`) in `FSIOC_AUTH_FS` and AMFI launch constraints while keeping writable/unverified volumes enforcing. *(Architecture note: non-GPU auth semantics; candidate for future move to `patches/xnu/platform/` after CI verification.)*
-- `0007-tb710fu-cpu-idle.patch` — Exports `tb710fu_cpu_idle_mach(int cpu)` in `osfmk/kern/processor.c` for SM8650 4-domain EPSS + L3 DVFS (distinct from `platform/0028` PSCI idle hooks). *(Architecture note: CPU DVFS helper; candidate for future move to `patches/xnu/platform/` after CI verification.)*
+- `0007-tb710fu-cpu-idle.patch` — Exports `tb710fu_cpu_idle_mach(int cpu)` in `osfmk/kern/recount.c` for SM8650 4-domain EPSS + L3 DVFS. Shares the live idle-time calculation with processor statistics and skips the active usage snapshot. The PSCI idle hooks remain in `platform/0028`.
 
 ## Hygiene Rules
 - Never modify `patches/xnu/core/` to fix GPU ABI or driver issues.
