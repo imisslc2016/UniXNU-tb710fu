@@ -68,11 +68,11 @@ description = "Verbose Bluetooth HCI/UART diagnostic logging (disabled in releas
 [[bootarg]]
 name = "tb710fu-bt-sleep"
 type = "u32"
-default = "1"
+default = "0"
 driver = "Tb710fuBluetooth"
 layer = "L1.5"
 diagnostic = false
-description = "Enable QCA IBS Bluetooth UART low-power sleep protocol."
+description = "0 clears the QCA in-band sleep and deep-sleep bits in NVM tags 17 and 27. Set 1 to keep the firmware settings."
 
 [[bootarg]]
 name = "tb710fu-bt-speed"
@@ -113,7 +113,7 @@ description = "Enable DWC3 USB CDC ACM serial console (COM5)."
 [[bootarg]]
 name = "tb710fu-cpufreq"
 type = "u32"
-default = "0"
+default = "4"
 driver = "Tb710fuCpuFreq.cpp"
 layer = "L1.5"
 diagnostic = false
@@ -131,7 +131,7 @@ description = "Manual CPUFreq frequency cap override in MHz for thermal/power te
 [[bootarg]]
 name = "tb710fu-cpufreq-frame-ms"
 type = "u32"
-default = "0"
+default = "250"
 driver = "Tb710fuCpuFreq.cpp"
 layer = "L1.5"
 diagnostic = true
@@ -140,11 +140,11 @@ description = "Frame-pacing CPUFreq boost window in milliseconds (tuning overrid
 [[bootarg]]
 name = "tb710fu-cpufreq-frame-pct"
 type = "u32"
-default = "0"
+default = "42"
 driver = "Tb710fuCpuFreq.cpp"
 layer = "L1.5"
 diagnostic = true
-description = "Frame-pacing CPUFreq boost percentage (tuning override)."
+description = "Base frame floor as a percentage of peak frequency in Performance mode. Balanced uses 25% and Saver uses 15%."
 
 [[bootarg]]
 name = "tb710fu-cpufreq-min"
@@ -158,11 +158,11 @@ description = "Manual CPUFreq minimum floor override in MHz for experiments."
 [[bootarg]]
 name = "tb710fu-cpufreq-peer"
 type = "u32"
-default = "0"
+default = "1"
 driver = "Tb710fuCpuFreq.cpp"
 layer = "L1.5"
 diagnostic = true
-description = "Peer-cluster CPUFreq coupling override for experiments."
+description = "Enable peer-cluster CPU frequency support for sustained load when thermal samples permit."
 
 [[bootarg]]
 name = "tb710fu-cpufreq-turbo"
@@ -342,7 +342,7 @@ default = "3"
 driver = "Tb710fuSleepLpm.cpp"
 layer = "L1.5"
 diagnostic = false
-description = "Default SM8650 Gunyah PSCI standby depth (0=WFI, 1=Core-C4, 2=Cluster-D4, 3=Cluster-E3 LLCC-off)."
+description = "Requested standby depth (0 WFI, 1 Core-C4, 2 Cluster-D4, 3 Cluster-E3). Check the wake route, PSCI results and hardware residency counters to verify the sleep reached."
 
 [[bootarg]]
 name = "tb710fu-touch"
