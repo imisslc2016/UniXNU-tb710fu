@@ -50,6 +50,13 @@ static constexpr ArmGicIrqClass armGicIrqClass(uint32_t id)
     return ArmGicIrqClass::lpi;
 }
 
+// Only distributor SPIs have a bit in the suspend keep mask. LPIs can
+// reach the storm detector, but the distributor cannot mask them here.
+static constexpr bool armGicSleepSpi(uint32_t id, unsigned words)
+{
+    return id >= 32u && id < 1020u && id / 32u < words;
+}
+
 class ArmGicLpiDomain {
     ArmGicLpiHandler handler = nullptr;
 public:
@@ -263,7 +270,7 @@ def transform_armcpu(text):
          '  }\n'
          '  const uint64_t tickTicks = board != nullptr && board->tick != nullptr && board->tick_s != 0 ? uint64_t (board->tick_s) * gCounterHz : 0;',
          '  const uint32_t forcedSpi = __atomic_load_n (&gSleepForceWakeSpi, __ATOMIC_ACQUIRE);\n'
-         '  if (forcedSpi >= 32u && forcedSpi < 1020u && (forcedSpi / 32u) < words) {\n'
+         '  if (armGicSleepSpi (forcedSpi, words)) {\n'
          '    keep[forcedSpi / 32u] |= 1U << (forcedSpi % 32u);\n'
          '    write64 (gDist, 0x6000 + 8 * forcedSpi, gBootAffinity);\n'
          '  }\n'
@@ -285,6 +292,8 @@ def transform_armcpu(text):
         # storm detector instead of immediately aborting sleep on the first beacon.
         ('    if (intid >= 1020) { continue; }',
          '    if (intid >= 1020 && intid < 8192) { continue; }'),
+        ('    if (intid >= 32 && (keep[intid / 32] & bit) != 0) {',
+         '    if (armGicSleepSpi (intid, words) && (keep[intid / 32] & bit) != 0) {'),
         ('      if (armcpu_sleep_armed (keep) || wakeAt != ARMCPU_SLEEP_NEVER) { continue; }',
          '      if (armcpu_sleep_armed (keep) || wakeAt != ARMCPU_SLEEP_NEVER || tickTicks != 0) { continue; }'),
         # GICv3 LPI dispatch. Origin: fakerUZI/tb710fu-macos

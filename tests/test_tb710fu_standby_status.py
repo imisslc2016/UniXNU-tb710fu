@@ -1,6 +1,7 @@
 """Replay standby timing and display recovery with simulated board I/O."""
 from pathlib import Path
 import os
+import runpy
 import shlex
 import subprocess
 import tempfile
@@ -16,6 +17,19 @@ def part(name, start, end):
 
 
 class StandbyStatus(unittest.TestCase):
+    def test_distributor_sleep_mask_excludes_ppis_and_lpis(self):
+        builder = BOARD.parents[1] / "scripts/build-tb710fu-armcpu.py"
+        header = runpy.run_path(str(builder))["ARM_GIC_LPI_HEADER"]
+        self.compile_and_run(header.removeprefix("#pragma once") + r"""
+static_assert(!armGicSleepSpi(27, 32) && !armGicSleepSpi(31, 32));
+static_assert(armGicSleepSpi(32, 2) && armGicSleepSpi(240, 8));
+static_assert(!armGicSleepSpi(513, 16) && armGicSleepSpi(513, 17));
+static_assert(armGicSleepSpi(1019, 32) && !armGicSleepSpi(1020, 32));
+static_assert(!armGicSleepSpi(1023, 32) && !armGicSleepSpi(8192, 32));
+static_assert(!armGicSleepSpi(0xffffff, 32));
+int main() {}
+""")
+
     def test_panel_time_and_invalid_samples(self):
         source = r"""
 #include <stdint.h>
