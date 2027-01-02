@@ -22,6 +22,8 @@
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/task.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSData.h>
@@ -1782,6 +1784,12 @@ int controlStart(void)
 static uint32_t gSleepGeneration;
 static uint32_t gSleepAck;
 
+static void wifiSleepAck(uint32_t request)
+{
+    __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gSleepAck);
+}
+
 // The parked worker has already stopped servicing the transport. Only a
 // change of PM generation can release it. Register first, then recheck to
 // cover a cancellation that raced the acknowledgement or wait registration.
@@ -1809,17 +1817,35 @@ IOReturn wifiSleepNotice(void *, void *, natural_t message, IOService *, void *,
         if (__atomic_compare_exchange_n(&gSleepGeneration, &previous, previous + 1u,
                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             wifiIdleWake();
-            if (!sleep) thread_wakeup((event_t)&gSleepGeneration);
+            if (!sleep) {
+                thread_wakeup((event_t)&gSleepGeneration);
+                thread_wakeup((event_t)&gSleepAck);
+            }
             break;
         }
     }
     if (sleep) {
         const uint32_t request = previous | 1u;
-        for (unsigned waited = 0; waited < 2000u; waited += 10u) {
-            if (__atomic_load_n(&gSleepAck, __ATOMIC_ACQUIRE) == request ||
-                __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) != request)
+        const auto done = [request] {
+            return __atomic_load_n(&gSleepAck, __ATOMIC_ACQUIRE) == request ||
+                   __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) != request;
+        };
+        uint64_t deadline;
+        // The deadline is shared by all retries. Recheck after wait
+        // registration so neither an early ack nor a cancel can be lost.
+        clock_interval_to_deadline(2000u, kMillisecondScale, &deadline);
+        for (;;) {
+            if (done()) return kIOReturnSuccess;
+            if (mach_absolute_time() >= deadline) break;
+            if (assert_wait_deadline((event_t)&gSleepAck, THREAD_UNINT, deadline) != THREAD_WAITING) {
+                if (!done() && mach_absolute_time() < deadline) IOSleep(1);
+                continue;
+            }
+            if (done()) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
                 return kIOReturnSuccess;
-            IOSleep(10);
+            }
+            thread_block(THREAD_CONTINUE_NULL);
         }
         printf("TB710FU Wifi: standby worker timeout\n");
     }
@@ -1925,11 +1951,11 @@ int stageAth12k(uint32_t mode)
                     radioParked = true;
                 }
                 printf("TB710FU Wifi: standby radio parked generation=%u\n", request);
-                __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
+                wifiSleepAck(request);
                 wifiParkUntilResume(request);
             } else {
                 printf("TB710FU Wifi: standby keep-assoc generation=%u\n", request);
-                __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
+                wifiSleepAck(request);
                 for (;;) {
                     const uint64_t parkedTicket = wifiIdleTicket();
                     if (__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) != request) break;

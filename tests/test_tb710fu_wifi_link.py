@@ -50,7 +50,23 @@ using vm_size_t = unsigned long;
 struct IOService {};
 enum { kIOReturnSuccess, kIOMessageSystemWillSleep, kIOMessageSystemWillPowerOn,
        kIOMessageSystemHasPoweredOn, kIOMessageSystemWillNotSleep };
-void IOSleep(unsigned) { assert(false); }
+bool allowAckWait;
+uint64_t fakeClock, ackSleeps, ackWakes;
+int (*ackAssertHook)(event_t, int, uint64_t);
+uint64_t mach_absolute_time() { return fakeClock; }
+void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *out) {
+  assert(scale == kMillisecondScale);
+  *out = fakeClock + n;
+}
+int assert_wait_deadline(event_t e, int how, uint64_t deadline) {
+  assert(allowAckWait && ackAssertHook);
+  return ackAssertHook(e, how, deadline);
+}
+void IOSleep(unsigned ms) {
+  assert(allowAckWait && ms == 1);
+  ++ackSleeps;
+  fakeClock += ms;
+}
 """
 
 
@@ -295,18 +311,20 @@ void notice(unsigned message) {
 }
 void thread_wakeup(event_t e) {
   if (e == &gSleepGeneration) ++resumes;
+  else if (e == &gSleepAck) ++ackWakes;
   else assert(e == &gWifiIdleEvent);
 }
 int assert_wait(event_t e, int how) {
   ++parks;
   assert(e == &gSleepGeneration && how == THREAD_UNINT && parks <= 2);
   const unsigned before = resumes;
+  const uint64_t beforeAck = ackWakes;
   wifiIdleWake(); // Late TX/control activity cannot wake a parked worker.
-  assert(resumes == before);
+  assert(resumes == before && ackWakes == beforeAck);
   if (phase == 1) notice(kIOMessageSystemWillNotSleep);
   if (phase == 2) {
     notice(kIOMessageSystemWillPowerOn);
-    gSleepAck = gSleepGeneration + 1;
+    wifiSleepAck(gSleepGeneration + 1);
     notice(kIOMessageSystemWillSleep); // New sleep before the old wait returns.
   }
   return THREAD_WAITING;
@@ -459,7 +477,9 @@ void notice(unsigned m) {
   assert(wifiSleepNotice(nullptr, nullptr, m, nullptr, nullptr, 0) == kIOReturnSuccess);
 }
 void thread_wakeup(event_t e) {
-  if (e == &gSleepGeneration) ++resumes; else assert(e == &gWifiIdleEvent);
+  if (e == &gSleepGeneration) ++resumes;
+  else if (e == &gSleepAck) ++ackWakes;
+  else assert(e == &gWifiIdleEvent);
 }
 int assert_wait(event_t e, int how) {
   assert(e == &gSleepGeneration && how == THREAD_UNINT);
@@ -510,6 +530,68 @@ int main() {
     else
       assert(!powerOffs && !powerOns && steps == 1 && lastWait == 80 && !parks &&
              blocked == 1 && resumes == 1 && gSleepGeneration == 2 && gSleepAck == 1);
+  }
+}
+"""])
+
+    def test_sleep_ack_deadline_wait(self):
+        board = (ROOT / "package/Tb710fuWifi/Tb710fuWifiDriver.cpp").read_text()
+        helpers = board[board.index("void wifiIdleWake(void)\n{"):
+                        board.index("static uint64_t wifiIdleTicket(")]
+        parking = board[board.index("static uint32_t gSleepGeneration;"):
+                        board.index("static void wifiParkUntilResume(")]
+        notice = board[board.index("IOReturn wifiSleepNotice("):board.index("int stageAth12k(")]
+        self.run_cpp([IDLE_HARNESS, helpers, parking, notice, r"""
+static unsigned scenario, asserts;
+void notice(unsigned m) {
+  assert(wifiSleepNotice(nullptr, nullptr, m, nullptr, nullptr, 0) == kIOReturnSuccess);
+}
+void thread_wakeup(event_t e) {
+  if (e == &gSleepGeneration) ++resumes;
+  else if (e == &gSleepAck) ++ackWakes;
+  else assert(e == &gWifiIdleEvent);
+}
+int hook(event_t e, int how, uint64_t deadline) {
+  ++asserts;
+  assert(e == &gSleepAck && how == THREAD_UNINT && deadline == 2100);
+  if (scenario == 1) wifiSleepAck(1);
+  if (scenario == 2) notice(kIOMessageSystemWillNotSleep);
+  if (scenario == 6) {
+    if (asserts == 2) wifiSleepAck(1);
+    return THREAD_AWAKENED;
+  }
+  if (scenario == 7) { fakeClock = 2100; return THREAD_AWAKENED; }
+  return THREAD_WAITING;
+}
+void thread_block(int) {
+  ++blocked;
+  if (scenario == 3) {
+    if (blocked == 1) fakeClock = 600;
+    else { fakeClock = 700; wifiSleepAck(1); }
+  } else if (scenario == 4) {
+    fakeClock = 500; notice(kIOMessageSystemHasPoweredOn);
+  } else if (scenario == 5) {
+    fakeClock = blocked == 1 ? 1000 : 2100;
+  } else {
+    assert(false);
+  }
+}
+int main() {
+  allowAckWait = true; ackAssertHook = hook;
+  for (scenario = 0; scenario <= 7; ++scenario) {
+    asserts = blocked = cleared = resumes = ackWakes = ackSleeps = 0;
+    fakeClock = 100; gSleepGeneration = 0; gSleepAck = scenario == 0 ? 1 : 0;
+    wifiIdleWake();
+    assert(!ackWakes && !resumes);
+    notice(kIOMessageSystemWillSleep);
+    if (scenario == 0) assert(!asserts && !blocked && !cleared && !ackSleeps);
+    else if (scenario == 1) assert(asserts == 1 && !blocked && cleared == 1 && ackWakes == 1 && !ackSleeps);
+    else if (scenario == 2) assert(asserts == 1 && !blocked && cleared == 1 && ackWakes == 1 && resumes == 1 && gSleepGeneration == 2 && !ackSleeps);
+    else if (scenario == 3) assert(asserts == 2 && blocked == 2 && !cleared && ackWakes == 1 && fakeClock == 700 && !ackSleeps);
+    else if (scenario == 4) assert(asserts == 1 && blocked == 1 && !cleared && ackWakes == 1 && resumes == 1 && gSleepGeneration == 2 && !ackSleeps);
+    else if (scenario == 5) assert(asserts == 2 && blocked == 2 && !cleared && !ackWakes && fakeClock == 2100 && !ackSleeps);
+    else if (scenario == 6) assert(asserts == 2 && !blocked && !cleared && ackSleeps == 1 && ackWakes == 1 && fakeClock == 101);
+    else assert(asserts == 1 && !blocked && !cleared && !ackSleeps && !ackWakes && fakeClock == 2100);
   }
 }
 """])
