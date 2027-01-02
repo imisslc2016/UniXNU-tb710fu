@@ -159,6 +159,8 @@ int main() {
 using IOLock = int;
 IOLock lockWord;
 bool held, quiet, withFirmware, canStart, canAck, idle, failStop, failOff;
+bool dpActive;
+bool tb710fu_dp_dpu_is_active() { return dpActive; }
 unsigned stops, starts, acks, pauses;
 uint32_t gSleepScanoutStoppedMask;
 char gSleepScanoutReport[160], gSleepSuspendReport[192];
@@ -227,6 +229,10 @@ int main() {
 #endif
     tb710fu_gop_sleep_suspend();
     tb710fu_gop_sleep_suspend();
+    assert(tb710fu_gop_sleep_ready());
+    dpActive = true; // Independent scanout, including a failed DP stop.
+    assert(!tb710fu_gop_sleep_ready());
+    dpActive = false;
     assert(tb710fu_gop_sleep_ready());
     assert(tb710fu_gop_scanout_stops() == 1);
     assert(!tb710fu_gop_retry_on_power(&ready) && quiet);

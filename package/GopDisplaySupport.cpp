@@ -2613,7 +2613,9 @@ static uint32_t gScanoutStops;
 static uint32_t gPanelParked;
 extern "C" bool tb710fu_gop_sleep_ready(void)
 {
-    return __atomic_load_n(&gPanelParked, __ATOMIC_ACQUIRE) != 0u;
+    // DP can scan on its own pipe, including while a failed stop retries.
+    // Its active bit is an atomic snapshot with no DPU register access.
+    return __atomic_load_n(&gPanelParked, __ATOMIC_ACQUIRE) != 0u && !tb710fu_dp_dpu_is_active();
 }
 
 extern "C" uint32_t tb710fu_gop_scanout_stops(void)
