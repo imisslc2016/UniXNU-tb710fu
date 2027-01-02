@@ -48,6 +48,7 @@ volatile int gSleepDepth, gSleepRpmhMode, gSleepUfsMode;
 volatile int32_t gLastOsiRc, gLastVotesRc, gUfsParkRc, gUfsUnparkRc, gAlarmRc;
 volatile uint32_t gVotesActive, gPmicIrqs, gPmicKeyHits, gPmicAlarmHits;
 volatile uint32_t gPmicIdleRun, gPmicWakeReason;
+uint64_t gPmicIdleTick;
 uint32_t gArmedState, gWakeKnownCount;
 struct { bool parked; } gUfsState;
 SleepVoteTable gDdrTable, gBusTable, gFullTable;
@@ -92,7 +93,10 @@ uint32_t armcpu_gic_spi_status(uint32_t id) {
     assert(id == kWakeSpiPmic);
     return osiPauseUs >= pendingAt ? 3u : 2u;
 }
-uint64_t qtimerTicks() { return osiPauseUs * 96ull / 5ull; }
+bool customTicks;
+uint64_t mockTicks;
+unsigned qtimerCalls, foreignCalls;
+uint64_t qtimerTicks() { ++qtimerCalls; return customTicks ? mockTicks : osiPauseUs * 96ull / 5ull; }
 uint32_t rd32(volatile uint8_t *base, uint32_t off) {
     if (off != kSpmiIrqStatus) return 0;
     if (base != &keyChn) return alarmIrqStatus;
@@ -112,7 +116,7 @@ int spmiWrite8(volatile uint8_t *base, uint8_t reg, uint8_t mask) {
 }
 int spmiAlarmSet(uint32_t seconds) { ++alarmSetCalls; lastAlarmSeconds = seconds; return alarmSetRet; }
 int spmiAlarmOff() { return ++alarmOffCalls <= alarmOffFailures ? -4 : 0; }
-void dropForeign() {}
+void dropForeign() { ++foreignCalls; }
 bool ensurePmicIrqInited() {
     if (gPmicInited) return (pmicRoute() == PmicArmed);
     if (pmicMapFails) { --pmicMapFails; return false; }
@@ -170,6 +174,8 @@ int main() {
         gSleepDepth = 3; gSleepUfsMode = 0; gSleepRpmhMode = 1;
         gLastOsiRc = gLastVotesRc = 0; gUfsParkRc = gUfsUnparkRc = gAlarmRc = 1;
         gVotesActive = gPmicIrqs = gPmicKeyHits = gPmicAlarmHits = gPmicIdleRun = gPmicWakeReason = 0;
+        gPmicIdleTick = 0u;
+        customTicks = false; mockTicks = 0u; qtimerCalls = foreignCalls = 0;
         gArmedState = 0u; gUfsState = {false};
     };
     auto expectRefused = [&](uint32_t sec) {
@@ -484,6 +490,107 @@ int main() {
     tb710fu_lpm_after_wake();
     onPmicIrq(nullptr);
     assert(pmicRoute() == PmicStorm && spiMaskCalls == 1u && lastMaskedSpi == kWakeSpiPmic && lastMaskedState && !gSleepForceWakeSpi);
+
+    // Preserve the PON route across sparse IRQs and quarantine a real burst.
+    constexpr uint64_t kSec = 19200000ull;
+
+    // 3600 empty events spaced >1 s apart never storm and keep deep sleep armed.
+    reset(true); tb710fu_lpm_init_boot();
+    customTicks = true; mockTicks = kSec;
+    for (uint32_t i = 0u; i < 3600u; ++i) {
+        onPmicIrq(nullptr);
+        assert(pmicRoute() == PmicArmed && gPmicIdleRun == 1u && !spiMaskCalls);
+        mockTicks += kSec + 1ull;
+    }
+    assert(foreignCalls == 3600u && qtimerCalls == 3600u);
+    assert(gSleepForceWakeSpi == kWakeSpiPmic && selectedWakeIrq() == 1);
+    tb710fu_lpm_before_sleep(); assert(tickSuspendHook() == 0);
+    tb710fu_lpm_enter_masked();
+    assert(gVotesActive && armedState == kSleepStates[3]);
+    tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+
+    // Exact 1 s boundary: 999 fast -> 1 s quiet -> 1st event stays at 999,
+    // 2nd fast event hits 1000 and quarantines.
+    reset(true); tb710fu_lpm_init_boot();
+    customTicks = true; mockTicks = 10ull * kSec;
+    for (uint32_t i = 0u; i < 999u; ++i) {
+        onPmicIrq(nullptr);
+        mockTicks += kSec - 1ull;
+    }
+    assert(pmicRoute() == PmicArmed && gPmicIdleRun == 999u && !spiMaskCalls);
+    mockTicks += 1ull; // total 1 full second since event 999
+    onPmicIrq(nullptr);
+    assert(pmicRoute() == PmicArmed && gPmicIdleRun == 999u && !spiMaskCalls && gSleepForceWakeSpi == kWakeSpiPmic);
+    tb710fu_lpm_before_sleep(); assert(tickSuspendHook() == 0);
+    mockTicks += kSec - 1ull;
+    onPmicIrq(nullptr);
+    assert(pmicRoute() == PmicStorm && gPmicIdleRun == 1000u && spiMaskCalls == 1u &&
+           lastMaskedSpi == kWakeSpiPmic && lastMaskedState && !gSleepForceWakeSpi && !selectedWakeIrq());
+    // State stays quarantined even after a long gap, positive latch, and re-init.
+    mockTicks += 3600ull * kSec;
+    keyIrqStatus = 0x80u; onPmicIrq(nullptr);
+    assert(pmicRoute() == PmicStorm && gPmicIdleRun == 0u && gPmicIdleTick == 0u &&
+           !gSleepForceWakeSpi && !selectedWakeIrq() && !ensurePmicIrqInited());
+    tb710fu_lpm_before_sleep(); assert(tickSuspendHook() == -1);
+
+    // Invalid clocks and sub-second gaps must all quarantine on event 1000.
+    for (int mode = 0; mode < 6; ++mode) {
+        reset(true); tb710fu_lpm_init_boot();
+        customTicks = true;
+        for (uint32_t i = 0u; i < 1000u; ++i) {
+            if (mode == 0) mockTicks = 0u;
+            else if (mode == 1) mockTicks = 50ull * kSec;
+            else if (mode == 2) mockTicks = (2000ull - i) * kSec;
+            else if (mode == 3) mockTicks = (i & 1u) ? 50ull * kSec : 100ull * kSec;
+            else if (mode == 4) mockTicks = (i & 1u) ? 0u : 100ull * kSec;
+            else mockTicks = kSec + i * (kSec - 1ull);
+            onPmicIrq(nullptr);
+            assert(gPmicIdleRun == i + 1u);
+            assert((pmicRoute() == PmicStorm) == (i == 999u));
+        }
+        assert(spiMaskCalls == 1u && !gSleepForceWakeSpi && !selectedWakeIrq());
+    }
+
+    // Large gaps saturate at zero without underflow; post-UINT64_MAX wraps do not credit.
+    reset(true); tb710fu_lpm_init_boot();
+    customTicks = true; mockTicks = kSec;
+    for (uint32_t i = 0u; i < 10u; ++i) { onPmicIrq(nullptr); mockTicks += 1000ull; }
+    assert(gPmicIdleRun == 10u);
+    mockTicks += 5ull * kSec; onPmicIrq(nullptr);
+    assert(gPmicIdleRun == 6u);
+    mockTicks = UINT64_MAX; onPmicIrq(nullptr);
+    assert(pmicRoute() == PmicArmed && gPmicIdleRun == 1u && gPmicIdleTick == UINT64_MAX);
+    mockTicks = kSec; onPmicIrq(nullptr);
+    assert(gPmicIdleRun == 2u && gPmicIdleTick == UINT64_MAX);
+
+    // Positive key/alarm latches clear run and timestamp without calling qtimerTicks.
+    for (int kind = 0; kind < 2; ++kind) {
+        reset(true); tb710fu_lpm_init_boot();
+        customTicks = true; mockTicks = 100ull * kSec;
+        for (uint32_t i = 0u; i < 999u; ++i) onPmicIrq(nullptr);
+        assert(gPmicIdleRun == 999u && gPmicIdleTick == 100ull * kSec);
+        const unsigned callsBefore = qtimerCalls;
+        if (kind == 0) keyIrqStatus = 0x80u; else alarmIrqStatus = 0x02u;
+        onPmicIrq(nullptr);
+        assert(gPmicIdleRun == 0u && gPmicIdleTick == 0u && qtimerCalls == callsBefore);
+        assert((kind == 0 ? gPmicKeyHits : gPmicAlarmHits) == 1u && pmicRoute() == PmicArmed);
+        keyIrqStatus = alarmIrqStatus = 0u;
+        mockTicks = 50ull * kSec; onPmicIrq(nullptr);
+        assert(gPmicIdleRun == 1u && gPmicIdleTick == 50ull * kSec && pmicRoute() == PmicArmed);
+    }
+
+    // Verified masked wake clears both idle run and timestamp.
+    reset(true); tb710fu_lpm_init_boot();
+    customTicks = true; mockTicks = 100ull * kSec;
+    for (uint32_t i = 0u; i < 999u; ++i) onPmicIrq(nullptr);
+    assert(gPmicIdleRun == 999u && gPmicIdleTick == 100ull * kSec);
+    tb710fu_lpm_before_sleep(); assert(!tickSuspendHook());
+    tb710fu_lpm_enter_masked();
+    keyIrqStatus = 0x80u;
+    assert(tb710fu_lpm_exit_masked() == 1 && gPmicIdleRun == 0u && gPmicIdleTick == 0u);
+    tb710fu_lpm_after_wake();
+    onPmicIrq(nullptr);
+    assert(pmicRoute() == PmicArmed && gPmicIdleRun == 1u && !spiMaskCalls);
 }
 """
         )

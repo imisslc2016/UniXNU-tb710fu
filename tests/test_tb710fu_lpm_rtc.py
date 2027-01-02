@@ -30,6 +30,7 @@ uint32_t gSpmiApids = 16u, keySt = 0u, almSt = 0u, intrWord = 0u;
 volatile int32_t gAlarmRc = 1, gUfsUnparkRc = 1;
 volatile uint32_t gPmicForeign = 0u, gPmicForeignLast = 0u, gPmicWakeReason = 0u;
 volatile uint32_t gPmicIdleRun = 0u, gVotesActive = 0u;
+uint64_t gPmicIdleTick = 0;
 struct { bool parked; } gUfsState = {};
 void tcsSetsOff() {}
 int ufsUnpark() { return 0; }

@@ -80,6 +80,7 @@ int spmiWrite8(volatile uint8_t *chn, uint8_t, uint8_t) {
     return fault == "rtc" ? -4 : 0;
 }
 int spmiAlarmOff() { return 0; }
+inline uint64_t qtimerTicks() { return 0u; }
 int armcpu_spi_mask(uint32_t id, bool mask) { assert(id == kWakeSpiPmic && mask); return 0; }
 void armcpu_sleep_drop_wake_spi(uint32_t id) { assert(id == kWakeSpiPmic && fault == "storm"); }
 int armcpu_spi_attach(uint32_t id, bool edge, void (*fn)(void *), void *ctx, uint32_t *, uint64_t *) {

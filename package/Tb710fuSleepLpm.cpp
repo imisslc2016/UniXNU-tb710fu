@@ -225,6 +225,7 @@ volatile uint32_t gPmicAlarmHits = 0u;
 volatile uint32_t gPmicForeign = 0u;
 volatile uint32_t gPmicForeignLast = 0u;
 volatile uint32_t gPmicIdleRun = 0u;
+volatile uint64_t gPmicIdleTick = 0u;
 volatile uint32_t gPmicWakeReason = 0u; // 1=power key, 2=rtc alarm
 volatile int32_t gAlarmRc = 1;
 volatile int32_t gAlarmTestRc = 1;
@@ -419,6 +420,8 @@ void dropForeign() {
     }
 }
 
+inline uint64_t qtimerTicks();
+
 void onPmicIrq(void *) {
     gPmicIrqs = gPmicIrqs + 1u;
     uint32_t k = 0u, a = 0u;
@@ -444,9 +447,21 @@ void onPmicIrq(void *) {
     if (k == 0u && a == 0u) dropForeign();
     if (k != 0u || a != 0u) {
         gPmicIdleRun = 0u;
+        gPmicIdleTick = 0u;
     } else {
-        const uint32_t run = gPmicIdleRun + 1u;
-        gPmicIdleRun = run;
+        // Do not permanently lose PON wake just because empty IRQs
+        // accumulate over hours. Retire one event per whole quiet second.
+        // Keep the full count on short gaps and on a stalled/rewound clock.
+        constexpr uint64_t second = 19200000ull;
+        const uint64_t now = qtimerTicks();
+        const uint64_t last = gPmicIdleTick;
+        uint32_t run = gPmicIdleRun;
+        if (run && last && now > last) {
+            const uint64_t elapsed = (now - last) / second;
+            run = elapsed >= run ? 0u : run - static_cast<uint32_t>(elapsed);
+        }
+        if (!run || now > last) gPmicIdleTick = now;
+        gPmicIdleRun = ++run;
         if (run >= 1000u) {
             (void)armcpu_spi_mask(kWakeSpiPmic, true);
             __atomic_store_n(&gPmicRoute, PmicStorm, __ATOMIC_RELEASE);
@@ -1469,6 +1484,7 @@ extern "C" int tb710fu_lpm_exit_masked(void) {
         // A handled wake breaks the empty IRQ run, even if its subsequent
         // unmasked interrupt arrives after both latches have been cleared.
         gPmicIdleRun = 0u;
+        gPmicIdleTick = 0u;
     }
     if (gVotesActive) {
         tcsSetsOff();
