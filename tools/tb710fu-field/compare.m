@@ -261,6 +261,7 @@ static NSDictionary *idleInterval(NSDictionary *a, NSDictionary *b) {
     // Older kernels do not stamp the completed publication. Accept two
     // legacy endpoints, never a partial stamp or a pair of mixed vintages.
     NSNumber *age0 = nil, *age1 = nil;
+    double gaugeSeconds = elapsed;
     NSString *seal = @"Tb710fuPowerSampleContinuousMs", *up = @"Tb710fuPowerSampleAwakeMs";
     if (x[seal] || x[up] || y[seal] || y[up]) {
         NSNumber *s0 = unsignedField(x, seal, exact), *s1 = unsignedField(y, seal, exact);
@@ -275,6 +276,7 @@ static NSDictionary *idleInterval(NSDictionary *a, NSDictionary *b) {
             fabs(d0 - v0) > 2 || fabs(d1 - v1) > 2) return nil;
         age0 = @((uint64_t)d0);
         age1 = @((uint64_t)d1);
+        gaugeSeconds = (s1.doubleValue - s0.doubleValue) / 1000.0;
     }
     NSNumber *r0 = counter(x, @"gauge.RemainingCapacity"), *r1 = counter(y, @"gauge.RemainingCapacity");
     NSNumber *f0 = counter(x, @"gauge.FullChargeCapacity"), *f1 = counter(y, @"gauge.FullChargeCapacity");
@@ -283,7 +285,7 @@ static NSDictionary *idleInterval(NSDictionary *a, NSDictionary *b) {
     if (r0 && r1 && f0.unsignedIntValue && f1.unsignedIntValue &&
         r0.unsignedIntValue <= f0.unsignedIntValue && r1.unsignedIntValue <= f1.unsignedIntValue) {
         loss = @(r0.longLongValue - r1.longLongValue);
-        if (loss.longLongValue > 0) rate = @(loss.doubleValue * 3600.0 / elapsed);
+        if (loss.longLongValue > 0) rate = @(loss.doubleValue * 3600.0 / gaugeSeconds);
     }
     if (p0 && p1) points = @(p0.intValue - p1.intValue);
     if (!loss && !points) return nil;
@@ -297,6 +299,7 @@ static NSDictionary *idleInterval(NSDictionary *a, NSDictionary *b) {
              @"penSleep":penInterval(a[@"penSleep"], b[@"penSleep"]) ?: NSNull.null,
              @"idleStats":idleCounters(a[@"idleStats"], b[@"idleStats"]) ?: NSNull.null,
              @"seconds":@(elapsed), @"awake_seconds":@(awake), @"reported_sleep_seconds":@(elapsed - awake),
+             @"gauge_seconds":@(gaugeSeconds),
              @"wall_seconds":@(wall), @"gauge_loss_mah":loss ?: NSNull.null,
              @"sample_age_start_ms":age0 ?: NSNull.null, @"sample_age_end_ms":age1 ?: NSNull.null,
              @"interval_mah_per_hour":rate ?: NSNull.null, @"gauge_loss_points":points ?: NSNull.null,
@@ -622,7 +625,8 @@ static void idleTest(void) {
     assert(noStandby[@"sleepResidency"] == NSNull.null && [noStandby[@"gauge_loss_mah"] isEqual:@120]);
     [b removeObjectForKey:@"sleepResidency"];
     puts("PASS sleep residency: multi-cycle, zero/rounding, per-channel and whole-group rejection");
-    assert([out[@"gauge_loss_mah"] isEqual:@120] && [out[@"interval_mah_per_hour"] isEqual:@60]);
+    assert([out[@"gauge_loss_mah"] isEqual:@120] && [out[@"seconds"] isEqual:@7200] &&
+           [out[@"gauge_seconds"] isEqual:@7200] && [out[@"interval_mah_per_hour"] isEqual:@60]);
     assert([out[@"gauge_loss_points"] isEqual:@2] && [out[@"system_percent_end"] isEqual:@77]);
     assert(out[@"sample_age_start_ms"] == NSNull.null && out[@"sample_age_end_ms"] == NSNull.null);
     NSMutableDictionary *first = [row mutableCopy], *stamped = [a mutableCopy];
@@ -635,6 +639,29 @@ static void idleTest(void) {
     last[@"Tb710fuPowerSampleAwakeMs"] = @76000;
     NSDictionary *fresh = idleInterval(stamped, b);
     assert([fresh[@"sample_age_start_ms"] isEqual:@5000] && [fresh[@"sample_age_end_ms"] isEqual:@4000]);
+    assert([fresh[@"seconds"] isEqual:@7200] && [fresh[@"gauge_seconds"] isEqual:@7201]);
+    assert(fabs([fresh[@"interval_mah_per_hour"] doubleValue] - 120.0 * 3600.0 / 7201.0) < 1e-9);
+    first[@"Tb710fuPowerSampleContinuousMs"] = @4999940000ull;
+    first[@"Tb710fuPowerSampleAwakeMs"] = @0;
+    last[@"Tb710fuPowerSampleContinuousMs"] = @5007200000ull;
+    last[@"Tb710fuPowerSampleAwakeMs"] = @80000;
+    NSDictionary *longer = idleInterval(stamped, b);
+    assert([longer[@"sample_age_start_ms"] isEqual:@60000] && [longer[@"sample_age_end_ms"] isEqual:@0]);
+    assert([longer[@"seconds"] isEqual:@7200] && [longer[@"gauge_seconds"] isEqual:@7260]);
+    assert(fabs([longer[@"interval_mah_per_hour"] doubleValue] - 120.0 * 3600.0 / 7260.0) < 1e-9);
+    NSMutableDictionary *bLong = [b mutableCopy];
+    bLong[@"clocks"] = @{@"continuousMs":@5007200000ull, @"awakeMs":@140000};
+    first[@"Tb710fuPowerSampleContinuousMs"] = @5000000000ull;
+    first[@"Tb710fuPowerSampleAwakeMs"] = @60000;
+    last[@"Tb710fuPowerSampleContinuousMs"] = @5007140000ull;
+    last[@"Tb710fuPowerSampleAwakeMs"] = @80000;
+    NSDictionary *shorter = idleInterval(stamped, bLong);
+    assert([shorter[@"sample_age_start_ms"] isEqual:@0] && [shorter[@"sample_age_end_ms"] isEqual:@60000]);
+    assert([shorter[@"seconds"] isEqual:@7200] && [shorter[@"gauge_seconds"] isEqual:@7140]);
+    assert(fabs([shorter[@"interval_mah_per_hour"] doubleValue] - 120.0 * 3600.0 / 7140.0) < 1e-9);
+    first[@"Tb710fuPowerSampleContinuousMs"] = @4999995000ull;
+    first[@"Tb710fuPowerSampleAwakeMs"] = @55000;
+    last[@"Tb710fuPowerSampleContinuousMs"] = @5007196000ull;
     last[@"Tb710fuPowerSampleAwakeMs"] = @79000;
     assert(!idleInterval(stamped, b)); // last gauge was published before a short sleep
     last[@"Tb710fuPowerSampleAwakeMs"] = @76000;
@@ -642,6 +669,17 @@ static void idleTest(void) {
         last[@"Tb710fuPowerSampleContinuousMs"] = bad;
         assert(!idleInterval(stamped, b));
     }
+    NSMutableDictionary *bShort = [b mutableCopy];
+    bShort[@"timestamp"] = @"2026-01-01T00:01:00.000Z";
+    bShort[@"clocks"] = @{@"continuousMs":@5000060000ull, @"awakeMs":@120000};
+    first[@"Tb710fuPowerSampleContinuousMs"] = @4999990000ull;
+    first[@"Tb710fuPowerSampleAwakeMs"] = @50000;
+    last[@"Tb710fuPowerSampleContinuousMs"] = @4999990000ull;
+    last[@"Tb710fuPowerSampleAwakeMs"] = @50000;
+    assert(!idleInterval(stamped, bShort)); // non-advancing stamp (s1 == s0)
+    last[@"Tb710fuPowerSampleContinuousMs"] = @4999989000ull;
+    last[@"Tb710fuPowerSampleAwakeMs"] = @49000;
+    assert(!idleInterval(stamped, bShort)); // reversed stamp (s1 < s0)
     [last removeObjectForKey:@"Tb710fuPowerSampleContinuousMs"];
     [last removeObjectForKey:@"Tb710fuPowerSampleAwakeMs"];
     for (NSString *k in @[@"ExternalConnected", @"AppleRawExternalConnected", @"IsCharging"]) {
@@ -660,7 +698,8 @@ static void idleTest(void) {
     last[@"gauge"] = @{@"StateOfCharge":@0};
     last[@"AppleRawCurrentCapacity"] = @3800;
     out = idleInterval(a, b);
-    assert(out[@"gauge_loss_mah"] == NSNull.null && [out[@"gauge_loss_points"] isEqual:@80]);
+    assert(out[@"gauge_loss_mah"] == NSNull.null && [out[@"gauge_seconds"] isEqual:@7200] &&
+           [out[@"gauge_loss_points"] isEqual:@80]);
     last[@"gauge"] = row[@"gauge"];
     assert(idleInterval(a, b)[@"interval_mah_per_hour"] == NSNull.null);
     for (NSString *key in @[@"boot", @"kernel", @"powerMode", @"boardEvidence", @"clocks", @"power"]) {

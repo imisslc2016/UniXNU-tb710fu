@@ -66,8 +66,11 @@ over SSH or CDC during the interval.
 
 The interval must stay within one boot, kernel and power mode. The tool checks
 external power and charging independently, rejects a changed USB event counter,
-and requires a new power cycle. Two endpoints alone cannot rule out unreported
-power changes in between. Keep `pmset -g batt` and the relevant sleep/wake
+and requires a new power cycle. Check `notifyQueued` and `notifyReplied` in
+each power row. An unchanged event count carries little weight if setup
+failed or was never acknowledged. Keep the cable disconnected throughout.
+Two endpoints alone cannot rule out unreported power changes in between.
+Keep `pmset -g batt` and the relevant sleep/wake
 times from `pmset -g log` locally for comparison.
 
 With the timestamped battery driver, the full registry read includes the awake and
@@ -170,8 +173,13 @@ against an independent clock, especially on builds missing wake-time clock
 correction. Wall and continuous intervals must agree within two seconds.
 Use the `gauge` readings from the per-cycle BatteryData dictionary. A missing
 raw sample leaves mAh fields null even when an older top-level value exists.
-`interval_mah_per_hour` uses positive net mAh loss over the **whole interval**,
-including transitions. A flat or rising reading gives no discharge rate.
+`interval_mah_per_hour` divides positive net mAh loss by the entire gauge
+interval in hours, including transitions. For two stamped endpoints,
+`gauge_seconds` measures the time between completed battery publications
+(`Tb710fuPowerSampleContinuousMs`). The `seconds` field measures the time
+between snapshot commands. With two older snapshots, both ages are null and
+`gauge_seconds` falls back to `seconds`. A flat or rising reading gives no
+discharge rate.
 Repeat long runs and compare intervals with similar awake time and starting
 charge. The driver reports whole mAh. Each kernel needs its own pair.
 
