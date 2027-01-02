@@ -1925,6 +1925,7 @@ void dcvsWorker(void *, wait_result_t)
     uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
     bool watching = false;
     int burstMode = -1;
+    int quietMode = -1;
     for (;;) {
         if (idleSleepMs == 1000u)
             __atomic_fetch_add(&gDcvsDarkWaits, 1u, __ATOMIC_RELAXED);
@@ -1932,7 +1933,9 @@ void dcvsWorker(void *, wait_result_t)
                               watching ? &gDcvsIdleArmed : nullptr);
         const bool fromIdle = watching;
         const int measuredMode = burstMode;
+        const int previousQuietMode = quietMode;
         burstMode = -1;
+        quietMode = -1;
         if (watching) {
             __atomic_store_n(&gDcvsIdleArmed, 0u, __ATOMIC_RELEASE);
             watching = false;
@@ -2128,8 +2131,18 @@ void dcvsWorker(void *, wait_result_t)
         } else if (burstMode >= 0 ||
                    (extended && (touchBoost || (mode == TbPower::Performance && dispBoost)) && !cooling))
             idleSleepMs = 6u;
-        else if (watching) idleSleepMs = extended ? policy.idleGpuMs : 40u;
-        else idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
+        else if (watching) {
+            // Submissions, touch and policy changes interrupt this wait.
+            // Require two quiet intervals in one mode and a fresh TSENS
+            // sample before backing off inside the 128 ms peer horizon.
+            idleSleepMs = extended ? policy.idleGpuMs : 40u;
+            if (fromIdle && extended && mode != TbPower::Performance &&
+                !busyNs && !litJobs && !resetFrames && temp < kSoftTemp - 30) {
+                quietMode = mode;
+                if (sampled && previousQuietMode == mode)
+                    idleSleepMs = (mode == TbPower::Saver) ? 96u : 64u;
+            }
+        } else idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
         // If the isolated job finished, keep the original 16 ms frame
         // check. Waiting another full tick after the early sample could
         // push a 12 ms pair outside the 20 ms consecutive-frame window.

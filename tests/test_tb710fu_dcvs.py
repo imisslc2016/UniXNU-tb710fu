@@ -41,9 +41,9 @@ struct Tick {
 enum Fault { NoFault, CounterFault, VoteFault };
 struct Device {
     Tick ticks[96];
-    unsigned pos, limit, level, busyPct, submits, retired, stalls, temperatures;
+    unsigned pos, limit, level, busyPct, submits, retired, stalls, temperatures, wakeups;
     uint32_t counter;
-    uint64_t now;
+    uint64_t now, touchMach;
     int mode, temp;
     bool dark, unknown, badTemp, terminated;
     Fault fault;
@@ -90,9 +90,9 @@ bool readGpuTemperature(uintptr_t, int &t) {
 }
 uint64_t mach_absolute_time() { return s.now; }
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) { *out = t; }
-extern "C" uint64_t tb710fu_touch_last_mach() { return 0; }
+extern "C" uint64_t tb710fu_touch_last_mach() { return s.touchMach; }
 extern "C" bool tb710fu_backlight_is_off() { return s.dark; }
-void thread_wakeup(event_t) {}
+void thread_wakeup(event_t) { ++s.wakeups; }
 void clear_wait(int, int) { s.now += 1000; }
 int assert_wait_timeout(event_t, int, unsigned ms, int) {
     if (s.pos == s.limit) throw Stop{};
@@ -537,6 +537,109 @@ int main() {
     assert(!s.ticks[6].blocked && !s.ticks[6].render);
     assert(!gGpuSleepAck);
     assert(s.ticks[7].wait == 6 && !s.ticks[8].busy && !s.ticks[8].smooth);
+}
+""")
+
+    def test_lit_quiet_wait_extension_and_exclusions(self):
+        replay(r"""
+enum Case { Warm, Busy, Unknown, Forced, NoBcl, BadTemp };
+Case scenario;
+int warmTemp;
+int main() {
+    for (int mode : {TbPower::Balanced, TbPower::Saver, TbPower::Performance}) {
+        init(7);
+        s.mode = mode;
+        run();
+        const unsigned base = TbPower::policies[mode].idleGpuMs;
+        const unsigned deep = mode == TbPower::Balanced ? 64u : (mode == TbPower::Saver ? 96u : base);
+        const unsigned first = mode == TbPower::Saver ? 3u : 4u;
+        assert(s.ticks[0].wait == 16u);
+        for (unsigned i = 1; i < first; ++i) assert(s.ticks[i].wait == base);
+        for (unsigned i = first; i < 7; ++i) assert(s.ticks[i].wait == deep);
+        assert(gDcvsPeerThermal.ready(s.now, 128000000ull));
+        assert(s.ticks[6].level == 1u && !s.ticks[6].render);
+    }
+    init(10);
+    s.mode = TbPower::Balanced;
+    s.onBlock = [] {
+        if (s.pos == 5) s.mode = TbPower::Saver;
+        if (s.pos == 7) s.mode = TbPower::Balanced;
+    };
+    run();
+    assert(s.ticks[4].wait == 64u && s.ticks[5].wait == 64u && s.ticks[6].wait == 96u);
+    assert(s.ticks[7].wait == 32u && s.ticks[8].wait == 32u && s.ticks[9].wait == 64u);
+    init(12);
+    s.mode = TbPower::Balanced;
+    s.onBlock = [] {
+        if (s.pos != 5) return;
+        assert(s.ticks[4].wait == 64u);
+        tb710fu_a750_sleep_prepare();
+    };
+    s.onEnqueue = [] {
+        if (s.pos != 6) return;
+        assert(gpuSleepCycle() == 1u && gGpuSleepAck == 1u);
+        tb710fu_a750_sleep_resume();
+    };
+    run();
+    assert(s.ticks[5].wait == 2000u && !s.ticks[5].blocked && s.ticks[6].wait == 6u && s.ticks[7].wait == 16u);
+    assert(s.ticks[8].wait == 32u && s.ticks[9].wait == 32u && s.ticks[10].wait == 32u && s.ticks[11].wait == 64u);
+    for (int mode : {TbPower::Balanced, TbPower::Saver}) {
+        const unsigned base = TbPower::policies[mode].idleGpuMs;
+        warmTemp = TbPower::thermalPolicy(mode).gpuSoftTemp - 30;
+        for (Case c : {Warm, Busy, Unknown, Forced, NoBcl, BadTemp}) {
+            init(8);
+            s.mode = mode;
+            scenario = c;
+            s.onBlock = [] {
+                if (s.pos != 1) return;
+                if (scenario == Warm) s.temp = warmTemp;
+                if (scenario == Busy) s.busyPct = 1;
+                if (scenario == Unknown) s.unknown = true;
+                if (scenario == Forced) gDcvsForceLevel = 1;
+                if (scenario == NoBcl) gDcvsBcl = 2;
+                if (scenario == BadTemp) s.badTemp = true;
+            };
+            run();
+            const unsigned expect = (c == Warm || c == Busy) ? base : (c == NoBcl ? 40u : 16u);
+            if (c == BadTemp) assert(s.ticks[1].wait == base);
+            for (unsigned i = (c == BadTemp ? 2u : 1u); i < 8; ++i) assert(s.ticks[i].wait == expect);
+        }
+    }
+}
+""")
+
+    def test_lit_quiet_wait_wakeups(self):
+        replay(r"""
+int main() {
+    init(9);
+    s.mode = TbPower::Balanced;
+    s.onBlock = [] {
+        if (s.pos == 6) {
+            assert(s.ticks[5].wait == 64u && gDcvsIdleArmed);
+            const unsigned w = s.wakeups;
+            s.ticks[5].blocked = 12;
+            submit(false);
+            assert(s.wakeups > w && !gDcvsIdleArmed);
+        } else if (s.pos == 7) s.busyPct = 100;
+    };
+    run();
+    assert(s.ticks[6].wait == 6u && s.ticks[7].level == 5u);
+    for (int mode : {TbPower::Balanced, TbPower::Saver}) {
+        init(8);
+        s.mode = mode;
+        s.onBlock = [] {
+            if (s.pos == 6) {
+                const unsigned w = s.wakeups;
+                s.ticks[5].blocked = 10;
+                s.touchMach = s.now + 10000000ull;
+                tb710fu_interaction_started(s.touchMach);
+                assert(s.wakeups > w);
+            }
+        };
+        run();
+        assert(s.ticks[5].wait == (mode == TbPower::Saver ? 96u : 64u));
+        assert(s.ticks[6].wait == 6u && s.ticks[6].level == TbPower::policies[mode].gpuFloor);
+    }
 }
 """)
 
