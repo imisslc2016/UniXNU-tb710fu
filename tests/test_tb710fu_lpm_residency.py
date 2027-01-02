@@ -42,6 +42,7 @@ uint64_t gWindowStart = 0, nowTicks = 0;
 uint32_t gWindowState = 0, rd32Calls = 0;
 Residency gResidency = {};
 constexpr uint32_t kMs = 19200u;
+constexpr uint32_t e3 = 0x0100c344u;
 struct Slot { uint32_t tag, cnt, hi, lo; int hiChurn, cntChurn; } slots[3];
 struct Sub { int rc; bool torn; uint32_t w[8]; } apssSub, adspSub;
 uint32_t smemReads, gAdspAwakeMask, gAdspWaitMs, pauses, sleepAfter, wakeAfter;
@@ -209,7 +210,6 @@ int main() {
     // An empty SMEM baseline is usable only for one fully witnessed
     // APSS interval. Cross the 32-bit low word between enter and exit.
     constexpr uint64_t start = (1ull << 32) - 40ull;
-    constexpr uint32_t e3 = 0x0100c344u;
     const Sub empty = makeSub(0, 0, 0, 0);
     const Sub first = makeSub(1, start + 20, start + 60, 40);
     auto initial = [&](Sub before, Sub after, uint32_t state = e3) {

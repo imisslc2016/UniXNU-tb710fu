@@ -904,10 +904,12 @@ int main() {
 #include <limits>
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns * 192ull / 10000ull; }
 """ + section("void registerPerfControl(", "void setL3Level(") + r"""
+constexpr uint64_t minWait = 38400ull;    // 2 ms at 19.2 MHz
+constexpr uint64_t maxWait = 19200000ull; // 1 s at 19.2 MHz
+constexpr uint64_t stamp = maxWait * 2;
+
 int main() {
     using namespace TbPower;
-    constexpr uint64_t minWait = 38400ull;    // 2 ms at 19.2 MHz
-    constexpr uint64_t maxWait = 19200000ull; // 1 s at 19.2 MHz
     for (unsigned d = 0; d < kDomains; ++d) setup(d);
     // Use the sparse A720-high table where the existing cold vote differs.
     const unsigned khz[] = {480000, 710400, 1497600, 1651200, 1996800,
@@ -915,7 +917,6 @@ int main() {
     for (unsigned i = 0; i < 9; ++i) gLevels[3].khz[i] = khz[i];
     initPerfLevels(3);
     constexpr unsigned cpu = 1;
-    constexpr uint64_t stamp = maxWait * 2;
     auto dispatch = [&](unsigned d, int cls, uint64_t wait, unsigned expected,
                         int mode = Balanced, perfcontrol_event event = CONTEXT_SWITCH,
                         uint64_t tid = 91, uint64_t now = stamp) {
@@ -934,7 +935,7 @@ int main() {
     dispatch(2, ui, minWait, 3); // thresholds not initialized
     registerPerfControl();
     assert(gPerfCtlRegistered);
-    for (uint64_t w : {0ull, minWait - 1, maxWait + 1, std::numeric_limits<uint64_t>::max()}) {
+    for (uint64_t w : {uint64_t{0}, minWait - 1, maxWait + 1, std::numeric_limits<uint64_t>::max()}) {
         dispatch(2, ui, w, 3);
         assert(gPerfCswCount[cpu].started == stamp);
     }
