@@ -160,7 +160,7 @@ const TbPower::GpuSample *tb710fu_dcvs_sample() { return &gGpuSample; }
 constexpr uint64_t kMs = 1000000ull;
 uint64_t nowNs = 1000 * kMs, overrideWaitNs = 0, touchMach = 0, cpuIdleNs[kCpus] = {};
 unsigned cpuBusyPm[kCpus] = {}, lastWaitMs = 0, bwmonZoneMax[2] = {}, bwmonClears[2] = {};
-int cpuTempDeciC = 500;
+int cpuTempDeciC = 500, cpuHeldTempDeciC = 0;
 bool tsensBothBanks = true;
 void (*onNsToAbs)() = nullptr;
 uint64_t mach_absolute_time() { return nowNs; }
@@ -171,8 +171,10 @@ void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) {
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 uint64_t tb710fu_cpu_idle_mach(int c) { return cpuIdleNs[c]; }
 uint64_t tb710fu_touch_last_mach() { return touchMach; }
-int readCpuTsensDeciC(bool *bothBanks = nullptr) {
+struct CpuTsensHistory {};
+int readCpuTsensDeciC(bool *bothBanks = nullptr, CpuTsensHistory * = nullptr, int *heldMax = nullptr) {
     if (bothBanks) *bothBanks = tsensBothBanks;
+    if (heldMax) *heldMax = cpuHeldTempDeciC;
     return cpuTempDeciC;
 }
 extern "C" void tb710fu_governor_policy_changed() { assert(!governor.held && !(sleepCycle() & 1u)); }
@@ -263,6 +265,7 @@ struct ReplayGovernor {
     uint64_t bwmonElapsedNs = 0;
     uint32_t llccBwMbps = 0;
     uint32_t ddrBwMbps = 0;
+    CpuTsensHistory tsensHistory = {};
     ReplayGovernor() {
         gGpuPeerMaxAgeAbs = 128 * kMs;
         for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = tb710fu_cpu_idle_mach(static_cast<int>(c));
@@ -1896,6 +1899,33 @@ int main() {
     setT(600, -1); assert(readCpuTsensDeciC(&both) == 600 && !both);
     setT(-1, -1);  assert(readCpuTsensDeciC(&both) == 500 && !both);
     setT(600, 550); gCpuTsens1.va = 0; assert(readCpuTsensDeciC(&both) == 600 && !both);
+    // Per-sensor thermal hold: mixed hot/cold banks, recovery, faults, missing banks.
+    gCpuTsens0.va = 0x4000; gCpuTsens1.va = 0x5000;
+    auto enc = [](int t) { return (1u << 21) | (uint32_t(t) & 0xfffu); };
+    CpuTsensHistory hist{}; int held = -1;
+    setT(910, 860); tsens0[14] = enc(520); tsens1[5] = enc(510);
+    assert(readCpuTsensDeciC(&both, &hist, &held) == 910 && both && !held);
+    tsens0[3] = UINT32_MAX; tsens1[2] = 0; // all-ones & unready while other sensors stay cool
+    assert(readCpuTsensDeciC(&both) == 520 && both); // stateless read stays live
+    assert(readCpuTsensDeciC(&both, &hist, &held) == 520 && both && held == 910);
+    tsens0[3] = enc(500); // same-sensor recovery on bank0 leaves bank1 held
+    assert(readCpuTsensDeciC(&both, &hist, &held) == 520 && both && held == 860);
+    for (uint32_t bad : {enc(1500), enc(0), enc(-50)}) {
+        tsens1[2] = bad;
+        assert(readCpuTsensDeciC(&both, &hist, &held) == 520 && both && held == 860);
+    }
+    held = 999; tsens1[2] = enc(505); // recovery resets *heldMax to 0
+    assert(readCpuTsensDeciC(&both, &hist, &held) == 520 && both && !held);
+    tsens0[3] = enc(910); tsens1[2] = enc(860);
+    assert(readCpuTsensDeciC(&both, &hist, &held) == 910 && both && !held);
+    gCpuTsens0.va = 0; // missing bank0 retains bank0 held peak
+    assert(readCpuTsensDeciC(&both, &hist, &held) == 860 && !both && held == 910);
+    gCpuTsens0.va = 0x4000; gCpuTsens1.va = 0; tsens0[3] = enc(530); // missing bank1 retains bank1 held peak
+    assert(readCpuTsensDeciC(&both, &hist, &held) == 530 && !both && held == 860);
+    assert(readCpuTsensDeciC(&both) == 530 && !both);
+    gCpuTsens0.va = 0; // both banks missing: GPU fallback live temp, held peak intact
+    assert(readCpuTsensDeciC(&both, &hist, &held) == 500 && !both && held == 860);
+    gCpuTsens0.va = 0x4000; gCpuTsens1.va = 0x5000;
     // Filtered LUT: peak must target the highest filtered row, never a filtered turbo row.
     setup(2); for (unsigned i = 0; i < 8; ++i) lut[i] = (1u << 30) | (20u + 10u * i);
     lut[8] = lut[9] = (1u << 30) | (1u << 16) | 120u;
@@ -1988,6 +2018,27 @@ int main() {
     }
     cpuTempDeciC = 860; gov.tick(); assert(!gQuantumPeak.stamp); runQ(5, kUi, nowNs, nowNs + 10 * kMs, 2, 6);
     cpuTempDeciC = 859; gpuTempDeciC = 740; gov.tick(); assert(!gQuantumPeak.stamp); runQ(5, kUi, nowNs, nowNs + 10 * kMs, 2, 6);
+    // Held-max sensor history gates taper/quantum peak while gGovInputDeciC stays live.
+    cpuTempDeciC = gpuTempDeciC = 500; gPowerMode = Balanced;
+    cpuHeldTempDeciC = 839; gov.tick();
+    assert(gGovInputDeciC == 500 && !gGovTaperPm && gQuantumPeak.stamp == nowNs);
+    runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 8);
+    cpuHeldTempDeciC = 840; gov.tick();
+    assert(gGovInputDeciC == 500 && !gGovTaperPm && !gQuantumPeak.stamp);
+    runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 6);
+    cpuHeldTempDeciC = 880; gov.tick();
+    assert(gGovInputDeciC == 500 && gGovTaperPm == 500 && !gQuantumPeak.stamp);
+    runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 6);
+    cpuHeldTempDeciC = 0; gov.tick();
+    assert(gGovInputDeciC == 500 && !gGovTaperPm && gQuantumPeak.stamp == nowNs);
+    runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 8);
+    gPowerMode = Performance; gpuTempDeciC = 739;
+    cpuHeldTempDeciC = 900; gov.tick();
+    assert(gGovInputDeciC == 500 && gGovTaperPm == 500 && !gQuantumPeak.stamp);
+    runQ(5, kUi, nowNs, nowNs + 10 * kMs, 2, 6);
+    cpuHeldTempDeciC = 0; gov.tick();
+    assert(gGovInputDeciC == 500 && !gGovTaperPm && gQuantumPeak.stamp == nowNs);
+    runQ(5, kUi, nowNs, nowNs + 10 * kMs, 2, 8);
     // Mode mismatch, Saver revocation/cap, and dark panel clearing/blocking.
     cpuTempDeciC = gpuTempDeciC = 500; gPowerMode = Balanced; gov.tick();
     perfcontrol_thread_data ui{kUi, 88}, user{kIn, 89};

@@ -386,24 +386,48 @@ inline uint32_t lutKHz(uint32_t row) {
 constexpr uint64_t kCpuTsens0Base = 0xc228000ULL;
 constexpr uint64_t kCpuTsens1Base = 0xc229000ULL;
 
-int readTsensBankMaxDeciC(uintptr_t va, unsigned firstSensor, unsigned lastSensor) {
-    if (!va) return -1;
+int readTsensBankMaxDeciC(uintptr_t va, unsigned firstSensor, unsigned lastSensor,
+                          int16_t *prev = nullptr, int *heldMax = nullptr) {
     int maxDeciC = -1;
     for (unsigned s = firstSensor; s <= lastSensor; ++s) {
-        const unsigned off = 0xa0u + 4u * s;
-        uint32_t v = rd32(va, off);
-        for (unsigned t = 1u; !(v & (1u << 21)) && t < 3u; ++t) v = rd32(va, off);
-        if (v == UINT32_MAX || !(v & (1u << 21))) continue;
-        int16_t raw = static_cast<int16_t>(v & 0xfffu);
-        if (raw & 0x800) raw = static_cast<int16_t>(raw | 0xf000);
-        if (raw > -200 && raw < 1500 && raw > maxDeciC) maxDeciC = raw;
+        if (va) {
+            const unsigned off = 0xa0u + 4u * s;
+            uint32_t v = rd32(va, off);
+            for (unsigned t = 1u; !(v & (1u << 21)) && t < 3u; ++t) v = rd32(va, off);
+            // The upper half of the signed 12-bit field is negative.
+            // Only positive readings below 150 C qualify as live CPU data.
+            const int raw = static_cast<int>(v & 0xfffu);
+            if (v != UINT32_MAX && (v & (1u << 21)) && raw < 1500) {
+                if (raw > maxDeciC) maxDeciC = raw;
+                if (raw > 0) {
+                    if (prev) prev[s - firstSensor] = static_cast<int16_t>(raw);
+                    continue;
+                }
+            }
+        }
+        if (prev && heldMax && prev[s - firstSensor] > *heldMax)
+            *heldMax = prev[s - firstSensor];
     }
     return maxDeciC;
 }
 
-int readCpuTsensDeciC(bool *bothBanks = nullptr) {
-    const int t0 = readTsensBankMaxDeciC(gCpuTsens0.va, 1u, 14u);
-    const int t1 = readTsensBankMaxDeciC(gCpuTsens1.va, 1u, 5u);
+// Private to the governor thread. A cooler neighbour must not release the
+// taper when the hottest sensor drops out. Keep that sensor's last usable
+// sample as a floor until it recovers, separate from live telemetry.
+struct CpuTsensHistory {
+    static constexpr unsigned kBank0Sensors = 14u;
+    static constexpr unsigned kBank1Sensors = 5u;
+    int16_t bank0[kBank0Sensors];
+    int16_t bank1[kBank1Sensors];
+};
+
+int readCpuTsensDeciC(bool *bothBanks = nullptr, CpuTsensHistory *history = nullptr,
+                      int *heldMax = nullptr) {
+    if (heldMax) *heldMax = 0;
+    const int t0 = readTsensBankMaxDeciC(gCpuTsens0.va, 1u, CpuTsensHistory::kBank0Sensors,
+                                         history ? history->bank0 : nullptr, heldMax);
+    const int t1 = readTsensBankMaxDeciC(gCpuTsens1.va, 1u, CpuTsensHistory::kBank1Sensors,
+                                         history ? history->bank1 : nullptr, heldMax);
     if (bothBanks) *bothBanks = (t0 > 0 && t1 > 0);
     const int cpuMax = (t0 > t1) ? t0 : t1;
     return (cpuMax > 0) ? cpuMax : tb710fu_a750_temp_deci_c();
@@ -1650,6 +1674,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t bwmonElapsedNs = 0;
     uint32_t llccBwMbps = 0;
     uint32_t ddrBwMbps = 0;
+    CpuTsensHistory tsensHistory = {};
 
     for (;;) {
         if (!advertised) {
@@ -1771,7 +1796,9 @@ void governorThread(void *, wait_result_t) {
                                      tb710fu_a750_cpu_peer_ready(t, gGpuPeerMaxAgeAbs);
         const bool peerReady = peerEnabled && load.peerReady() && !highFps && gpuThermalReady;
         bool cpuTsensBoth = false;
-        const int cpuTemp = readCpuTsensDeciC(&cpuTsensBoth);
+        int heldCpuTemp = 0;
+        const int cpuTemp = readCpuTsensDeciC(&cpuTsensBoth, &tsensHistory, &heldCpuTemp);
+        const int taperTemp = heldCpuTemp > cpuTemp ? heldCpuTemp : cpuTemp;
         const int gpuTemp = tb710fu_a750_temp_deci_c();
         const auto &thermalPol = TbPower::thermalPolicy(mode);
         // Mode- and workload-aware SM8650 smooth linear thermal envelope:
@@ -1791,9 +1818,9 @@ void governorThread(void *, wait_result_t) {
         };
         const uint32_t *kHotCapKHz = hotGaming ? kHotCapGameKHz : kHotCapCpuKHz;
         const uint32_t thermalTaperPm =
-            computeCpuThermalTaperPm(cpuTemp, effWarmTemp, effHotTemp);
+            computeCpuThermalTaperPm(taperTemp, effWarmTemp, effHotTemp);
         const bool quantumPeakReady = gpuThermalReady && cpuTsensBoth &&
-                                      cpuTemp > 0 && cpuTemp < effWarmTemp - 40 &&
+                                      cpuTemp > 0 && taperTemp < effWarmTemp - 40 &&
                                       !thermalTaperPm && gpuTemp > 0 && gpuTemp < kGpuGamingDeciC;
         unsigned newlyReady = 0;
         if (!lockAwakeSample(cycle)) continue;
