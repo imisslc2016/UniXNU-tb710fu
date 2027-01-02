@@ -983,6 +983,39 @@ static void test_reclaim_polling(void)
     assert(d->configured && !d->failed);
 }
 
+static void test_reclaim_expired_cancel_quiesces(void)
+{
+    struct fixture f;
+    prepare(&f);
+    assert(start(&f, "TB710FUCDC001"));
+    struct tb710fu_dwc3 *d = &f.core;
+    struct tb710fu_cdc_poll_state cadence = {.reclaim_deadline = 3000};
+    // GET_DESCRIPTOR before CONNECT_DONE. ENDTRANSFER retires the IN
+    // transfer, but its completion event never reaches the ring.
+    setup(&f, 0x80, 6, 0x0100, 0, 18);
+    assert(f.active[1] && f.kind[1] == 5);
+    f.hold_cancel = f.cancel_retires = 1;
+    for (unsigned i = 0; i < 1000; ++i) tb710fu_dwc3_poll(d);
+    assert(!d->connected && d->ep0_recoveries == 1 && d->busy[0] && f.active[0]);
+    assert(!d->busy[1] && !f.active[1] && d->cancel_pending[1]);
+    const uint64_t deadline = d->cancel_until[1];
+    assert(deadline > d->polls && deadline - d->polls <= 4096);
+    for (unsigned i = 0; d->polls <= deadline + 24; ++i) {
+        assert(d->running && !d->failed && d->cancel_pending[1]);
+        assert(tb710fu_cdc_reclaim_active(d, d->events) == (d->polls < deadline));
+        const unsigned ms = tb710fu_cdc_poll_ms(d, &cadence, i, d->events, 3000 + i * 2, 0, 1);
+        assert(ms == (d->polls < deadline + 24 ? 2u : 20u));
+        tb710fu_dwc3_poll(d);
+    }
+    // Only the cadence changed. Reset and enumerate the same endpoints.
+    assert(d->cancel_pending[1] && !d->cancel_timeouts);
+    connect(&f, 0);
+    assert(d->connected && !d->cancel_pending[1]);
+    read_request(&f, 0x0100, 0, 18, 18);
+    configure(&f);
+    assert(d->configured && !d->failed && d->running);
+}
+
 static void test_host_handoff(void)
 {
     struct fixture fixture;
@@ -1020,6 +1053,7 @@ static void test_host_handoff(void)
 int main(void)
 {
     test_reclaim_polling();
+    test_reclaim_expired_cancel_quiesces();
     test_host_handoff();
     test_enumeration_and_normal_host_reset();
     test_full_speed_and_bounded_control_strings();

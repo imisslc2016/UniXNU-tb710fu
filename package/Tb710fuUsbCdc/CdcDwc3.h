@@ -137,8 +137,11 @@ static inline int tb710fu_cdc_reclaim_active(const struct tb710fu_dwc3 *d,
     if (d->connected || d->events != events_before || d->panic_mode ||
         d->phase != TB710FU_DWC3_SETUP_PHASE || d->setup_pending || !d->busy[0])
         return 1;
+    // A lost ENDTRANSFER event can leave an unused IN endpoint marked
+    // pending. Stop fast polling at its deadline without changing ownership.
     for (unsigned ep = 0; ep < 6; ++ep) {
-        if ((ep && d->busy[ep]) || d->cancel_pending[ep] ||
+        if ((ep && d->busy[ep]) ||
+            (d->cancel_pending[ep] && (!d->cancel_until[ep] || d->polls < d->cancel_until[ep])) ||
             (d->stale[ep] && d->polls < d->stale_until[ep])) return 1;
     }
     return 0;
