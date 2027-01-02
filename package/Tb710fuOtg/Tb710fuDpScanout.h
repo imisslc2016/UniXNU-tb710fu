@@ -19,6 +19,8 @@
 #include "../Tb710fuDpApi.h"
 #include "Tb710fuDpDsc.h"
 
+extern "C" void tb710fu_governor_policy_changed(void);
+
 namespace DpScanout {
 
 constexpr uint64_t kDpuBase  = 0x0ae01000ULL;
@@ -701,6 +703,7 @@ static bool stop() {
     gScanout.stopTimeoutLogged = 0u;
     __atomic_store_n(&gScanout.active, 0u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gScanout.stopping, 0u, __ATOMIC_SEQ_CST);
+    tb710fu_governor_policy_changed();
     return true;
 }
 
@@ -960,6 +963,7 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     __atomic_store_n(&gScanout.liveFlips, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gScanout.stopping, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gScanout.active, 1u, __ATOMIC_RELEASE);
+    tb710fu_governor_policy_changed();
 
     if (quad) printf("TB710FU DP Scanout: CTL_4/LM0-3/DMA2-5/DSC0-3/INTF_0 active 3840x2160@120Hz\n");
     else printf("TB710FU DP Scanout: CTL_4/LM_4%s/DMA%u%s/INTF_0 active %ux%u@%uHz (iova=0x%x blk=%d pctl=0x%x)\n",

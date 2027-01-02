@@ -62,16 +62,16 @@ uint32_t native_gpu_dcvs[4];
 bool gGraphicsLive = true;
 """, stamps, section("uint32_t gDcvsState =", "struct GpuLlccSliceState"),
             section("static volatile uint32_t gGpuResetting", "static void discardDcvsHistory()"), r"""
-enum Scenario { Quiet, BeforeArm, AfterSnapshot, Enqueue, Blocked, Dark, Blank, Relight,
-                RelightBurst, BetweenPolls, Standby, Reset, Pending, Locked, Touch, Busy,
-                Forced, Hot, Display, Consecutive, NoBcl };
+enum Scenario { Quiet, BeforeArm, AfterSnapshot, Enqueue, Blocked, DpBlocked, Dark, Blank,
+                DpOff, Relight, RelightBurst, BetweenPolls, Standby, DpStandby, Reset, Pending,
+                Locked, Touch, Busy, Forced, Hot, Display, Consecutive, NoBcl };
 struct Stop {};
 struct {
     Scenario test;
     int mode;
     uint64_t now;
     unsigned step, waits[3], issued, wakes, early, votes, writes;
-    bool dark;
+    bool dark, dpActive;
 } s;
 struct IOMemoryMap { uintptr_t getVirtualAddress() { return 1; } void release() {} } map;
 IOMemoryMap *mapMmio(uint64_t, int) { return &map; }
@@ -96,6 +96,7 @@ void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) { *out = t; }
 extern "C" uint64_t tb710fu_touch_last_mach() { return s.test == Touch ? s.now : 0; }
 extern "C" bool tb710fu_cpu_frame_idle() { return true; }
 extern "C" bool tb710fu_backlight_is_off() { return s.dark; }
+extern "C" bool tb710fu_dp_dpu_is_active() { return s.dpActive; }
 void thread_wakeup(event_t e) { assert(e == &gInteractionStart); ++s.wakes; }
 void clear_wait(int, int) { ++s.early; }
 """, section('extern "C" void tb710fu_a750_job_submitted(void)',
@@ -120,7 +121,7 @@ void cpuFrameWindows() {
 """, cursor, r"""
     auto sample = [&] {
         const uint64_t t = s.now += ns;
-        const bool screenOff = s.dark;
+        const bool screenOff = tb710fu_displays_off();
 """, frames, r"""
     };
     submit(); sample();
@@ -135,9 +136,15 @@ void cpuFrameWindows() {
     assert(!frameEnd && !highFpsEnd);         // Late dark work during an idle wait.
     s.dark = true; burst(); s.dark = false; burst(); sample();
     assert(frameEnd > s.now && highFpsEnd > s.now);
+    s.dark = true; sample();
+    assert(!frameEnd && !highFpsEnd);
+    s.dpActive = true; submit(); sample();
+    assert(frameEnd > s.now && !highFpsEnd);  // DP alone keeps submissions lit.
+    s.dpActive = false; burst(); sample();
+    assert(!frameEnd && !highFpsEnd);         // Disabling DP restores dark reset.
 }
 bool native_adreno_fences(uint32_t *sub, uint32_t *ret) {
-    if (s.dark || s.test == Touch || s.test == Busy || s.test == Forced || s.test == Hot)
+    if (tb710fu_displays_off() || s.test == Touch || s.test == Busy || s.test == Forced || s.test == Hot)
         assert(!gDcvsIdleArmed);
     *sub = s.issued;
     *ret = s.issued - (s.test == Pending);
@@ -155,13 +162,14 @@ void thread_block(int) {
     if (s.step == 1 && (s.test == BeforeArm || s.test == BetweenPolls)) submit();
     if (s.step <= 2 && s.test == Consecutive) submit();
     if (s.step == 2) {
-        if (s.test == Blocked) { burst(); return; }
+        if (s.test == Blocked || s.test == DpBlocked) { burst(); return; }
         if (s.test == BetweenPolls) { s.dark = true; burst(); s.dark = false; submit(); }
         if (s.test == Display) { ++s.now; native_adreno_display_fence_wait(); return; }
         if (s.test == Blank) s.dark = true;
-        if (s.test == Standby) gGpuSleepCycle = 1;
+        if (s.test == DpOff) s.dpActive = false;
+        if (s.test == Standby || s.test == DpStandby) gGpuSleepCycle = 1;
         if (s.test == Reset) gGpuResetting = 1;
-        if (s.dark || (gGpuSleepCycle & 1u) || gGpuResetting) {
+        if (tb710fu_displays_off() || (gGpuSleepCycle & 1u) || gGpuResetting) {
             burst();
             if (!gGpuResetting) native_adreno_display_fence_wait();
             assert(!s.wakes && !gDcvsDisplayWaitMach);
@@ -169,7 +177,7 @@ void thread_block(int) {
         if (s.test == Pending || s.test == Locked || s.test == Touch ||
             s.test == Busy || s.test == Forced || s.test == Hot) assert(!gDcvsIdleArmed);
     }
-    if (s.step == 3 && s.test == Standby) assert(gGpuSleepAck && !gDcvsIdleArmed);
+    if (s.step == 3 && (s.test == Standby || s.test == DpStandby)) assert(gGpuSleepAck && !gDcvsIdleArmed);
     if (s.step == 3 && (s.test == Relight || s.test == RelightBurst)) {
         // Include dark work accepted after the last screen-off sample.
         if (s.mode == TbPower::Performance) burst();
@@ -191,7 +199,9 @@ void IOSleep(unsigned ms) {
 void check(Scenario test, unsigned second, int mode = TbPower::Balanced) {
     s = {}; s.test = test; s.mode = mode; s.now = 1000000000; s.issued = 20;
     const bool relight = test == Relight || test == RelightBurst;
-    s.dark = test == Dark || relight;
+    const bool dp = test == DpBlocked || test == DpOff || test == DpStandby;
+    s.dark = test == Dark || relight || dp;
+    s.dpActive = dp;
     gInteractionStart = gDcvsDisplayWaitMach = 0;
     gDcvsIdleArmed = 0;
     gGpuResetting = gGpuSleepCycle = gGpuSleepAck = 0;
@@ -201,10 +211,11 @@ void check(Scenario test, unsigned second, int mode = TbPower::Balanced) {
     assert(s.waits[0] == 16 && s.waits[1] == second);
     assert(s.writes == s.issued - 20);
     assert(s.early == (test == AfterSnapshot || test == Enqueue));
-    assert(s.wakes == (s.early || test == Blocked || test == Display || relight));
-    if (s.early || test == Blocked) assert(s.waits[2] == 16);
-    if (test == Standby) assert(s.waits[2] == 2000);
-    if (test == Dark || test == Blank || test == Relight) assert(s.waits[2] == 1000 && !s.votes);
+    assert(s.wakes == (s.early || test == Blocked || test == DpBlocked || test == Display || relight));
+    if (s.early || test == Blocked || test == DpBlocked) assert(s.waits[2] == 16);
+    if (test == DpBlocked) assert(s.votes);
+    if (test == Standby || test == DpStandby) assert(s.waits[2] == 2000);
+    if (test == Dark || test == Blank || test == DpOff || test == Relight) assert(s.waits[2] == 1000 && !s.votes);
     if (test == RelightBurst) assert(s.waits[2] == 1000 && s.votes);
     if (test == BetweenPolls) assert(!s.votes);
     if (test == Quiet) assert(s.waits[2] == second && !s.votes);
@@ -215,7 +226,8 @@ int main() {
     cpuFrameWindows();
     check(Quiet, 32); check(Quiet, 64, TbPower::Saver); check(Quiet, 24, TbPower::Performance);
     check(BeforeArm, 16); check(AfterSnapshot, 32); check(Enqueue, 32); check(Blocked, 32);
-    check(Dark, 1000); check(Blank, 32); check(Relight, 1000); check(Standby, 32); check(Reset, 32);
+    check(DpBlocked, 32); check(Dark, 1000); check(Blank, 32); check(DpOff, 32);
+    check(Relight, 1000); check(Standby, 32); check(DpStandby, 32); check(Reset, 32);
     check(Relight, 1000, TbPower::Performance); check(RelightBurst, 1000, TbPower::Performance);
     check(BetweenPolls, 16);
     check(Pending, 16); check(Locked, 16); check(Touch, 6); check(Busy, 16);

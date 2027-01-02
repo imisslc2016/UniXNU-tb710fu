@@ -75,7 +75,9 @@ IOSimpleLock locks[kDomains];
 unsigned slots[kDomains][3], writes, attempts;
 bool irqEnabled = true;
 bool dark = false;
-bool tb710fu_backlight_is_off() { return dark; }
+bool dpActive = false;
+extern "C" bool tb710fu_backlight_is_off(void) { return dark; }
+extern "C" bool tb710fu_dp_dpu_is_active(void) { return dpActive; }
 void (*beforeTry)();
 void (*insideWrite)();
 bool IOSimpleLockTryLock(IOSimpleLock *lock) {
@@ -441,6 +443,12 @@ int main() {
     dispatch(&ui); checkVote(d, 2);
     dispatch(&user, 4); checkVote(d, 4);
     dark = true;
+    dispatch(&user); checkVote(d, 0);
+    dpActive = true;
+    dispatch(&user); checkVote(d, 5);
+    perfctlStateUpdate(QUANTUM_EXPIRY, cpu, 18, 0, &user, nullptr);
+    checkVote(d, 6);
+    dpActive = false;
     dispatch(&user); checkVote(d, 0);
     dark = false;
     for (int mask = 0; mask <= LatencyMask; ++mask) {
@@ -1191,6 +1199,51 @@ int main() {
     gov.tick();
     assert(gov.submitCycle == 22 && gTouchActiveCached && gFramingCached);
     checkVote(2, 6);
+
+    // DP active with internal panel off stays interactive: full caps, lit wait,
+    // and foreground dispatch rises. Disabling DP restores dark limits; full
+    // system sleep still parks and blocks raises even while DP stays active.
+    touchMach = 0;
+    dark = true;
+    dpActive = true;
+    for (int i = 0; i < 6; ++i) {
+        overrideWaitNs = 64 * kMs;
+        gov.tick();
+    }
+    assert(!gScreenOffCached && gPerfCapLevel[2] == 8 && gPerfCapLevel[3] == 8);
+    assert(lastWaitMs == policies[Balanced].idleCpuMs);
+    checkVote(2, 0); checkVote(3, 0);
+    perfcontrol_thread_data fg{PERFCONTROL_CLASS_USER_INITIATED, 99};
+    perfctlCsw(CONTEXT_SWITCH, 5, nowNs, 0, nullptr, &fg, nullptr, nullptr);
+    checkVote(2, 3);
+    for (unsigned c = 0; c < kCpus; ++c) cpuBusyPm[c] = 800;
+    gov.tick();
+    assert(!gScreenOffCached && gPerfCapLevel[2] == 8 && gPerfCapLevel[3] == 8);
+    checkVote(2, 8); checkVote(3, 8);
+    assert(gL3.voted == 5 && gDdr.curLevel == 9);
+    tb710fu_cpu_sleep_prepare();
+    assert((sleepCycle() & 1u) && gL3.voted == 0 && gDdr.curLevel == 0);
+    checkVote(2, 0); checkVote(3, 0);
+    perfctlCsw(CONTEXT_SWITCH, 5, nowNs, 0, nullptr, &fg, nullptr, nullptr);
+    checkVote(2, 0);
+    assert(!perfctlRaise(2, 6, Balanced));
+    gov.tick();
+    assert((sleepCycle() & 1u) && !gPerfCapLevel[2] && gL3.voted == 0 && gDdr.curLevel == 0);
+    nowNs += 5 * kMs;
+    tb710fu_cpu_sleep_resume();
+    overrideWaitNs = 1 * kMs;
+    gov.tick();
+    assert(!(sleepCycle() & 1u) && !gScreenOffCached && gPerfCapLevel[2] == 8 && gPerfCapLevel[3] == 8);
+    perfctlCsw(CONTEXT_SWITCH, 5, nowNs, 0, nullptr, &fg, nullptr, nullptr);
+    checkVote(2, 3);
+    dpActive = false;
+    perfctlCsw(CONTEXT_SWITCH, 1, nowNs, 0, nullptr, &fg, nullptr, nullptr);
+    checkVote(3, 0);
+    gov.tick();
+    assert(gScreenOffCached && gPerfCapLevel[2] == 3 && gPerfCapLevel[3] == 3);
+    checkVote(2, 3); checkVote(3, 3);
+    assert(gL3.voted == 1 && gDdr.curLevel == 2 && lastWaitMs == 250);
+    dark = false;
 }
 """)
 
@@ -1588,6 +1641,9 @@ int main() {
     checkVote(2, 0); checkVote(3, 0);
     arm(Balanced, 38); noRaise(3, 1, &userT);
     dark = true; gov.tick(); assert(gScreenOffCached); checkVote(3, 0);
+    arm(Balanced, 38); noRaise(3, 1, &userT);
+    dark = true; dpActive = true; gov.tick(); assert(!gScreenOffCached); checkVote(3, gA720DispatchLevel);
+    dpActive = false;
     // The panel or power mode can change while an earlier domain is
     // committing. Cover live dispatches on both sides of that transition.
     for (bool late : {false, true}) {

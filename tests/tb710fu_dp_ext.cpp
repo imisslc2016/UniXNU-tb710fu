@@ -87,6 +87,8 @@ static std::vector<FakeRegion> gRegions;
 static bool gExtVblankEnabled = false;
 static unsigned gExtVblankEnableCalls = 0;
 static unsigned gUsb3QuiesceCalls = 0;
+static uint32_t gPolicyWakeActive = 0;
+static uint32_t gPolicyWakeInactive = 0;
 static std::vector<std::pair<uint16_t, uint8_t>> gWcdWrites;
 static std::map<uint16_t, uint8_t> gWcdRegs;
 
@@ -477,6 +479,13 @@ uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count
 #include "Tb710fuOtgDetach.h"
 #include "Tb710fuPower/QcomUcsi.h"
 
+extern "C" void tb710fu_governor_policy_changed(void) {
+    // This synchronous observer must see a committed hardware transition.
+    assert(!DpScanout::isStopping());
+    if (tb710fu_dp_dpu_is_active()) ++gPolicyWakeActive;
+    else ++gPolicyWakeInactive;
+}
+
 // Production keeps these mappings for the lifetime of the controller. The
 // host replaces the backing register regions between scenarios instead.
 static void releaseTestMappings() {
@@ -644,12 +653,14 @@ static void testDpScanout() {
     initFakeRegions();
     gExtVblankEnabled = false;
     gExtVblankEnableCalls = 0;
+    gPolicyWakeActive = gPolicyWakeInactive = 0;
     DpScanout::gScanout = {};
 
     /* 1a. Stock Android SM8650 1080p60 (hFp=0, vFp=0) golden INTF_0 register bit-exact match */
     const Tb710fuDpTiming m1080Stock = {148500u, 1920, 280, 0, 44, 1080, 45, 0, 5, 60, 0, 0, 1, 0};
     assert(DpScanout::start(m1080Stock, 0x18000000u, 1920u * 4u, false));
     assert(DpScanout::gScanout.active == 1u);
+    assert(gPolicyWakeActive == 1u && gPolicyWakeInactive == 0u);
     assert(!DpScanout::gScanout.dual);
     assert(gExtVblankEnabled);
 
@@ -748,6 +759,7 @@ static void testDpScanout() {
     assert(!gExtVblankEnabled);
     assert(mmio32(intf0 + 0x000u) == 0u);
     assert(mmio32(intf0 + 0x25cu) == 0xf000fu);
+    assert(gPolicyWakeActive == 4u && gPolicyWakeInactive == 4u);
 
     /* 4b. Second stop() after active==0 (even with mapped==true) MUST NOT touch INTF_0/CTL_4
      *     (regression test: writing INTF_0 after pixel0_clk is off causes SM8650 NoC hang!) */
@@ -756,6 +768,7 @@ static void testDpScanout() {
     assert(DpScanout::stop());
     assert(mmio32(intf0 + 0x25cu) == 0xdeadbeefu);
     assert(mmio32(ctl4 + 0x018u) == 0x12345678u);
+    assert(gPolicyWakeActive == 4u && gPolicyWakeInactive == 4u);
 
     /* 4c. Even when internal VIG0 is actively scanning UBWC4 with swapped R/B unpack pattern,
      *     external DMA4 MUST still program explicit linear BGRA8888 (0x000237ff / 0x03020001). */
@@ -767,12 +780,29 @@ static void testDpScanout() {
     assert(mmio32(dma4 + 0x034u) == 0x03020001u);
     assert(mmio32(dma4 + 0x038u) == 0x80000000u);
     DpScanout::stop();
+    assert(gPolicyWakeActive == 5u && gPolicyWakeInactive == 5u);
 
     /* 5. Ownership collision guard: if CTL_0 borrows DMA4, start() MUST refuse! */
     mmio32(0x0ae01000ULL + 0x15000u + 0x0fcu) = 0x03u | (1u << 4);
     assert(!DpScanout::start(m1080, 0x18000000u, 1920u * 4u, false));
     assert((DpScanout::gScanout.ownerGuardMask & 0x04u) != 0u);
     assert(DpScanout::gScanout.active == 0u);
+    assert(gPolicyWakeActive == 5u && gPolicyWakeInactive == 5u);
+
+    /* 6. Stop failure safety: pending stop retries while active MUST NOT wake governors. */
+    mmio32(0x0ae01000ULL + 0x15000u + 0x0fcu) = 0x03u;
+    assert(DpScanout::start(m1080, 0x18000000u, 1920u * 4u, false));
+    assert(gPolicyWakeActive == 6u && gPolicyWakeInactive == 5u);
+    Wire::bus.stalledFlush = true;
+    assert(!DpScanout::stop());
+    assert(DpScanout::isActive() && DpScanout::isStopping());
+    assert(gPolicyWakeActive == 6u && gPolicyWakeInactive == 5u);
+    Wire::bus.stalledFlush = false;
+    assert(DpScanout::stop());
+    assert(!DpScanout::isActive() && !DpScanout::isStopping());
+    assert(gPolicyWakeActive == 6u && gPolicyWakeInactive == 6u);
+    assert(DpScanout::stop());
+    assert(gPolicyWakeActive == 6u && gPolicyWakeInactive == 6u);
 
     printf("[PASS] testDpScanout (1080p60 golden INTF_0, QoS/LUT, 4K dual-pipe MERGE_3D_2, ownership guard)\n");
 }

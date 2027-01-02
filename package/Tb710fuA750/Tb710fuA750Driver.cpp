@@ -1877,7 +1877,6 @@ extern "C" bool sheng_sched_has_active_gpu_render(void)
 }
 
 extern "C" uint64_t tb710fu_touch_last_mach(void);
-extern "C" bool tb710fu_backlight_is_off(void);
 
 void dcvsWorker(void *, wait_result_t)
 {
@@ -2060,7 +2059,7 @@ void dcvsWorker(void *, wait_result_t)
         }
         bool resetFrames;
         const uint32_t litJobs = gDcvsSample.submissions.consume(litCursor, resetFrames);
-        const bool screenOn = !tb710fu_backlight_is_off();
+        const bool screenOn = !tb710fu_displays_off();
         if (resetFrames || !screenOn) lastFenceTime = highRateTime = sparseBudget = 0;
         uint64_t fenceAgeNs = 1000000000ull;
         if (lastFenceTime && now >= lastFenceTime) {
@@ -2322,7 +2321,7 @@ void dcvsWorker(void *, wait_result_t)
         // A submit racing the downvote clears the watch. governor_wait
         // rechecks it after enqueue, including a same-tick submission.
         if ((settled || completing) && watching && sameCursor && uiFloor == timing.idleFloor &&
-            target > timing.idleFloor && mode == tb710fu_power_mode() && !tb710fu_backlight_is_off() &&
+            target > timing.idleFloor && mode == tb710fu_power_mode() && !tb710fu_displays_off() &&
             __atomic_load_n(&gDcvsForceLevel, __ATOMIC_RELAXED) == forced &&
             __atomic_load_n(&gDcvsIdleArmed, __ATOMIC_ACQUIRE) &&
             gDcvsSample.submissions.snapshot() == litCursor) {
@@ -2347,7 +2346,7 @@ void dcvsWorker(void *, wait_result_t)
             if (dcvsInterrupted(cycle)) continue;
             if (target > level && (__atomic_load_n(&gDcvsForceLevel, __ATOMIC_RELAXED) != forced ||
                                    mode != tb710fu_power_mode() ||
-                                   (screenOn && tb710fu_backlight_is_off()))) continue;
+                                   (screenOn && tb710fu_displays_off()))) continue;
             if (!sendDcvsVote(target)) { native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u; break; }
             level = target;
             downshiftNs = 0;
@@ -2580,7 +2579,7 @@ extern "C" void tb710fu_a750_start(void)
 // the first submission of an idle wait. All HFI access stays on dcvsWorker.
 extern "C" void tb710fu_a750_job_submitted(void)
 {
-    const bool lit = !tb710fu_backlight_is_off() &&
+    const bool lit = !tb710fu_displays_off() &&
                      !(gpuSleepCycle() & 1u) &&
                      !__atomic_load_n(&gGpuResetting, __ATOMIC_ACQUIRE);
     gDcvsSample.submissions.record(lit);
@@ -2592,7 +2591,7 @@ extern "C" void tb710fu_a750_job_submitted(void)
 extern "C" void native_adreno_display_fence_wait(void)
 {
     // This event reaches the CPU governor too. A dark fence is not UI input.
-    if (tb710fu_backlight_is_off() || (gpuSleepCycle() & 1u)) return;
+    if (tb710fu_displays_off() || (gpuSleepCycle() & 1u)) return;
     const uint64_t now = mach_absolute_time();
     const uint64_t prev = __atomic_exchange_n(&gDcvsDisplayWaitMach, now, __ATOMIC_RELAXED);
     uint64_t gapNs = 0;

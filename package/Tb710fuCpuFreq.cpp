@@ -36,7 +36,6 @@
 extern "C" {
 extern uint64_t tb710fu_cpu_idle_mach(int cpu);
 extern uint64_t tb710fu_touch_last_mach(void);
-extern bool tb710fu_backlight_is_off(void);
 extern int tb710fu_a750_temp_deci_c(void);
 extern uint32_t tb710fu_a750_dark_waits(void);
 extern void tb710fu_wifi_idle_counts(uint32_t *, uint32_t *, uint32_t *) __attribute__((weak_import));
@@ -1016,15 +1015,15 @@ bool perfctlRaise(unsigned d, unsigned want, uint32_t sampledMode, uint32_t cycl
     const unsigned cap = __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED);
     if (want > cap) want = cap;
     const unsigned previous = __atomic_load_n(&w.demand, __ATOMIC_RELAXED);
-    // The panel can turn off between governor polls. This getter only reads
-    // the board's atomic panel flag and never takes the backlight mutex.
+    // Displays can turn off between governor polls. This helper only reads
+    // atomic display flags and never takes a display or backlight mutex.
     const bool accept = cycle == sleepCycle() &&
                         sampledMode == static_cast<uint32_t>(tb710fu_power_mode()) &&
                         sampledMode == __atomic_load_n(&gPerfModeCached, __ATOMIC_ACQUIRE) &&
                         !__atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED) &&
                         want < gLevels[d].count &&
                         want > previous &&
-                        !tb710fu_backlight_is_off();
+                        !tb710fu_displays_off();
     if (accept && !transient) {
         // A genuine new dispatch can reclaim only the unexpired portion of
         // the normal hold. A changed mode or tighter cap wins immediately.
@@ -1126,7 +1125,7 @@ bool commitDomainVote(unsigned d, unsigned want, unsigned capIdx,
     // Panel and policy edges can race both the sample and the switch.
     // Validate the optional floor here, off the common scheduler path.
     if (dispatchFloor && (mode != static_cast<uint32_t>(tb710fu_power_mode()) ||
-                          tb710fu_backlight_is_off()))
+                          tb710fu_displays_off()))
         dispatchFloor = 0;
     const bool peerRise = vote > demand && vote > dispatchFloor;
     if (dispatchFloor > vote) vote = dispatchFloor;
@@ -1152,7 +1151,7 @@ static __attribute__((noinline)) void rememberForeground(const PerfCswCounter &r
         now < run.started || now - run.started > gQueueWaitMaxAbs ||
         run.cycle != sleepCycle() || run.mode != __atomic_load_n(&gPerfModeCached, __ATOMIC_ACQUIRE) ||
         run.mode != static_cast<uint32_t>(tb710fu_power_mode()) ||
-        __atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED) || tb710fu_backlight_is_off()) return;
+        __atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED) || tb710fu_displays_off()) return;
     const PerfThreadState hint{kPerfStateMagic, run.cycle, run.threadId, now,
                                run.mode, static_cast<uint32_t>(run.cls)};
     __builtin_memcpy(off.perfctl_state, &hint, sizeof hint);
@@ -1322,7 +1321,7 @@ void perfctlCsw(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp, ui
     if (target <= want || target <= physical ||
         __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED) <= physical ||
         sampledMode != static_cast<uint32_t>(tb710fu_power_mode()) ||
-        tb710fu_backlight_is_off() || !thermalWindowReady(sampledMode, cycle, timestamp)) return;
+        tb710fu_displays_off() || !thermalWindowReady(sampledMode, cycle, timestamp)) return;
     run.lastEarlyArm = timestamp;
     run.earlyPending = true;
     *timeout_ticks = gEarlyRunAbs;
@@ -1605,7 +1604,7 @@ void governorThread(void *, wait_result_t) {
         // Sample inside a 144 Hz frame during interaction. When the panel is dark,
         // step down to 250 ms (or 1000 ms in deep idle) so noisy background daemons
         // cannot keep the governor waking at 60-125 Hz.
-        const bool darkPanel = tb710fu_backlight_is_off();
+        const bool darkPanel = tb710fu_displays_off();
         const auto &policy = TbPower::policies[tb710fu_power_mode()];
         const unsigned waitMs = darkPanel
                                     ? (deepIdle ? 1000u : 250u)
@@ -1615,7 +1614,7 @@ void governorThread(void *, wait_result_t) {
         tb710fu_governor_wait(waitMs, lastT);
         const uint64_t t = mach_absolute_time();
         const uint32_t cycle = sleepCycle();
-        const bool screenOff = tb710fu_backlight_is_off();
+        const bool screenOff = tb710fu_displays_off();
         __atomic_store_n(&gScreenOffCached, screenOff ? 1u : 0u, __ATOMIC_RELAXED);
         const uint64_t dt = t - lastT;
         lastT = t;

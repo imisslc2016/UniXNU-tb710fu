@@ -45,7 +45,7 @@ struct Device {
     uint32_t counter;
     uint64_t now, touchMach;
     int mode, temp;
-    bool dark, unknown, badTemp, terminated;
+    bool dark, dpActive, unknown, badTemp, terminated;
     Fault fault;
     void (*onBlock)();
     void (*onVote)(unsigned);
@@ -99,6 +99,7 @@ unsigned gFrameMs = 250;
         part(cpu, 'extern "C" bool tb710fu_cpu_frame_idle(void) {', 'extern "C" int tb710fu_power_mode(void) {'),
         r"""
 extern "C" bool tb710fu_backlight_is_off() { return s.dark; }
+extern "C" bool tb710fu_dp_dpu_is_active() { return s.dpActive; }
 void thread_wakeup(event_t) { ++s.wakeups; }
 void clear_wait(int, int) { s.now += 1000; }
 int assert_wait_timeout(event_t, int, unsigned ms, int) {
@@ -340,7 +341,7 @@ int main() {
     def test_first_busy_window_after_idle(self):
         replay(r"""
 enum Case { Heavy, Retired, Finished, Unknown, Unlocked, NoBcl, Forced, Hot,
-            BadSample, Dark, Cancelled, ChangeMode, Short, Delayed };
+            BadSample, Dark, DpOnly, DpOff, DpCancelled, Cancelled, ChangeMode, Short, Delayed };
 Case scenario;
 unsigned load;
 void edge() {
@@ -351,6 +352,7 @@ void edge() {
         if (scenario == NoBcl) gDcvsBcl = 2;
         if (scenario == Forced) gDcvsForceLevel = 3;
         if (scenario == Dark) s.dark = true;
+        if (scenario == DpOff) s.dpActive = false;
         if (scenario == Unknown || scenario == Unlocked) s.unknown = true;
         submit(scenario == Retired);
     } else if (s.pos == 3) {
@@ -360,6 +362,7 @@ void edge() {
         if (scenario == Hot) s.temp = 940;
         if (scenario == BadSample) s.badTemp = true;
         if (scenario == Cancelled) s.dark = true;
+        if (scenario == DpCancelled) s.dpActive = false;
         if (scenario == ChangeMode) s.mode = TbPower::Performance;
         if (scenario == Short) tick.blocked = 1;
         if (scenario == Delayed) tick.blocked = 16;
@@ -371,12 +374,15 @@ void edge() {
 void check(Case c, unsigned busy, unsigned follow, unsigned level, int mode = TbPower::Balanced) {
     init(5);
     s.mode = mode;
+    if (c == DpOnly || c == DpOff || c == DpCancelled) s.dark = s.dpActive = true;
     scenario = c;
     load = busy;
     s.onBlock = edge;
     run();
     assert(s.ticks[2].wait == follow && s.ticks[3].level == level);
-    if (c == Heavy) assert(s.ticks[3].wait == 16); // no recurring 6 ms timer
+    if (c == Heavy || c == DpOnly) assert(s.ticks[3].wait == 16); // no recurring 6 ms timer
+    if (c == DpOnly) assert(s.wakeups == 1);
+    if (c == DpOff) assert(!s.wakeups);
 }
 int main() {
     check(Heavy, 100, 6, 5);
@@ -394,6 +400,9 @@ int main() {
     check(Hot, 100, 6, 1);
     check(BadSample, 100, 6, 1);
     check(Dark, 100, 250, 1);
+    check(DpOnly, 100, 6, 5);
+    check(DpOff, 100, 250, 1);
+    check(DpCancelled, 100, 6, 1);
     check(Cancelled, 100, 6, 1);
     check(ChangeMode, 100, 6, 1);
     check(Short, 100, 6, 1);
@@ -403,11 +412,12 @@ int main() {
 
     def test_dark_queue_must_be_proven_idle(self):
         replay(r"""
-enum Case { Quiet, StillBusy, Outstanding, Unknown, Changed, Forced, Hot, Invalid, Lit };
+enum Case { Quiet, StillBusy, Outstanding, Unknown, Changed, Forced, Hot, Invalid, Lit, DpActive };
 Case scenario;
 void darkEdge() {
     if (s.pos == 25) {
         s.dark = scenario != Lit;
+        if (scenario == DpActive) s.dpActive = true;
         s.busyPct = scenario == StillBusy ? 100 : 0;
         if (scenario == Outstanding || scenario == Changed) submit(scenario == Changed);
         if (scenario == Unknown) s.unknown = true;
@@ -423,7 +433,7 @@ void darkEdge() {
 }
 int main() {
     for (int m : {0, 1, 2}) {
-        for (Case c : {Quiet, StillBusy, Outstanding, Unknown, Changed, Forced, Hot, Invalid, Lit}) {
+        for (Case c : {Quiet, StillBusy, Outstanding, Unknown, Changed, Forced, Hot, Invalid, Lit, DpActive}) {
             scenario = c;
             init(32);
             s.mode = m;
@@ -438,7 +448,7 @@ int main() {
                 assert(first.level == 6 && first.wait == 16);
             } else if (c == Invalid || c == Hot) {
                 assert(s.ticks[30].level == 1);
-            } else if (c == Lit) {
+            } else if (c == Lit || c == DpActive) {
                 assert(first.level > 1 && first.render && first.wait != 1000);
             } else {
                 assert(first.level > 1 && first.render && first.wait == 32);
@@ -458,6 +468,39 @@ int main() {
         for (unsigned i = 1; i < 32; ++i)
             assert(s.ticks[i].level == 1 && s.ticks[i].wait == (pct < 3 ? 1000u : 250u));
     }
+    // DP alone with internal panel off ramps normally; disabling DP restores
+    // dark limits, and system sleep still parks even while DP stays active.
+    init(28);
+    s.dark = s.dpActive = true;
+    s.busyPct = 100;
+    s.onBlock = [] {
+        if (s.pos == 25) { s.dpActive = false; s.busyPct = 0; }
+    };
+    run();
+    assert(s.ticks[24].level == 12u && s.ticks[24].render && s.ticks[24].smooth);
+    assert(s.ticks[25].level == 1u && !s.ticks[25].render && !s.ticks[25].smooth && s.ticks[25].wait == 1000u);
+
+    init(8);
+    s.dark = s.dpActive = true;
+    s.busyPct = 100;
+    s.onBlock = [] {
+        if (s.pos == 5) tb710fu_a750_sleep_prepare();
+    };
+    s.onEnqueue = [] {
+        if (s.pos == 6) {
+            assert((gpuSleepCycle() & 1u) && gGpuSleepAck == gpuSleepCycle());
+            assert(!gDcvsActiveRender && !gDcvsIdleArmed && s.level == 1u);
+            const unsigned w = s.wakeups;
+            submit(false);
+            assert(s.wakeups == w);
+            tb710fu_a750_sleep_resume();
+            s.retired = s.submits;
+        }
+    };
+    run();
+    assert(s.ticks[4].level > 1u && s.ticks[4].render);
+    assert(s.ticks[5].wait == 2000u && s.ticks[5].level == 1u && !s.ticks[5].render);
+    assert(!(gpuSleepCycle() & 1u));
 }
 """)
 
