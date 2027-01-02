@@ -2307,6 +2307,38 @@ int main() {
     setZone(v5, 0u, 125u);
     assert(sampleBwmon(s5, *v5.r) == 125u * kBwmonUnitMbps && s5.lastMbps == 2000u && s5.peakMbps == 65520u);
     checkLog(v5, 0u, 1u);
+
+    // A raw all-ones word is an unavailable MMIO read, not saturation.
+    const unsigned valid = s5.samples;
+    for (unsigned z = 0; z < 4; ++z) setZone(v5, z, UINT32_MAX);
+    assert(!sampleBwmon(s5, *v5.r) && !s5.lastMbps && !v5.n && s5.samples == valid);
+    setZone(gHw[0], 2, 250u);
+    assert(sampleBwmon(st[0], *gHw[0].r) == 4000u);
+    checkLog(gHw[0], 0u, 1u);
+    // Flush the unknown window before attributing any bandwidth.
+    setZone(v5, 2u, 4095u);
+    assert(!sampleBwmon(s5, *v5.r) && s5.samples == valid);
+    checkLog(v5, 0u, 1u);
+    setZone(v5, 2u, UINT32_MAX);
+    setZone(v5, 3u, 25u);
+    assert(sampleBwmon(s5, *v5.r) == 400u && s5.samples == valid + 1u);
+    checkLog(v5, 0u, 1u);
+
+    v5.regs[v5.r->enable / 4] = UINT32_MAX;
+    resetBwmon(s5, *v5.r);
+    assert(!s5.lastMbps && !v5.n);
+    v5.regs[v5.r->enable / 4] = 1u;
+    resetBwmon(s5, *v5.r);
+    checkLog(v5, 0u, 1u);
+    setZone(v5, 0u, 4095u);
+    assert(sampleBwmon(s5, *v5.r) == 65520u);
+    checkLog(v5, 0u, 1u);
+    for (auto &hw : gHw) {
+        hw.map.va = 0;
+        BwmonState missing;
+        initBwmon(missing, *hw.r);
+        assert(!missing.ready && !missing.map && missing.stage == 2u && !hw.n);
+    }
 }
 """, preamble=preamble)
 

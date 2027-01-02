@@ -589,6 +589,7 @@ struct BwmonState {
     IOMemoryMap *map = nullptr;
     uintptr_t base = 0;
     bool ready = false;
+    bool stale = false;
     uint32_t stage = 0; // 0=off, 1=mapped, 2=probe_fail, 3=ready
     uint32_t lastMbps = 0;
     uint32_t peakMbps = 0;
@@ -604,9 +605,10 @@ void initBwmon(BwmonState &b, const BwmonRegs &r) {
     b.map = mapLlccMmio(r.pagePhys, 0x1000u, true);
     if (!b.map) return;
     b.stage = 1u;
-    const uintptr_t va = b.map->getVirtualAddress() + r.baseOff;
-    const uint32_t enPre = rd32(va, r.enable);
-    const uint32_t winPre = rd32(va, r.sampleWin);
+    const uintptr_t page = b.map->getVirtualAddress();
+    const uintptr_t va = page + r.baseOff;
+    const uint32_t enPre = page ? rd32(va, r.enable) : UINT32_MAX;
+    const uint32_t winPre = page ? rd32(va, r.sampleWin) : UINT32_MAX;
     if (enPre == UINT32_MAX || winPre == UINT32_MAX) {
         b.stage = 2u;
         b.map->release();
@@ -649,11 +651,27 @@ void clearBwmonPeak(BwmonState &b, const BwmonRegs &r) {
 uint32_t sampleBwmon(BwmonState &b, const BwmonRegs &r) {
     if (!b.ready || !b.base) return 0u;
     uint32_t maxCnt = 0u;
+    bool valid = false;
     for (unsigned z = 0; z < 4u; ++z) {
-        const uint32_t v = rd32(b.base, r.zoneMax0 + 4u * z) & 0xfffu;
+        const uint32_t raw = rd32(b.base, r.zoneMax0 + 4u * z);
+        // Exclude an unavailable register before masking. 0xfff itself is valid.
+        if (raw == UINT32_MAX) continue;
+        const uint32_t v = raw & 0xfffu;
+        valid = true;
         if (v > maxCnt) maxCnt = v;
     }
+    if (!valid) {
+        b.stale = true;
+        __atomic_store_n(&b.lastMbps, 0u, __ATOMIC_RELAXED);
+        return 0u;
+    }
+    // After an outage the peak can predate this wake. Clear it once
+    // before trusting the next complete sampling window.
     clearBwmonPeak(b, r);
+    if (b.stale) {
+        b.stale = false;
+        return 0u;
+    }
     const uint32_t mbps = maxCnt * kBwmonUnitMbps;
     __atomic_store_n(&b.lastMbps, mbps, __ATOMIC_RELAXED);
     if (mbps > __atomic_load_n(&b.peakMbps, __ATOMIC_RELAXED)) {
@@ -665,7 +683,8 @@ uint32_t sampleBwmon(BwmonState &b, const BwmonRegs &r) {
 
 void resetBwmon(BwmonState &b, const BwmonRegs &r) {
     if (!b.ready || !b.base) return;
-    clearBwmonPeak(b, r);
+    b.stale = rd32(b.base, r.enable) == UINT32_MAX;
+    if (!b.stale) clearBwmonPeak(b, r);
     __atomic_store_n(&b.lastMbps, 0u, __ATOMIC_RELAXED);
 }
 
