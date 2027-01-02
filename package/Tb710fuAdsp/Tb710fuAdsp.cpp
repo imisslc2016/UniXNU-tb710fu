@@ -164,7 +164,8 @@ void ipccIrq(void *) {
 }
 void rscIrq(void *) {
     static uint32_t sForeignStreak = 0;
-    const uint32_t status = rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits;
+    const uint32_t raw = rd(gRsc, kRscTcs + gLayout.irq_status);
+    const uint32_t status = (raw == UINT32_MAX) ? 0u : (raw & __atomic_load_n(&gRscIrqBits, __ATOMIC_ACQUIRE));
     if (!status) {
         __atomic_fetch_add(&gRscForeign, 1u, __ATOMIC_RELAXED);
         if (++sForeignStreak >= 64u && armcpu_spi_mask) {
@@ -269,41 +270,46 @@ bool readCmdDb(uint8_t *copy) {
     return true;
 }
 QcomRpmhResource gLcx, gLmx;
-int gTcs = -1;
 
 // Votes both rails to the given ARC index pair through active TCS 1 and waits up to 100 ms for its done interrupt. The active TCSs are
 // 0 to 2 (tcs-config lists the active type first); a request whose done interrupt is not seen still counts (bit 15 of [15]).
 int vote(uint32_t lcx, uint32_t lmx) {
-    if (gTcs < 0) {
-        constexpr uint32_t bit = 1u << 1;
-        if (tb710fu_rpmh_irq_update) {
-            if (tb710fu_rpmh_irq_update(reinterpret_cast<uintptr_t>(gRsc.va) + kRscTcs,
-                                       bit, bit) == UINT32_MAX)
-                return -EIO;
-        } else {
-            wr(gRsc, kRscTcs, rd(gRsc, kRscTcs) | bit);
-        }
-        gTcs = 1;
-        gRscIrqBits = bit;
-    }
+    constexpr unsigned tcs = 1u;
+    constexpr uint32_t bit = 1u << tcs;
+    // IRQ_ENABLE is shared with CPU DDR and other APPS clients. Serialize
+    // each masked update separately, never the request or the event wait.
+    const auto setIrq = [](bool enabled) {
+        const uint32_t value = enabled ? bit : 0u;
+        if (tb710fu_rpmh_irq_update)
+            return tb710fu_rpmh_irq_update(reinterpret_cast<uintptr_t>(gRsc.va) + kRscTcs,
+                                          bit, value) != UINT32_MAX;
+        const uint32_t before = rd(gRsc, kRscTcs);
+        if (before == UINT32_MAX) return false;
+        wr(gRsc, kRscTcs, (before & ~bit) | value);
+        return true;
+    };
     const uint32_t addresses[2] = {gLcx.address, gLmx.address}, values[2] = {lcx, lmx};
     QcomRpmhWrite writes[16];
-    const unsigned n = qcom_rpmh_active_request(&gLayout, (unsigned)gTcs, addresses, values, 2, writes, 16);
+    const unsigned n = qcom_rpmh_active_request(&gLayout, tcs, addresses, values, 2, writes, 16);
     if (!n) return -22;
+    if (!setIrq(true)) return -EIO;
+    __atomic_store_n(&gRscIrqBits, bit, __ATOMIC_RELEASE);
     __atomic_store_n(&gRscDone, 0, __ATOMIC_RELEASE);
-    wr(gRsc, kRscTcs + 0, rd(gRsc, kRscTcs + 0) | gRscIrqBits);  // IRQ_ENABLE for our TCS only during active vote
     if (gRscSpiAttached && armcpu_spi_mask) (void)armcpu_spi_mask(32 + kSpiRsc, false);
     for (unsigned i = 0; i < n; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
     uint64_t deadline;
     clock_interval_to_deadline(100, kMillisecondScale, &deadline);
-    while (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) && mach_absolute_time() < deadline) service(waitEvents(20));
-    bool done = (__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) != 0;
-    if (!done && (rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits)) done = true;  // one look in case the line is not ours
-    const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 16);
+    while (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & bit) && mach_absolute_time() < deadline) service(waitEvents(20));
+    bool done = (__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & bit) != 0;
+    if (!done) {
+        const uint32_t status = rd(gRsc, kRscTcs + gLayout.irq_status);
+        if (status != UINT32_MAX && (status & bit)) done = true;  // one look in case the line is not ours
+    }
+    const unsigned m = qcom_rpmh_finish(&gLayout, tcs, writes, 16);
     for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
     // Keep APPS RSC SPI masked when idle so shared-RSC polling clients (e.g. CpuFreq DDR TCS 2)
     // cannot trigger an unhandled level-triggered IRQ storm on cpu0.
-    wr(gRsc, kRscTcs + 0, rd(gRsc, kRscTcs + 0) & ~gRscIrqBits);
+    (void)setIrq(false);
     if (gRscSpiAttached && armcpu_spi_mask) (void)armcpu_spi_mask(32 + kSpiRsc, true);
     native_tb710fu_adsp_stats[15] = (native_tb710fu_adsp_stats[15] & ~0xffff) | (int32_t)(lcx | lmx << 8 | (done ? 0 : 1u << 15));
     return 0;
