@@ -17,21 +17,25 @@ IDLE_HARNESS = r"""
 #include <initializer_list>
 #include "nw_abi.h"
 #include "Tb710fuPowerPolicy.h"
+#include "Tb710fuWifi/Tb710fuWifiAttach.h"
 using event_t = void *;
 using wait_result_t = int;
 enum { THREAD_UNINT, THREAD_WAITING, THREAD_AWAKENED, THREAD_CONTINUE_NULL,
        kMillisecondScale };
 uint64_t gWifiIdleEvent;
 unsigned blocked, cleared, resumes, phase, parks;
-bool wakeDuringRegistration, scanning, failWait, allowKeep80;
+bool wakeDuringRegistration, scanning, disconnecting, failWait, allowKeep80;
 unsigned lastWait;
+uint32_t gScanRetryArmed;
+uint64_t gScanRetryAtMs;
 uint32_t gWifiBurstWaits, gWifiQuietWaits, gWifiDarkWaits;
 int nw_wifi_scan_pending() { return scanning; }
+int nw_wifi_disconnect_pending() { return disconnecting; }
 void wifiIdleWake();
 void thread_wakeup(event_t e);
 int current_thread() { return 1; }
 int assert_wait_timeout(event_t e, int, unsigned ms, int) {
-  assert(e == &gWifiIdleEvent && (ms == 2 || ms == 5 || ms == 8 || ms == 40 ||
+  assert(e == &gWifiIdleEvent && (ms == 2 || ms == 5 || ms == 8 || ms == 24 || ms == 40 ||
                                   ms == 100 || (allowKeep80 && ms == 80)));
   lastWait = ms;
   if (wakeDuringRegistration) wifiIdleWake();
@@ -347,8 +351,52 @@ int main() {
     assert(wait(2320, 1) == burst);
     assert(rx.poll(4, NW_STA_AUTH, false, mode, 2330, 5, 2) == 5);
     assert(wait(2600, 6) == 5 && wait(3600, 6) == quiet);
+    // Slow down only a proven quiet, unassociated interface. A stale
+    // timestamp, TX/control, RX, attach or scan can shorten the wait.
+    uint64_t now = 4000, ticket = 1;
+    uint32_t frames = 6;
+    auto unjoined = [&] { return rx.poll(4, NW_STA_IDLE, false, mode, now, frames, ticket); };
+    const unsigned slow = mode == TbPower::Performance ? 10 : 24;
+    auto settle = [&] {
+        for (unsigned i = 0; i < 100; ++i, now += 10) assert(unjoined() == 10);
+        assert(unjoined() == slow);
+    };
+    settle();
+    Tb710fuWifiAttach attach{};
+    tb710fu_wifi_attach_begin(&attach, now);
+    assert(tb710fu_wifi_attach_wait_ms(&attach, now, unjoined()) == (slow == 24 ? 20u : 10u));
+    ++ticket; settle();
+    ++frames; settle();
+    scanning = true;
+    assert(unjoined() == 10);
+    scanning = false;
+    settle();
+    disconnecting = true;
+    assert(unjoined() == 10);
+    disconnecting = false;
+    settle();
+    gScanRetryArmed = 1;
+    for (unsigned delta : {0u, 1u, 9u, 10u, 18u, 24u, 25u}) {
+        gScanRetryAtMs = now + delta;
+        const unsigned due = slow == 10 || !delta ? 10 : delta < slow ? delta : slow;
+        assert(unjoined() == due);
+    }
+    gScanRetryArmed = 0;
+    now += 101; settle();
+    now -= 1; settle();
+    assert(rx.poll(4, NW_STA_UP, false, mode, now, frames, ticket) == 5);
+    settle();
+    assert(rx.poll(4, NW_STA_IDLE, true, mode, now, frames, ticket) == 100);
+    settle();
+    assert(rx.poll(4, NW_STA_SCANNING, false, mode, now, frames, ticket) == 10);
+    settle();
+    assert(rx.poll(4, NW_STA_IDLE, false, TbPower::Performance, now, frames, ticket) == 10);
+    settle();
   }
   wakeDuringRegistration = true;
+  wifiIdleWait(24, wifiIdleTicket(), false, false);
+  assert(!blocked && cleared == 1 && lastWait == 24);
+  cleared = 0;
   for (unsigned delay : {2u, 8u}) wifiIdleWait(delay, wifiIdleTicket(), true, false);
   assert(!blocked && cleared == 2);
   wakeDuringRegistration = false;

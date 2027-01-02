@@ -1437,23 +1437,26 @@ static uint32_t wifiPollMs(unsigned stage, unsigned state, bool dark)
 struct WifiTraffic {
     uint64_t lastPoll, lastActivity, lastRx, lastBurst, lastTicket;
     uint32_t lastFrames;
-    bool tracking, haveRx, haveBurst;
+    bool tracking, lastIdle, haveRx, haveBurst;
 
     uint32_t poll(unsigned stage, unsigned state, bool dark, int mode,
                   uint64_t now, uint32_t frames, uint64_t ticket) {
         const uint32_t normal = wifiPollMs(stage, state, dark);
-        if (stage < 4 || state != NW_STA_UP || dark) {
+        const bool idle = state == NW_STA_IDLE;
+        if (stage < 4 || dark || (!idle && state != NW_STA_UP) ||
+            (idle && mode != TbPower::Balanced && mode != TbPower::Saver)) {
             tracking = false;
             return normal;
         }
-        if (!tracking || now < lastPoll) {
+        if (!tracking || idle != lastIdle || now < lastPoll || (idle && now - lastPoll > 100u)) {
             tracking = true;
+            lastIdle = idle;
             lastActivity = now;
             haveRx = haveBurst = false;
         } else {
             const uint32_t received = frames - lastFrames;
             if (received || ticket != lastTicket) lastActivity = now;
-            if (received) {
+            if (!idle && received) {
                 if (received > 1u || (haveRx && now - lastRx <= 24u)) {
                     lastBurst = now;
                     haveBurst = true;
@@ -1465,6 +1468,24 @@ struct WifiTraffic {
         lastPoll = now;
         lastFrames = frames;
         lastTicket = ticket;
+        if (idle) {
+            // No link to service. Keep the fast path for pending work and
+            // bound the quiet wait by the next automatic scan. TX and new
+            // commands still invalidate this ticket at wait registration.
+            if (nw_wifi_scan_pending() || nw_wifi_disconnect_pending()) {
+                tracking = false;
+                return normal;
+            }
+            if (now - lastActivity < 1000u) return normal;
+            uint32_t wait = 24u;
+            if (__atomic_load_n(&gScanRetryArmed, __ATOMIC_ACQUIRE)) {
+                const uint64_t retryAt = __atomic_load_n(&gScanRetryAtMs, __ATOMIC_ACQUIRE);
+                if (retryAt <= now) return normal;
+                const uint64_t rem = retryAt - now;
+                if (rem < wait) wait = static_cast<uint32_t>(rem);
+            }
+            return wait;
+        }
         const bool burst = mode != TbPower::Saver && haveBurst && now - lastBurst < 32u;
         const bool quiet = mode != TbPower::Performance && now - lastActivity >= 1000u;
         // A connected station can be scanning without leaving NW_STA_UP.
@@ -1997,6 +2018,8 @@ int stageAth12k(uint32_t mode)
             /* Never spin faster than the old IOSleep(1) cadence. */
             if (!waitMs) waitMs = 1;
             wifiIdleWait(waitMs, ticket, idle.state == NW_STA_UP && stage >= 4, dark);
+        } else if (traffic.lastIdle) {
+            traffic.tracking = false;
         }
         /* busy: fall straight through to the next iteration, exactly as before -
          * the module asked to be called again without sleeping. */
