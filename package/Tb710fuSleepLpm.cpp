@@ -28,6 +28,8 @@ IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
 int tb710fu_battery_usb_probe(uint32_t op, uint32_t prop, uint32_t val) __attribute__((weak_import));
 size_t tb710fu_battery_usb_probe_status(char *buf, size_t cap) __attribute__((weak_import));
 int tb710fu_adsp_smem_peek(uint16_t remote, uint16_t item, uint32_t *words, uint32_t count) __attribute__((weak_import));
+bool tb710fu_a750_sleep_ready(void) __attribute__((weak_import));
+bool tb710fu_gop_sleep_ready(void) __attribute__((weak_import));
 extern volatile uint32_t armcpu_sleep_deep[8];
 }
 
@@ -1269,20 +1271,22 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
         // Always inform AOP/RPMh that APPS has no immediate scheduled wakeup (~0ULL).
         rscWriteNextWake(~0ULL);
         if (rpmhMode >= 1 && osiOk) {
-            // Wait briefly for ADSP to rest before dropping bus/rail votes (prevents ADSP hang).
-            const bool adspRest = (rpmhMode >= 2) ? waitAdspRest() : true;
-            // Never drop main CX/MX rails if UFS park was requested and failed.
-            const bool ufsOk = (rpmhMode < 3) || (ufsMode == 0) || (gUfsParkRc == 0);
-            if (adspRest && ufsOk) {
-                SleepVoteTable &tbl = (rpmhMode >= 3) ? gFullTable
-                                    : (rpmhMode == 2 ? gBusTable : gDdrTable);
-                snapshotWakeVotes(tbl);
-                const int rc = tcsSetsWrite(tbl);
-                gLastVotesRc = rc;
-                if (rc > 0) gVotesActive = 1u;
-            } else {
-                gLastVotesRc = !adspRest ? -110 : -111;
+            // The optional bus and rail sets also affect storage, display
+            // and graphics. Verify them before waiting for ADSP.
+            if (rpmhMode >= 2) {
+                if (gUfsParkRc != 0 || ufsMode < (rpmhMode >= 3 ? 2 : 1)) gLastVotesRc = -111;
+                else if (!tb710fu_a750_sleep_ready || !tb710fu_a750_sleep_ready()) gLastVotesRc = -112;
+                else if (!tb710fu_gop_sleep_ready || !tb710fu_gop_sleep_ready()) gLastVotesRc = -113;
+                else if (armcpu_gic_spi_status(kWakeSpiPmic) & 1u) gLastVotesRc = -114;
+                else if (!waitAdspRest()) gLastVotesRc = -110;
+                if (gLastVotesRc < 0) return;
             }
+            SleepVoteTable &tbl = (rpmhMode >= 3) ? gFullTable
+                                : (rpmhMode == 2 ? gBusTable : gDdrTable);
+            snapshotWakeVotes(tbl);
+            const int rc = tcsSetsWrite(tbl);
+            gLastVotesRc = rc;
+            if (rc > 0) gVotesActive = 1u;
         }
     }
 }

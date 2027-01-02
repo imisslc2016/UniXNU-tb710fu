@@ -40,6 +40,11 @@ struct { bool parked; } gUfsState;
 SleepVoteTable gDdrTable, gBusTable, gFullTable;
 
 bool pmicPresent, rpmhPresent, lastMaskedState;
+bool gpuAtRest, displayAtRest, audioAtRest;
+int storageRc;
+unsigned audioChecks;
+bool (*tb710fu_a750_sleep_ready)();
+bool (*tb710fu_gop_sleep_ready)();
 int bootDepth, psciRet, alarmSetRet, (*tickSuspendHook)(void);
 uint32_t alarmSetCalls, alarmOffCalls, lastAlarmSeconds, wakeAfterSeconds, wakeAfterSetCalls;
 uint32_t forcedWakeSpi, psciSetCalls, lastPsciSet, osiCalls, lastOsiMode;
@@ -95,8 +100,8 @@ void beginResidency(uint32_t state) { armedState = state; }
 void endResidency() { armedState = 0; }
 void spinUs(uint32_t us) { osiPauseUs += us; }
 void rscWriteNextWake(uint64_t) { ++rscWakeWrites; }
-bool waitAdspRest() { return true; }
-int ufsPark(int) { return 0; }
+bool waitAdspRest() { ++audioChecks; return audioAtRest; }
+int ufsPark(int) { return storageRc; }
 int ufsUnpark() { return 0; }
 void snapshotWakeVotes(SleepVoteTable &) {}
 int tcsSetsWrite(const SleepVoteTable &) { ++votesWrites; return 3; }
@@ -108,6 +113,9 @@ void tcsSetsOff() { ++votesClears; }
 int main() {
     auto reset = [&](bool hasPmic, int depth = 3) {
         pmicPresent = hasPmic; rpmhPresent = true; lastMaskedState = false;
+        gpuAtRest = displayAtRest = audioAtRest = true; audioChecks = 0; storageRc = 0;
+        tb710fu_a750_sleep_ready = [] { return gpuAtRest; };
+        tb710fu_gop_sleep_ready = [] { return displayAtRest; };
         bootDepth = depth; psciRet = alarmSetRet = 0; tickSuspendHook = nullptr;
         alarmSetCalls = alarmOffCalls = lastAlarmSeconds = wakeAfterSeconds = wakeAfterSetCalls = 0;
         forcedWakeSpi = psciSetCalls = lastPsciSet = osiCalls = lastOsiMode = 0;
@@ -149,6 +157,34 @@ int main() {
     assert(gVotesActive && votesWrites == 1 && osiCalls == 2 && armedState == kSleepStates[3]);
     tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
     assert(!alarmOffCalls && !wakeAfterSetCalls && !gVotesActive && !armedState);
+
+    // Additional shared-bus votes require all producers parked. Neither
+    // an absent implementation nor disabled UFS parking counts as success.
+    for (int mode = 0; mode <= 3; ++mode) {
+        for (int ufs = 0; ufs <= 2; ++ufs) {
+            for (unsigned failure = 0; failure <= 7; ++failure) {
+                reset(true); tb710fu_lpm_init_boot();
+                gSleepRpmhMode = mode; gSleepUfsMode = ufs;
+                if (failure == 1) gpuAtRest = false;
+                if (failure == 2) displayAtRest = false;
+                if (failure == 3) audioAtRest = false;
+                if (failure == 4) storageRc = -11;
+                if (failure == 5) tb710fu_a750_sleep_ready = nullptr;
+                if (failure == 6) tb710fu_gop_sleep_ready = nullptr;
+                if (failure == 7) pendingAt = 0;
+                tb710fu_lpm_before_sleep();
+                assert(!tickSuspendHook());
+                tb710fu_lpm_enter_masked();
+                const bool optional = mode >= 2 && ufs >= (mode == 3 ? 2 : 1);
+                const bool allowed = mode == 1 || (optional && !failure);
+                assert((votesWrites == 1) == allowed && (gVotesActive != 0) == allowed);
+                assert(audioChecks == (optional && (!failure || failure == 3) ? 1u : 0u));
+                assert((gLastVotesRc < 0) == (mode >= 2 && !allowed));
+                tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+                assert(votesClears == votesWrites);
+            }
+        }
+    }
 
     // Late CPU_OFF can keep either half of the handshake denied for >3 ms.
     for (unsigned deny = 0; deny <= 1; ++deny) {

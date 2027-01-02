@@ -38,7 +38,7 @@ struct Stop {};
 struct Tick {
     unsigned wait, blocked, level, busy, smooth, render;
 };
-enum Fault { NoFault, CounterFault, VoteFault };
+enum Fault { NoFault, CounterFault, VoteFault, ParkVoteFault, HfiDown };
 struct Device {
     Tick ticks[96];
     unsigned pos, limit, level, busyPct, submits, retired, stalls, temperatures, wakeups;
@@ -57,7 +57,7 @@ IOMemoryMap *mapMmio(uint64_t, int) { return &map; }
 int current_thread() { return 1; }
 void thread_terminate(int) { assert(s.fault != NoFault); s.terminated = true; }
 void IOSleep(unsigned ms) { assert(ms == 2); ++s.stalls; }
-bool hfiHealthy() { return true; }
+bool hfiHealthy() { return s.fault != HfiDown; }
 int hfiCoreRead32(unsigned reg, uint32_t &v) {
     if (reg == 0x1f844u && s.fault == CounterFault) return 1;
     v = reg == 0x1f844u ? s.counter : 1;
@@ -70,6 +70,7 @@ unsigned hfiExchange(unsigned, const uint32_t *, unsigned, uint32_t &, uint32_t 
 bool sendDcvsVote(unsigned level) {
     assert(level && level <= 12);
     if (s.fault == VoteFault && level > 1) return false;
+    if (s.fault == ParkVoteFault && level == 1) return false;
     s.level = level;
     if (s.onVote) s.onVote(level);
     return true;
@@ -512,6 +513,65 @@ int main() {
     assert(s.ticks[6].wait == 6 && s.ticks[6].blocked == 6);
     assert(!s.ticks[8].blocked && !s.ticks[9].blocked);
     assert(gpuSleepCycle() == 4 && !gDcvsResample && s.temperatures >= 3);
+}
+""")
+
+    def test_no_park_ack_on_failed_downvote_or_unhealthy_hfi(self):
+        replay(r"""
+int main() {
+    static Fault injection;
+    for (Fault failure : {ParkVoteFault, HfiDown}) {
+        init(10);
+        injection = failure;
+        s.busyPct = 100;
+        gGpuSleepCycle = gGpuSleepAck = 0;
+        s.onBlock = [] {
+            if (s.pos != 5) return;
+            assert(s.level > 1);
+            s.fault = injection;
+            tb710fu_a750_sleep_prepare();
+        };
+        s.onEnqueue = [] {
+            if (s.pos != 6) return;
+            assert(s.level > 1 && gpuSleepCycle() == 1 && !gGpuSleepAck);
+            assert(!tb710fu_a750_sleep_ready());
+            s.fault = NoFault;
+            tb710fu_a750_sleep_resume();
+        };
+        run();
+        assert(gpuSleepCycle() == 2 && !s.terminated);
+    }
+}
+""")
+
+    def test_park_requires_retired_fences_and_an_unchanged_submit_cursor(self):
+        replay(r"""
+int main() {
+    enum Edge { Drained, Unknown, Busy, Late };
+    static Edge edge;
+    for (Edge e : {Drained, Unknown, Busy, Late}) {
+        init(8); edge = e;
+        s.onBlock = [] {
+            if (s.pos != 4) return;
+            assert(!tb710fu_a750_sleep_ready());
+            s.unknown = edge == Unknown;
+            submit(edge != Busy);
+            tb710fu_a750_sleep_prepare();
+        };
+        s.onEnqueue = [] {
+            if (s.pos != 5) return;
+            assert(gGpuSleepAck == gpuSleepCycle());
+            assert(tb710fu_a750_sleep_ready() == (edge == Drained || edge == Late));
+            if (edge == Late) submit(true);
+            assert(tb710fu_a750_sleep_ready() == (edge == Drained));
+            gGpuResetting = 1;
+            assert(!tb710fu_a750_sleep_ready());
+            gGpuResetting = 0;
+            tb710fu_a750_sleep_resume();
+            assert(!tb710fu_a750_sleep_ready());
+        };
+        run();
+    }
 }
 """)
 

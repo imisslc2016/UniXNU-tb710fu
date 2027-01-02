@@ -106,7 +106,7 @@ int main() {
 #include "../GopPanelPower.h"
 using IOLock = int;
 IOLock lockWord;
-bool held, quiet, withFirmware, canStart, canAck, idle, failStop;
+bool held, quiet, withFirmware, canStart, canAck, idle, failStop, failOff;
 unsigned stops, starts, acks, pauses;
 uint32_t gSleepScanoutStoppedMask;
 char gSleepScanoutReport[160], gSleepSuspendReport[192];
@@ -119,7 +119,7 @@ bool (*tb710fu_touch_has_fw)() = [] { return withFirmware; };
 void IOSleep(unsigned ms) { assert(ms == 2 && held); ++pauses; }
 unsigned dsiSendShortDcsPair(uint8_t cmd) {
     assert(held && quiet);
-    if (cmd == 0x28) return 1;
+    if (cmd == 0x28) return failOff ? 5 : 1;
     assert(cmd == 0x29);
     ++acks;
     return canAck ? 1 : 5;
@@ -160,6 +160,7 @@ void tb710fu_dp_exit_exclusive() {
 int main() {
     bool ready = false;
     tb710fu_gop_sleep_suspend(); // no firmware, no DCS/INTF stop
+    assert(!tb710fu_gop_sleep_ready());
     assert(tb710fu_gop_sleep_resume() && !stops && !acks);
     assert(!tb710fu_gop_scanout_stops());
     withFirmware = true;
@@ -168,15 +169,18 @@ int main() {
     const auto previous = releases;
     tb710fu_gop_sleep_suspend();
     assert(releases == previous + 1 && !held && !quiet && !stops);
+    assert(!tb710fu_gop_sleep_ready());
     assert(!tb710fu_gop_scanout_stops());
     gLentToDp = false;
 #endif
     tb710fu_gop_sleep_suspend();
     tb710fu_gop_sleep_suspend();
+    assert(tb710fu_gop_sleep_ready());
     assert(tb710fu_gop_scanout_stops() == 1);
     assert(!tb710fu_gop_retry_on_power(&ready) && quiet);
     canAck = true;
     assert(!tb710fu_gop_sleep_resume() && !quiet && starts == 2 && acks == 1);
+    assert(!tb710fu_gop_sleep_ready());
     tb710fu_gop_sleep_suspend(); // preserve unresolved timing engines
     assert(stops == 1 && quiet);
     canStart = true;
@@ -190,14 +194,22 @@ int main() {
     assert(tb710fu_gop_scanout_stops() == 1);
     idle = true;
     tb710fu_gop_sleep_suspend();
+    assert(tb710fu_gop_sleep_ready());
     assert(tb710fu_gop_sleep_resume() && tb710fu_gop_scanout_stops() == 1);
     idle = false;
     failStop = true;
     tb710fu_gop_sleep_suspend();
+    assert(!tb710fu_gop_sleep_ready());
     assert(tb710fu_gop_sleep_resume() && tb710fu_gop_scanout_stops() == 1);
     failStop = false;
     tb710fu_gop_sleep_suspend();
+    assert(tb710fu_gop_sleep_ready());
     assert(tb710fu_gop_sleep_resume() && tb710fu_gop_scanout_stops() == 2);
+    assert(!tb710fu_gop_sleep_ready());
+    failOff = true;
+    tb710fu_gop_sleep_suspend();
+    assert(!tb710fu_gop_sleep_ready());
+    assert(tb710fu_gop_sleep_resume() && tb710fu_gop_scanout_stops() == 3);
 }
 """
         self.compile_and_run(source)

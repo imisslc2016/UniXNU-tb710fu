@@ -2610,6 +2610,12 @@ static unsigned dsiSendShortDcsRetry(uint8_t cmd)
 // An acknowledged DCS command alone does not tell the touch worker if an
 // active timing engine actually stopped. Count only a new, verified stop.
 static uint32_t gScanoutStops;
+static uint32_t gPanelParked;
+extern "C" bool tb710fu_gop_sleep_ready(void)
+{
+    return __atomic_load_n(&gPanelParked, __ATOMIC_ACQUIRE) != 0u;
+}
+
 extern "C" uint32_t tb710fu_gop_scanout_stops(void)
 {
     return __atomic_load_n(&gScanoutStops, __ATOMIC_ACQUIRE);
@@ -2690,10 +2696,12 @@ extern "C" void tb710fu_gop_sleep_suspend(void)
     if (!lock) return;
     IOLockLock(lock);
     if (gLentToDp) {
+        __atomic_store_n(&gPanelParked, 0u, __ATOMIC_RELEASE);
         IOLockUnlock(lock);
         return;
     }
     if (tb710fu_touch_has_fw && !tb710fu_touch_has_fw()) {
+        __atomic_store_n(&gPanelParked, 0u, __ATOMIC_RELEASE);
         snprintf(gSleepSuspendReport, sizeof(gSleepSuspendReport), "sus skip-no-touch-fw");
         IOLockUnlock(lock);
         return;
@@ -2704,6 +2712,9 @@ extern "C" void tb710fu_gop_sleep_suspend(void)
         // state for the next wake instead of sampling the stopped engines.
         const bool parked = __atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE) != 0u;
         const bool stopped = parked || sleepToggleScanout(true);
+        // Backlight off alone says nothing about the display bus. Require
+        // both Display Off and the timing-engine check before dropping it.
+        __atomic_store_n(&gPanelParked, (rc == 1u && stopped) ? 1u : 0u, __ATOMIC_RELEASE);
         if (!parked && stopped && __atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE))
             __atomic_add_fetch(&gScanoutStops, 1u, __ATOMIC_RELEASE);
         snprintf(gSleepSuspendReport, sizeof(gSleepSuspendReport),
@@ -2714,6 +2725,7 @@ extern "C" void tb710fu_gop_sleep_suspend(void)
 
 static bool resumePanelLocked()
 {
+    __atomic_store_n(&gPanelParked, 0u, __ATOMIC_RELEASE);
     if (!gPanelPower.pendingOn) return true;
     bool started = false;
     const unsigned rc = gPanelPower.resume(dsiSendShortDcsRetry, tb710fu_vblank_switch_quiet, [&] {

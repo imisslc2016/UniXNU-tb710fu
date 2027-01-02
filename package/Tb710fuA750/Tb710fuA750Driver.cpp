@@ -1756,6 +1756,8 @@ void gpuInterruptHandler(void *cookie)
 static volatile uint32_t gGpuResetting = 0u;
 // Odd cycles request a park. Only an acknowledgement for that cycle counts.
 static uint32_t gGpuSleepCycle = 0, gGpuSleepAck = 0;
+static uint32_t gGpuSleepDrained = 0;
+static uint64_t gGpuSleepCursor = 0;
 static uint32_t gDcvsResample = 0;
 static uint64_t gDcvsRestartCursor = 0;
 
@@ -1784,6 +1786,7 @@ static void clearDcvsActivity()
 
 static void discardDcvsHistory()
 {
+    __atomic_store_n(&gGpuSleepAck, 0u, __ATOMIC_RELEASE);
     // Capture the boundary on entry so jobs submitted after resume are
     // retained even if the worker missed the entire parked interval.
     __atomic_store_n(&gDcvsRestartCursor, gDcvsSample.submissions.snapshot(), __ATOMIC_RELEASE);
@@ -1956,11 +1959,21 @@ void dcvsWorker(void *, wait_result_t)
             continue;
         }
         if (cycle & 1u) {
-            if (level > 1u && hfiHealthy() && sendDcvsVote(1u)) {
+            if (hfiHealthy() && (level == 1u || sendDcvsVote(1u))) {
                 level = 1u;
+                // A confirmed low OPP and an empty queue are separate
+                // requirements. Read fences here, never on the masked CPU.
+                const uint64_t cursor = gDcvsSample.submissions.snapshot();
+                uint32_t sub = 0, ret = 0;
+                const bool drained = native_adreno_fences(&sub, &ret) && sub == ret;
+                if (!dcvsInterrupted(cycle)) {
+                    __atomic_store_n(&gGpuSleepCursor, cursor, __ATOMIC_RELAXED);
+                    __atomic_store_n(&gGpuSleepDrained, drained ? 1u : 0u, __ATOMIC_RELAXED);
+                    __atomic_store_n(&gGpuSleepAck, cycle, __ATOMIC_RELEASE);
+                }
+            } else {
+                native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u;
             }
-            if (gpuSleepCycle() == cycle)
-                __atomic_store_n(&gGpuSleepAck, cycle, __ATOMIC_RELEASE);
             idleSleepMs = 2000u;
             prevTime = mach_absolute_time();
             continue;
@@ -2673,6 +2686,16 @@ extern "C" void tb710fu_a750_sleep_prepare(void)
         if (gpuSleepCycle() != cycle || __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE) == cycle) break;
         IOSleep(2);
     }
+}
+
+// Called only after the secondary CPUs have gone offline. Dark submissions
+// also advance the cursor and invalidate permission to drop shared votes.
+extern "C" bool tb710fu_a750_sleep_ready(void)
+{
+    const uint32_t cycle = gpuSleepCycle();
+    return (cycle & 1u) && __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE) == cycle &&
+           __atomic_load_n(&gGpuSleepDrained, __ATOMIC_RELAXED) && !dcvsInterrupted(cycle) &&
+           __atomic_load_n(&gGpuSleepCursor, __ATOMIC_RELAXED) == gDcvsSample.submissions.snapshot();
 }
 
 extern "C" void tb710fu_a750_sleep_resume(void)
