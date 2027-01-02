@@ -1067,6 +1067,11 @@ bool commitDomainVote(unsigned d, unsigned want, unsigned capIdx,
     const unsigned demand = w.parkedLevel ? 0u : cur;
     unsigned vote = demand;
     while (vote < capIdx && l.khz[vote] < peerFloor) ++vote;
+    // Panel and policy edges can race both the sample and the switch.
+    // Validate the optional floor here, off the common scheduler path.
+    if (dispatchFloor && (mode != static_cast<uint32_t>(tb710fu_power_mode()) ||
+                          tb710fu_backlight_is_off()))
+        dispatchFloor = 0;
     const bool peerRise = vote > demand && vote > dispatchFloor;
     if (dispatchFloor > vote) vote = dispatchFloor;
     const bool changed = __atomic_load_n(&gDomain[d].voted, __ATOMIC_RELAXED) != l.index[vote];

@@ -1588,6 +1588,25 @@ int main() {
     checkVote(2, 0); checkVote(3, 0);
     arm(Balanced, 38); noRaise(3, 1, &userT);
     dark = true; gov.tick(); assert(gScreenOffCached); checkVote(3, 0);
+    // The panel or power mode can change while an earlier domain is
+    // committing. Cover live dispatches on both sides of that transition.
+    for (bool late : {false, true}) {
+        for (bool blank : {false, true}) {
+            arm(Balanced, 0);
+            if (!late) noRaise(3, 1, &userT);
+            static bool turnOff, dispatch;
+            turnOff = blank; dispatch = late;
+            insideWrite = [] {
+                if (turnOff) dark = true;
+                else gPowerMode = Saver;
+                if (dispatch) {
+                    perfcontrol_thread_data t{PERFCONTROL_CLASS_USER_INITIATED, 42};
+                    perfctlCsw(CONTEXT_SWITCH, 1, nowNs, 0, nullptr, &t, nullptr, nullptr);
+                }
+            };
+            gov.tick(); assert(!insideWrite); checkVote(3, 0);
+        }
+    }
     // Suppressed: wrong mode, idle/other CSW, d1, background, no TID.
     arm(Balanced, 38); noRaise(2, 5, &uiT); noRaise(3, 1, &userT);
     gPowerMode = Performance; gov.tick();
