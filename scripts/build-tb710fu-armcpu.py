@@ -259,9 +259,9 @@ def transform_armcpu(text):
          '  }\n'
          '  return false;\n'
          '}'),
-        # Allow optional forced wake SPI and disable periodic virtual timer polling when
-        # deep PSCI sleep (gSleepPsciState != 0) is armed with a wake SPI or wake-after timer.
-        # In shallow WFI fallback, poll PON/Hall at 5 Hz (200 ms) instead of 10 Hz.
+        # Start with the shallow 5 Hz PON/Hall poll. Only the registered
+        # tick-suspend callback can confirm a working always-on wake path.
+        # A CNTV deadline alone cannot wake a core whose local timer stops.
         ('  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER) {\n'
          '    st.unarmed = st.unarmed + 1;\n'
          '    st.last_reason = ArmcpuWakeNone;\n'
@@ -269,20 +269,24 @@ def transform_armcpu(text):
          '    return;\n'
          '  }\n'
          '  const uint64_t tickTicks = board != nullptr && board->tick != nullptr && board->tick_s != 0 ? uint64_t (board->tick_s) * gCounterHz : 0;',
-         '  const uint32_t forcedSpi = __atomic_load_n (&gSleepForceWakeSpi, __ATOMIC_ACQUIRE);\n'
+         '  const bool poll = board != nullptr && board->should_wake != nullptr;\n'
+         '  const uint32_t forcedSpi = poll ? __atomic_load_n (&gSleepForceWakeSpi, __ATOMIC_ACQUIRE) : 0u;\n'
          '  if (armGicSleepSpi (forcedSpi, words)) {\n'
          '    keep[forcedSpi / 32u] |= 1U << (forcedSpi % 32u);\n'
          '    write64 (gDist, 0x6000 + 8 * forcedSpi, gBootAffinity);\n'
          '  }\n'
-         '  const bool deepArmed = (__atomic_load_n (&gSleepPsciState, __ATOMIC_ACQUIRE) != 0u) &&\n'
-         '                         (armcpu_sleep_armed (keep) || wakeAt != ARMCPU_SLEEP_NEVER);\n'
-         '  const uint64_t tickTicks = (!deepArmed && board && board->should_wake) ? (gCounterHz / 5u) : 0;\n'
+         '  const uint64_t tickTicks = poll ? (gCounterHz / 5u) : 0;\n'
          '  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER && tickTicks == 0) {\n'
          '    st.unarmed = st.unarmed + 1;\n'
          '    st.last_reason = ArmcpuWakeNone;\n'
          '    st.phase = 5;\n'
          '    return;\n'
          '  }'),
+        ('  if (gSleepPsciState != 0) {',
+         '  if (gSleepPsciState != 0 && tickTicks != 0) {'),
+        ('    if (tickTicks != 0 && suspendTick != nullptr && suspendTick () == 0) {',
+         '    if (gSleepDeep != nullptr && gSleepResetEntry != 0 && armGicSleepSpi (forcedSpi, words) &&\n'
+         '        suspendTick != nullptr && suspendTick () == 0) {'),
         ('        board->tick ();',
          '        if (board->should_wake (kVirtualTimerPpi)) { reason = ArmcpuWakeSource; }'),
         ('      if (event == ArmcpuTimerWake) {',
@@ -294,8 +298,11 @@ def transform_armcpu(text):
          '    if (intid >= 1020 && intid < 8192) { continue; }'),
         ('    if (intid >= 32 && (keep[intid / 32] & bit) != 0) {',
          '    if (armGicSleepSpi (intid, words) && (keep[intid / 32] & bit) != 0) {'),
+        # If the last wake SPI storms, only a running local timer can
+        # replace it. A suspended tick must not strand this deep wait.
         ('      if (armcpu_sleep_armed (keep) || wakeAt != ARMCPU_SLEEP_NEVER) { continue; }',
-         '      if (armcpu_sleep_armed (keep) || wakeAt != ARMCPU_SLEEP_NEVER || tickTicks != 0) { continue; }'),
+         '      if (armcpu_sleep_armed (keep) || tickAt != ARMCPU_SLEEP_NEVER ||\n'
+         '          (deepState == 0 && wakeAt != ARMCPU_SLEEP_NEVER)) { continue; }'),
         # GICv3 LPI dispatch. Origin: fakerUZI/tb710fu-macos
         # patches/armcpu/0001-dispatch-gicv3-lpis.patch (same board). A PCIe MSI
         # on SM8650 arrives as an LPI (INTID >= 8192); the pinned handler treats

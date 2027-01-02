@@ -16,6 +16,7 @@
 #include "Tb710fuA750/QcomRpmh.h"
 
 extern "C" {
+int armcpu_sleep_register_deep(int (*tickSuspend)(void), void (*tickResume)(void));
 int armcpu_sleep_psci_control(int set, uint32_t value);
 uint32_t armcpu_sleep_wake_after(int set, uint32_t seconds);
 int32_t armcpu_sleep_set_osi(uint32_t mode);
@@ -209,6 +210,7 @@ volatile uint32_t gPmicStorm = 0u;
 volatile uint32_t gPmicWakeReason = 0u; // 1=power key, 2=rtc alarm
 volatile int32_t gAlarmRc = 1;
 volatile int32_t gAlarmTestRc = 1;
+uint32_t gArmedState = 0u; // handed from tick suspend to prepare on the masked boot core
 
 SocMode gBefore[3] = {};
 SocMode gAfter[3] = {};
@@ -389,6 +391,12 @@ void onPmicIrq(void *) {
             (void)armcpu_spi_mask(kWakeSpiPmic, true);
             gPmicStorm = 1u;
             gPmicArmed = false;
+            // A forced wake SPI overrides the distributor mask on entry.
+            // Leave the PON/Hall poll available after quarantining this line.
+            if (armcpu_sleep_force_wake_spi(0, 0u) == kWakeSpiPmic) {
+                (void)armcpu_sleep_force_wake_spi(1, 0u);
+                __atomic_store_n(&gSleepWakeIrq, 0, __ATOMIC_RELEASE);
+            }
         }
     }
 }
@@ -805,6 +813,7 @@ int sleepWakeIrqSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *r
     const int err = sysctl_handle_int(oid, &val, 0, req);
     if (err || !req->newptr) return err;
     if (val < 0 || val > 2) return EINVAL;
+    if (val == 1 && !ensurePmicIrqInited()) return ENODEV;
     const uint32_t spi = (val == 1) ? kWakeSpiPmic : ((val == 2) ? kWakeSpiTlmm : 0u);
     (void)armcpu_sleep_force_wake_spi(1, spi);
     __atomic_store_n(&gSleepWakeIrq, val, __ATOMIC_RELEASE);
@@ -1025,6 +1034,22 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_ddr_stats,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     nullptr, 0, ddrStatsSysctl, "A", "SM8650 live DDR frequency residency from rpmh-stats");
 
+// ArmCpu calls this only after the secondary CPUs are off, with interrupts
+// masked and a routable wake SPI. C4/D4/E3 stop the local virtual timer.
+// Refusing tick suspension keeps WFI, its deadline and the PON/Hall poll.
+int suspendStandbyPoll() {
+    const uint32_t state = armcpu_sleep_deep[0];
+    if (!state || !gPmicArmed || gPmicStorm || gPmicKey.rc || !gPmicKey.chn ||
+        armcpu_sleep_force_wake_spi(0, 0u) != kWakeSpiPmic) return -1;
+    const uint32_t seconds = armcpu_sleep_wake_after(0, 0u);
+    if (seconds) {
+        gAlarmRc = spmiAlarmSet(seconds);
+        if (gAlarmRc != 0) return -1;
+    }
+    gArmedState = state;
+    return 0;
+}
+
 } // namespace
 
 // Called once from registerStandby() after ArmCpu platform sleep is registered.
@@ -1034,12 +1059,12 @@ extern "C" void tb710fu_lpm_init_boot(void) {
     (void)PE_parse_boot_argn("tb710fu-sleep-depth", &depth, sizeof(depth));
     if (depth < 0) depth = 0;
     if (depth > 3) depth = 3;
+    if (armcpu_sleep_register_deep(suspendStandbyPoll, nullptr) != 0) depth = 0;
     __atomic_store_n(&gSleepDepth, depth, __ATOMIC_RELEASE);
     if (depth >= 1) {
-        if (ensurePmicIrqInited()) {
+        if (ensurePmicIrqInited() && armcpu_sleep_psci_control(1, kSleepStates[depth]) == 0) {
             (void)armcpu_sleep_force_wake_spi(1, kWakeSpiPmic);
             __atomic_store_n(&gSleepWakeIrq, 1, __ATOMIC_RELEASE);
-            (void)armcpu_sleep_psci_control(1, kSleepStates[depth]);
         } else {
             __atomic_store_n(&gSleepDepth, 0, __ATOMIC_RELEASE);
             (void)armcpu_sleep_psci_control(1, 0u);
@@ -1049,6 +1074,8 @@ extern "C" void tb710fu_lpm_init_boot(void) {
 
 // Blocking PM context (before secondary cores power off): map MMIO windows & cmd-db.
 extern "C" void tb710fu_lpm_before_sleep(void) {
+    gArmedState = 0u;
+    gAlarmRc = 1;
     (void)ensureStatsMapped();
     const int depth = __atomic_load_n(&gSleepDepth, __ATOMIC_ACQUIRE);
     if (depth >= 1 || __atomic_load_n(&gSleepWakeIrq, __ATOMIC_ACQUIRE) == 1) {
@@ -1060,19 +1087,17 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
     if (__atomic_load_n(&gSleepUfsMode, __ATOMIC_ACQUIRE) >= 1) {
         (void)ensureUfsMapped();
     }
-    gAlarmRc = 1;
-    const uint32_t wakeS = armcpu_sleep_wake_after(0, 0u);
-    if (depth >= 1 && wakeS > 0u && gPmicAlarm.rc == 0) {
-        // SM8650 C4/D4/E3 stops the local CNTV timer; use PMK8550 always-on RTC alarm for timed wake.
-        gAlarmRc = spmiAlarmSet(wakeS);
-    }
     readSocModes(gBefore);
     gHaveDelta = false;
 }
 
 // Masked boot-core context (secondary cores already CPU_OFF): arm OSI + UFS park + RPMh sleep TCS.
 extern "C" void tb710fu_lpm_enter_masked(void) {
-    const int depth = __atomic_load_n(&gSleepDepth, __ATOMIC_ACQUIRE);
+    // Only the matching, armed state may issue cluster or SoC votes.
+    // A raw override or a refused tick can differ from the depth sysctl.
+    const uint32_t state = gArmedState;
+    gArmedState = 0u;
+    const bool cluster = state == kSleepStates[2] || state == kSleepStates[3];
     const int rpmhMode = __atomic_load_n(&gSleepRpmhMode, __ATOMIC_ACQUIRE);
     const int ufsMode = __atomic_load_n(&gSleepUfsMode, __ATOMIC_ACQUIRE);
     gLastOsiRc = 0;
@@ -1090,7 +1115,7 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
         gUfsParkRc = ufsPark(ufsMode);
     }
     bool osiOk = false;
-    if (depth >= 2) {
+    if (cluster) {
         // Match Opd2515SleepPlan.h: toggle 0 -> 1 with bounded retry so Gunyah confirms all
         // secondary vCPUs are OFF before entering cluster/SoC sleep.
         int32_t rc = -1;
@@ -1103,7 +1128,7 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
         gLastOsiRc = rc;
         osiOk = (rc == 0);
     }
-    if (depth >= 3 && gRpmhReady) {
+    if (state == kSleepStates[3] && gRpmhReady) {
         // Always inform AOP/RPMh that APPS has no immediate scheduled wakeup (~0ULL).
         rscWriteNextWake(~0ULL);
         if (rpmhMode >= 1 && osiOk) {

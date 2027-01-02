@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Replay LPM wake guard and masked sleep transitions with mocked hardware."""
+from pathlib import Path
+import os
+import shlex
+import subprocess
+import tempfile
+import unittest
+
+SOURCE = Path(__file__).resolve().parents[1] / "package/Tb710fuSleepLpm.cpp"
+
+
+def part(start, end=None):
+    body = SOURCE.read_text(encoding="utf8")
+    pos = body.index(start)
+    return body[pos:] if end is None else body[pos:body.index(end, pos)]
+
+
+class LpmWakeGuard(unittest.TestCase):
+    def test_standby_poll_guard_and_wake_lifecycle(self):
+        source = (
+            "#include <cassert>\n#include <stddef.h>\n#include <stdint.h>\nnamespace {\n"
+            + part("constexpr uint32_t kSpmiAccEnable =", "constexpr uint32_t kPdcVersion =")
+            + part("constexpr uint32_t kSleepStates[4] =", "// RPMh TCS layout")
+            + r"""
+struct SocMode {};
+struct SleepVoteTable {};
+struct PmicSrc { uint8_t bit; int32_t rc; volatile uint8_t *chn; };
+
+volatile uint32_t armcpu_sleep_deep[8];
+volatile uint8_t keyChn, alarmChn;
+PmicSrc gPmicKey, gPmicAlarm;
+bool gPmicInited, gRpmhReady, gHaveDelta;
+volatile bool gPmicArmed;
+volatile int gSleepDepth, gSleepWakeIrq, gSleepRpmhMode, gSleepUfsMode;
+volatile int32_t gLastOsiRc, gLastVotesRc, gUfsParkRc, gUfsUnparkRc, gAlarmRc;
+volatile uint32_t gVotesActive, gPmicIrqs, gPmicKeyHits, gPmicAlarmHits;
+volatile uint32_t gPmicIdleRun, gPmicStorm, gPmicWakeReason;
+uint32_t gArmedState;
+struct { bool parked; } gUfsState;
+SocMode gBefore[3], gAfter[3];
+SleepVoteTable gDdrTable, gBusTable, gFullTable;
+
+bool pmicPresent, rpmhPresent, lastMaskedState;
+int bootDepth, psciRet, alarmSetRet, (*tickSuspendHook)(void);
+uint32_t alarmSetCalls, alarmOffCalls, lastAlarmSeconds, wakeAfterSeconds, wakeAfterSetCalls;
+uint32_t forcedWakeSpi, psciSetCalls, lastPsciSet, osiCalls, lastOsiMode;
+uint32_t rscWakeWrites, votesWrites, votesClears, spiMaskCalls, lastMaskedSpi, keyIrqStatus, alarmIrqStatus;
+
+bool PE_parse_boot_argn(const char *, int *out, size_t) { *out = bootDepth; return true; }
+int armcpu_sleep_register_deep(int (*fn)(void), void (*)(void)) { tickSuspendHook = fn; return 0; }
+int armcpu_sleep_psci_control(int set, uint32_t value) {
+    if (!set) return 0;
+    ++psciSetCalls; lastPsciSet = value;
+    if (psciRet == 0) armcpu_sleep_deep[0] = value;
+    return psciRet;
+}
+uint32_t armcpu_sleep_wake_after(int set, uint32_t seconds) {
+    if (set) { ++wakeAfterSetCalls; wakeAfterSeconds = seconds; }
+    return wakeAfterSeconds;
+}
+uint32_t armcpu_sleep_force_wake_spi(int set, uint32_t intid) { if (set) forcedWakeSpi = intid; return forcedWakeSpi; }
+int armcpu_spi_mask(uint32_t intid, bool masked) { ++spiMaskCalls; lastMaskedSpi = intid; lastMaskedState = masked; return 0; }
+int32_t armcpu_sleep_set_osi(uint32_t mode) { ++osiCalls; lastOsiMode = mode; return 0; }
+uint32_t rd32(volatile uint8_t *base, uint32_t off) {
+    return off == kSpmiIrqStatus ? (base == &keyChn ? keyIrqStatus : alarmIrqStatus) : 0u;
+}
+void wr32(volatile uint8_t *, uint32_t, uint32_t) {}
+int spmiWrite8(volatile uint8_t *, uint8_t, uint8_t) { return 0; }
+int spmiAlarmSet(uint32_t seconds) { ++alarmSetCalls; lastAlarmSeconds = seconds; return alarmSetRet; }
+void spmiAlarmOff() { ++alarmOffCalls; }
+void dropForeign() {}
+bool ensurePmicIrqInited() {
+    if (gPmicInited) return gPmicArmed;
+    gPmicInited = true;
+    if (pmicPresent) { gPmicKey = {0x80u, 0, &keyChn}; gPmicAlarm = {0x02u, 0, &alarmChn}; }
+    return (gPmicArmed = pmicPresent);
+}
+bool ensureRpmhInited() { return (gRpmhReady = rpmhPresent); }
+bool ensureStatsMapped() { return true; }
+bool ensureUfsMapped() { return true; }
+void readSocModes(SocMode[3]) {}
+void spinUs(uint32_t) {}
+void rscWriteNextWake(uint64_t) { ++rscWakeWrites; }
+bool waitAdspRest() { return true; }
+int ufsPark(int) { return 0; }
+int ufsUnpark() { return 0; }
+void snapshotWakeVotes(SleepVoteTable &) {}
+int tcsSetsWrite(const SleepVoteTable &) { ++votesWrites; return 3; }
+void tcsSetsOff() { ++votesClears; }
+"""
+            + part("void onPmicIrq(void *) {", "bool ensurePmicIrqInited()")
+            + part("int suspendStandbyPoll() {")
+            + r"""
+int main() {
+    auto reset = [&](bool hasPmic, int depth = 3) {
+        pmicPresent = hasPmic; rpmhPresent = true; lastMaskedState = false;
+        bootDepth = depth; psciRet = alarmSetRet = 0; tickSuspendHook = nullptr;
+        alarmSetCalls = alarmOffCalls = lastAlarmSeconds = wakeAfterSeconds = wakeAfterSetCalls = 0;
+        forcedWakeSpi = psciSetCalls = lastPsciSet = osiCalls = lastOsiMode = 0;
+        rscWakeWrites = votesWrites = votesClears = spiMaskCalls = lastMaskedSpi = keyIrqStatus = alarmIrqStatus = 0;
+        for (auto &w : armcpu_sleep_deep) w = 0u;
+        gPmicInited = gPmicArmed = gRpmhReady = gHaveDelta = false;
+        gPmicKey = {0x80u, 1, nullptr}; gPmicAlarm = {0x02u, 1, nullptr};
+        gSleepDepth = 3; gSleepWakeIrq = gSleepUfsMode = 0; gSleepRpmhMode = 1;
+        gLastOsiRc = gLastVotesRc = 0; gUfsParkRc = gUfsUnparkRc = gAlarmRc = 1;
+        gVotesActive = gPmicIrqs = gPmicKeyHits = gPmicAlarmHits = gPmicIdleRun = gPmicStorm = gPmicWakeReason = 0;
+        gArmedState = 0u; gUfsState = {false};
+    };
+    auto expectRefused = [&](uint32_t sec) {
+        wakeAfterSeconds = sec; tb710fu_lpm_before_sleep();
+        assert(!alarmSetCalls && tickSuspendHook() == -1 && !alarmSetCalls);
+        tb710fu_lpm_enter_masked();
+        assert(!gArmedState && !osiCalls && !rscWakeWrites && !votesWrites && !gVotesActive);
+        tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+        assert(!alarmOffCalls && !votesClears && !wakeAfterSeconds && wakeAfterSetCalls == 1u);
+    };
+
+    // Normal untimed standby uses PMIC wake without borrowing the RTC.
+    reset(true); tb710fu_lpm_init_boot();
+    tb710fu_lpm_before_sleep();
+    assert(!tickSuspendHook() && !alarmSetCalls);
+    tb710fu_lpm_enter_masked();
+    assert(gVotesActive && votesWrites == 1 && osiCalls == 2);
+    tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+    assert(!alarmOffCalls && !wakeAfterSetCalls && !gVotesActive);
+
+    // A WFI cycle must not reuse a previous timed E3 arm.
+    reset(true); tb710fu_lpm_init_boot();
+    assert(tickSuspendHook == suspendStandbyPoll && gSleepDepth == 3 && gSleepWakeIrq == 1);
+    assert(forcedWakeSpi == kWakeSpiPmic && armcpu_sleep_deep[0] == kSleepStates[3] && !alarmSetCalls);
+    wakeAfterSeconds = 30u; tb710fu_lpm_before_sleep();
+    assert(!alarmSetCalls && tickSuspendHook() == 0 && alarmSetCalls == 1u && lastAlarmSeconds == 30u && !gAlarmRc);
+    tb710fu_lpm_enter_masked();
+    assert(!gArmedState && osiCalls == 2u && lastOsiMode == 1u && !gLastOsiRc && rscWakeWrites == 1u && votesWrites == 1u && gVotesActive);
+    tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+    assert(alarmOffCalls == 1u && gAlarmRc == 1 && votesClears == 1u && !gVotesActive && !wakeAfterSeconds && wakeAfterSetCalls == 1u);
+    armcpu_sleep_deep[0] = 0u; tb710fu_lpm_before_sleep();
+    assert(tickSuspendHook() == -1 && alarmSetCalls == 1u);
+    tb710fu_lpm_enter_masked();
+    assert(!gArmedState && osiCalls == 2u && rscWakeWrites == 1u && votesWrites == 1u && !gVotesActive);
+    tb710fu_lpm_exit_masked();
+    assert(alarmOffCalls == 1u && votesClears == 1u);
+
+    // Alarm failure keeps the poll for one cycle, preserving the requested policy.
+    reset(true); tb710fu_lpm_init_boot();
+    wakeAfterSeconds = 15u; alarmSetRet = -4; tb710fu_lpm_before_sleep();
+    assert(!alarmSetCalls && tickSuspendHook() == -1 && alarmSetCalls == 1u && gAlarmRc == -4);
+    assert(gSleepDepth == 3 && gSleepWakeIrq == 1 && forcedWakeSpi == kWakeSpiPmic && armcpu_sleep_deep[0] == kSleepStates[3]);
+    tb710fu_lpm_enter_masked();
+    assert(!gArmedState && !osiCalls && !rscWakeWrites && !votesWrites && !gVotesActive);
+    tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+    assert(!alarmOffCalls && !wakeAfterSeconds && wakeAfterSetCalls == 1u);
+    wakeAfterSeconds = 20u; alarmSetRet = 0; tb710fu_lpm_before_sleep();
+    assert(tickSuspendHook() == 0 && alarmSetCalls == 2u && lastAlarmSeconds == 20u && !gAlarmRc);
+    tb710fu_lpm_enter_masked();
+    assert(!gArmedState && osiCalls == 2u && rscWakeWrites == 1u && votesWrites == 1u && gVotesActive);
+    tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+    assert(alarmOffCalls == 1u && votesClears == 1u && !wakeAfterSeconds && wakeAfterSetCalls == 2u);
+
+    // An IRQ storm before sleep quarantines SPI 513 and blocks deep sleep.
+    reset(true); tb710fu_lpm_init_boot();
+    for (uint32_t i = 0u; i < 999u; ++i) onPmicIrq(nullptr);
+    assert(!gPmicStorm && gPmicArmed && forcedWakeSpi == kWakeSpiPmic && !spiMaskCalls);
+    onPmicIrq(nullptr);
+    assert(gPmicStorm == 1u && !gPmicArmed && spiMaskCalls == 1u && lastMaskedSpi == kWakeSpiPmic && lastMaskedState);
+    assert(!forcedWakeSpi && !gSleepWakeIrq);
+    expectRefused(10u);
+
+    // An absent PMIC or a failed context allocation leaves only WFI.
+    reset(false); tb710fu_lpm_init_boot();
+    assert(tickSuspendHook == suspendStandbyPoll && !gSleepDepth && !gSleepWakeIrq && !armcpu_sleep_deep[0]);
+    assert(psciSetCalls == 1u && !lastPsciSet);
+    expectRefused(10u);
+    reset(true); psciRet = -12; tb710fu_lpm_init_boot();
+    assert(!gSleepDepth && !gSleepWakeIrq && !armcpu_sleep_deep[0]);
+    expectRefused(10u);
+
+    // Raw C4 while depth=3 arms C4 only (no OSI, no RSC wake, no votes).
+    reset(true); tb710fu_lpm_init_boot();
+    armcpu_sleep_deep[0] = kSleepStates[1]; wakeAfterSeconds = 12u; tb710fu_lpm_before_sleep();
+    assert(!alarmSetCalls && tickSuspendHook() == 0 && alarmSetCalls == 1u && lastAlarmSeconds == 12u && gArmedState == kSleepStates[1]);
+    tb710fu_lpm_enter_masked();
+    assert(!gArmedState && !osiCalls && !rscWakeWrites && !votesWrites && !gVotesActive);
+    tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+    assert(alarmOffCalls == 1u && !votesClears && !wakeAfterSeconds && wakeAfterSetCalls == 1u);
+
+    // A disabled wake SPI or Hall-only override keeps power-key polling.
+    reset(true); tb710fu_lpm_init_boot();
+    forcedWakeSpi = 0u;
+    expectRefused(10u);
+    reset(true); tb710fu_lpm_init_boot();
+    forcedWakeSpi = kWakeSpiTlmm;
+    expectRefused(10u);
+}
+"""
+        )
+        self.compile_and_run(source)
+
+    def compile_and_run(self, source):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "lpm_wake.cpp"
+            exe = path.with_suffix(".exe" if os.name == "nt" else ".out")
+            path.write_text(source, encoding="utf8")
+            cmd = shlex.split(os.getenv("CXX", "c++")) + shlex.split(os.getenv("CXXFLAGS", ""))
+            subprocess.run([*cmd, "-std=c++17", "-UNDEBUG", str(path), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
