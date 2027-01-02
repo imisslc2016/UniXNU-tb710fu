@@ -149,7 +149,7 @@ static_assert(kBwmonWindowTicks == 4u * kXoKHz && kBwmonUnitMbps == 16u,
 Window gL3{};
 Levels gL3Levels{};
 struct { bool ready; unsigned curLevel; } gDdr{true, 0};
-unsigned gDdrEnable = 1, gFrameMs = 250, gFramePct = 42;
+unsigned gDdrEnable = 1, gFrameMs = 250, gFramePct = 42, ddrSends = 0;
 volatile uint32_t gFrameWindows = 0;
 uint32_t gDarkLongWaits = 0, gDarkShortWaits = 0;
 uint64_t gGovSampleTime = 0, gGovWindowNs = 0;
@@ -186,7 +186,10 @@ extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t, const uint32_t *, c
 }
 bool filterTurboForDomain(unsigned) { return false; }
 void buildLevels(Window &, Levels &, bool) { assert(false); }
-bool initCpuDdrVoter() { return gDdr.ready; }
+DdrInitStatus (*onDdrInit)() = nullptr;
+DdrInitStatus initCpuDdrVoter() {
+    return onDdrInit ? onDdrInit() : (gDdr.ready ? DdrInitStatus::Ready : DdrInitStatus::Failed);
+}
 void setL3Level(unsigned level) {
     assert(governor.held && irqEnabled && level < gL3Levels.count);
     gL3.voted = static_cast<int>(level);
@@ -194,6 +197,7 @@ void setL3Level(unsigned level) {
 }
 bool sendCpuDdrVote(unsigned level) {
     assert(governor.held && irqEnabled && level < kDdrLevels);
+    ++ddrSends;
     gDdr.curLevel = level;
     return true;
 }
@@ -249,7 +253,7 @@ struct ReplayGovernor {
     uint64_t busyNs[kDomains] = {};
     uint32_t changes[kDomains] = {};
     bool fastPoll = false;
-    bool ddrInitTried = true;
+    unsigned ddrInitAttempts = 0;
     uint64_t ddrDelayNs = 0;
     TbPower::DdrVoteWindow ddrWindow{};
     TbPower::SustainedLoad load{};
@@ -2341,6 +2345,242 @@ int main() {
     }
 }
 """, preamble=preamble)
+
+    def test_ddr_init_retry_disable_and_wake(self):
+        self.run_cpp(REPLAY_GOVERNOR + r"""
+int main() {
+    using namespace TbPower;
+    for (unsigned d = 0; d < kDomains; ++d) { setup(d); gDomain[d].usableRows = gLevels[d].count; }
+    static unsigned calls;
+    static DdrInitStatus nextStatus;
+    static bool makeReady;
+    onDdrInit = []() -> DdrInitStatus {
+        assert(governor.held && !(sleepCycle() & 1u) && gDdrEnable && !gDdr.ready);
+        ++calls;
+        if (makeReady) gDdr.ready = true;
+        return nextStatus;
+    };
+    auto step = [](ReplayGovernor &g, uint64_t ms) { overrideWaitNs = ms * kMs; g.tick(); };
+    for (unsigned c = 0; c < kCpus; ++c) cpuBusyPm[c] = 800;
+
+    // Disabled via gDdrEnable == 0: never initializes or votes.
+    gDdr = {false, 0}; gDdrEnable = 0; calls = ddrSends = 0;
+    {
+        ReplayGovernor gov;
+        for (int i = 0; i < 6; ++i) step(gov, 10000);
+        assert(!calls && !gDdr.ready && !ddrSends && !gov.ddrInitAttempts && !gov.ddrDelayNs);
+    }
+
+    // 15s WCN exclusion + transient retries (1 retry, 2 retries, exhausted after 3 attempts).
+    gDdrEnable = 1;
+    for (unsigned failCount : {1u, 2u, 3u}) {
+        gDdr = {false, 0}; calls = ddrSends = 0;
+        ReplayGovernor gov;
+        for (unsigned a = 0; a < kDdrInitMaxAttempts; ++a) {
+            step(gov, 14999);
+            assert(calls == a && !gDdr.ready && !ddrSends);
+            const bool succeed = (a == failCount);
+            nextStatus = succeed ? DdrInitStatus::Ready : DdrInitStatus::Retry;
+            makeReady = succeed;
+            step(gov, a == 0 ? 1 : 20000);
+            assert(calls == a + 1 && !gov.ddrDelayNs);
+            if (succeed) {
+                assert(gDdr.ready && gov.ddrInitAttempts == kDdrInitMaxAttempts && ddrSends == 1 && gDdr.curLevel > 0);
+                break;
+            }
+            assert(!gDdr.ready && !ddrSends && gov.ddrInitAttempts == a + 1);
+        }
+        const unsigned callsAfter = calls;
+        for (int i = 0; i < 4; ++i) step(gov, 15000);
+        assert(calls == callsAfter);
+        if (failCount == 3u) assert(!gDdr.ready && !ddrSends && gov.ddrInitAttempts == kDdrInitMaxAttempts);
+        else assert(gDdr.ready && gDdr.curLevel > 0);
+    }
+
+    // Permanent failure (malformed DB / missing mandatory BCM) stops immediately without retry.
+    for (bool retryFirst : {false, true}) {
+        gDdr = {false, 0}; calls = ddrSends = 0;
+        ReplayGovernor gov;
+        if (retryFirst) {
+            nextStatus = DdrInitStatus::Retry; makeReady = false;
+            step(gov, 15000);
+            assert(calls == 1 && gov.ddrInitAttempts == 1 && !gDdr.ready && !ddrSends);
+        }
+        nextStatus = DdrInitStatus::Failed; makeReady = false;
+        step(gov, 15000);
+        assert(calls == (retryFirst ? 2u : 1u) && gov.ddrInitAttempts == kDdrInitMaxAttempts && !gDdr.ready && !ddrSends);
+        for (int i = 0; i < 4; ++i) step(gov, 15000);
+        assert(calls == (retryFirst ? 2u : 1u) && !gDdr.ready && !ddrSends);
+    }
+
+    // Sleep/wake: sleep time does not advance the 15s delay, parked ticks never init/vote,
+    // and resume completes the remaining awake delay before retrying.
+    gDdr = {false, 0}; calls = ddrSends = 0;
+    {
+        ReplayGovernor gov;
+        step(gov, 10000);
+        assert(!calls && gov.ddrDelayNs == 10000 * kMs);
+        tb710fu_cpu_sleep_prepare();
+        assert(gSleepSavedDdr == -1 && !ddrSends);
+        nowNs += 30000 * kMs;
+        step(gov, 15000);
+        assert(!calls && gov.ddrDelayNs == 10000 * kMs && !ddrSends);
+        tb710fu_cpu_sleep_resume();
+        assert(!ddrSends);
+        step(gov, 1);
+        assert(!calls && gov.ddrDelayNs == 10000 * kMs && !ddrSends);
+        step(gov, 4999);
+        assert(!calls && !ddrSends);
+        nextStatus = DdrInitStatus::Retry; makeReady = false;
+        step(gov, 1);
+        assert(calls == 1 && gov.ddrInitAttempts == 1 && !gov.ddrDelayNs && !gDdr.ready && !ddrSends);
+        step(gov, 5000);
+        tb710fu_cpu_sleep_prepare();
+        nowNs += 30000 * kMs;
+        tb710fu_cpu_sleep_resume();
+        step(gov, 1);
+        assert(calls == 1 && gov.ddrDelayNs == 5000 * kMs);
+        step(gov, 9999);
+        assert(calls == 1 && !ddrSends);
+        nextStatus = DdrInitStatus::Ready; makeReady = true;
+        step(gov, 1);
+        assert(calls == 2 && gDdr.ready && ddrSends == 1 && gDdr.curLevel > 0);
+    }
+}
+""")
+
+    def test_init_cpu_ddr_voter_real(self):
+        qcom_c = (PACKAGE / "Tb710fuA750" / "QcomRpmh.c").read_text(encoding="utf-8")
+        rsc_fn = qcom_c[qcom_c.index("QcomRscLayout qcom_rsc_layout"):qcom_c.index("#define MSGID_WRITE_RESPONSE")]
+        rsc_fn = rsc_fn.replace("(QcomRscLayout){", "QcomRscLayout{")
+        self.run_cpp(r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include "Tb710fuA750/QcomRpmh.h"
+extern "C" {
+""" + rsc_fn + r"""
+}
+enum { kIOMapAnywhere = 1, kIOMapInhibitCache = 2 };
+struct FakeRange { bool failWith, failMap, zeroVa; uint64_t len; uintptr_t va; };
+static FakeRange gDbCfg, gRscCfg;
+static int gLiveMem, gLiveMaps, gLiveAllocs, gAllocCalls, gMmioReads;
+static bool gFailAlloc;
+static uint8_t gDbBuf[0x20000];
+static uint32_t gRscRegs[0x4000];
+struct IOMemoryMap {
+    uintptr_t va; uint64_t len;
+    uintptr_t getVirtualAddress() { return va; }
+    uint64_t getLength() { return len; }
+    void release() { --gLiveMaps; delete this; }
+};
+struct IODeviceMemory {
+    FakeRange *cfg;
+    static IODeviceMemory *withRange(uint64_t phys, uint64_t) {
+        assert(phys == 0x81c60000ULL || phys == 0x17a20000ULL);
+        FakeRange *c = (phys == 0x81c60000ULL) ? &gDbCfg : &gRscCfg;
+        if (c->failWith) return nullptr;
+        ++gLiveMem;
+        return new IODeviceMemory{c};
+    }
+    IOMemoryMap *map(unsigned) {
+        if (cfg->failMap) return nullptr;
+        ++gLiveMaps;
+        return new IOMemoryMap{cfg->zeroVa ? 0 : cfg->va, cfg->len};
+    }
+    void release() { --gLiveMem; delete this; }
+};
+static void *IOMallocData(size_t n) {
+    ++gAllocCalls;
+    if (gFailAlloc) return nullptr;
+    ++gLiveAllocs;
+    return new uint8_t[n];
+}
+static void IOFreeData(void *p, size_t) { --gLiveAllocs; delete[] static_cast<uint8_t *>(p); }
+static uint32_t rd32(uintptr_t base, uint32_t reg) {
+    assert(base != 0);
+    ++gMmioReads;
+    uint32_t v = 0;
+    memcpy(&v, reinterpret_cast<const uint8_t *>(base) + reg, 4);
+    return v;
+}
+""" + section("constexpr uint64_t kRscBase", "constexpr uint32_t kRscTcs") + section(
+    "constexpr uint64_t kCmdDbBase", "constexpr uint32_t kSustainedAvgPm"
+) + section("enum class DdrInitStatus", "unsigned gDdrEnable = 1;") + section(
+    "inline uint16_t le16p(", "bool sendCpuDdrVote("
+) + r"""
+static void put16(uint8_t *p, uint16_t v) { p[0] = static_cast<uint8_t>(v); p[1] = static_cast<uint8_t>(v >> 8); }
+static void put32(uint8_t *p, uint32_t v) { put16(p, static_cast<uint16_t>(v)); put16(p + 2, static_cast<uint16_t>(v >> 16)); }
+static void makeDb(bool badMagic, bool withMc0, bool withAcv) {
+    memset(gDbBuf, 0, sizeof gDbBuf);
+    put32(gDbBuf + 4, badMagic ? 0xdeadbeefu : QCOM_CMD_DB_MAGIC);
+    put16(gDbBuf + 8, 5); put16(gDbBuf + 10, 0); put16(gDbBuf + 12, 128);
+    put16(gDbBuf + 14, static_cast<uint16_t>(1u + (withMc0 ? 1u : 0u) + (withAcv ? 1u : 0u)));
+    auto add = [&](unsigned idx, const char *name, uint32_t addr, uint32_t unit, uint16_t w, uint8_t vcd) {
+        uint8_t *e = gDbBuf + 144 + 24 * idx, *a = gDbBuf + 272 + 8 * idx;
+        memcpy(e, name, strlen(name)); put32(e + 16, addr); put16(e + 20, 8); put16(e + 22, static_cast<uint16_t>(8 * idx));
+        put32(a, unit); put16(a + 4, w); a[6] = vcd;
+    };
+    add(0, "SH0", 0x30000, 1000, 16, 1);
+    if (withMc0) add(1, "MC0", 0x30004, 1000, 4, 2);
+    if (withAcv) add(withMc0 ? 2 : 1, "ACV", 0x30008, 0, 0, 3);
+}
+static void reset() {
+    if (gDdr.rscMap) gDdr.rscMap->release();
+    gDdr = {};
+    gDbCfg = {false, false, false, kCmdDbSize, reinterpret_cast<uintptr_t>(gDbBuf)};
+    gRscCfg = {false, false, false, kRscSize, reinterpret_cast<uintptr_t>(gRscRegs)};
+    gFailAlloc = false; gAllocCalls = gMmioReads = 0; gRscRegs[0] = 0x00030000u;
+    makeDb(false, true, true);
+}
+int main() {
+    auto checkClean = [] {
+        assert(!gDdr.ready && !gDdr.rscMap && !gDdr.rscVa && !gLiveMem && !gLiveMaps && !gLiveAllocs);
+    };
+    for (int k = 0; k < 5; ++k) {
+        reset();
+        if (k == 0) gDbCfg.failWith = true; else if (k == 1) gDbCfg.failMap = true;
+        else if (k == 2) gDbCfg.zeroVa = true; else if (k == 3) gDbCfg.len = kCmdDbSize - 4;
+        else gFailAlloc = true;
+        assert(initCpuDdrVoter() == DdrInitStatus::Retry && !gMmioReads && !gDdr.count);
+        assert(gAllocCalls == (k == 4 ? 1 : 0));
+        checkClean();
+    }
+    for (bool badMagic : {true, false}) {
+        reset(); makeDb(badMagic, false, true);
+        assert(initCpuDdrVoter() == DdrInitStatus::Failed && !gDdr.count);
+        checkClean();
+    }
+    for (int k = 0; k < 5; ++k) {
+        reset();
+        if (k == 0) gRscCfg.failWith = true; else if (k == 1) gRscCfg.failMap = true;
+        else if (k == 2) gRscCfg.zeroVa = true; else if (k == 3) gRscCfg.len = kRscSize - 4;
+        else gRscRegs[0] = UINT32_MAX;
+        assert(initCpuDdrVoter() == DdrInitStatus::Retry && gDdr.count == 3 && !gDdr.layout.tcs_stride);
+        assert(gMmioReads == static_cast<int>(kCmdDbSize / 4u) + (k == 4 ? 1 : 0));
+        checkClean();
+        gRscCfg = {false, false, false, kRscSize, reinterpret_cast<uintptr_t>(gRscRegs)};
+        gRscRegs[0] = (k == 4) ? 0u : 0x00030000u;
+        gAllocCalls = gMmioReads = 0;
+        assert(initCpuDdrVoter() == DdrInitStatus::Ready && gDdr.ready && gDdr.rscMap && gDdr.rscVa);
+        assert(gLiveMaps == 1 && !gLiveMem && !gLiveAllocs && !gAllocCalls && gMmioReads == 1);
+        assert(gDdr.layout.cmd_stride == (k == 4 ? 20u : 24u) && gDdr.sh0.addr == 0x30000 && gDdr.mc0.addr == 0x30004);
+        assert(initCpuDdrVoter() == DdrInitStatus::Ready && gLiveMaps == 1 && gMmioReads == 1);
+    }
+    for (bool withAcv : {true, false}) {
+        reset(); makeDb(false, true, withAcv);
+        assert(initCpuDdrVoter() == DdrInitStatus::Ready && gDdr.count == (withAcv ? 3u : 2u));
+        assert(gDdr.addrs[0] == 0x30000 && gDdr.addrs[1] == 0x30004);
+        assert(gDdr.words[0][0] == 0x40000000u && gDdr.words[0][1] == 0x40000000u);
+        assert(gDdr.words[9][0] == 0x6fffffffu && gDdr.words[9][1] == 0x6fffffffu);
+        assert(gDdr.words[5][2] == (withAcv ? 0x60000000u : 0u));
+        assert(gDdr.words[6][2] == (withAcv ? 0x60000004u : 0u));
+    }
+    reset(); assert(!gLiveMaps);
+}
+""", preamble="")
 
 
 if __name__ == "__main__":

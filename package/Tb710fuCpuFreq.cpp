@@ -201,6 +201,14 @@ constexpr unsigned kTopCeilDdr = kDdrLevels - 5u;
 // Slow polling only after all domains settle with the screen off.
 constexpr uint32_t kDeepIdleBusyPm = 120u;
 constexpr unsigned kDeepIdleTicks = 8u;
+constexpr uint64_t kDdrInitDelayNs = 15000000000ull;
+constexpr unsigned kDdrInitMaxAttempts = 3u; // initial + 2 transient retries
+
+enum class DdrInitStatus : uint8_t {
+    Ready,
+    Retry,
+    Failed,
+};
 
 struct BcmInfo {
     uint32_t addr;
@@ -737,66 +745,89 @@ bool parseCmdDbBcm(const uint8_t *db, size_t bytes, const char *name, bool needU
     return false;
 }
 
-bool initCpuDdrVoter() {
-    if (gDdr.ready) return true;
-    IODeviceMemory *dbMem = IODeviceMemory::withRange(kCmdDbBase, kCmdDbSize);
-    IOMemoryMap *dbMap = dbMem ? dbMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-    if (dbMem) dbMem->release();
-    uint8_t *copy = dbMap ? static_cast<uint8_t *>(IOMallocData(kCmdDbSize)) : nullptr;
-    bool ok = false;
-    if (dbMap && copy) {
+DdrInitStatus initCpuDdrVoter() {
+    if (gDdr.ready) return DdrInitStatus::Ready;
+    // A validated table survives a transient RSC mapping failure. Retry only
+    // the missing step without rereading 128 KiB of uncached CMD DB.
+    if (!gDdr.count) {
+        IODeviceMemory *dbMem = IODeviceMemory::withRange(kCmdDbBase, kCmdDbSize);
+        IOMemoryMap *dbMap = dbMem ? dbMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        if (dbMem) dbMem->release();
+        if (!dbMap) return DdrInitStatus::Retry;
         const uintptr_t dbVa = static_cast<uintptr_t>(dbMap->getVirtualAddress());
+        if (!dbVa || dbMap->getLength() < kCmdDbSize) {
+            dbMap->release();
+            return DdrInitStatus::Retry;
+        }
+        uint8_t *copy = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+        if (!copy) {
+            dbMap->release();
+            return DdrInitStatus::Retry;
+        }
         for (uint32_t off = 0; off < kCmdDbSize; off += 4u) {
             const uint32_t w = rd32(dbVa, off);
             memcpy(copy + off, &w, 4u);
         }
-        const bool haveSh0 = parseCmdDbBcm(copy, kCmdDbSize, "SH0", true, gDdr.sh0);
-        const bool haveMc0 = parseCmdDbBcm(copy, kCmdDbSize, "MC0", true, gDdr.mc0);
-        const bool haveAcv = parseCmdDbBcm(copy, kCmdDbSize, "ACV", false, gDdr.acv);
-        if (haveSh0 && haveMc0) {
-            BcmInfo list[3] = {gDdr.sh0, gDdr.mc0, gDdr.acv};
-            const unsigned busw[3] = {16u, 4u, 0u};
-            const bool fixed[3] = {false, false, true};
-            gDdr.count = haveAcv ? 3u : 2u;
-            for (unsigned j = 0; j < gDdr.count; ++j) {
-                gDdr.addrs[j] = list[j].addr;
-                const bool commit = (j + 1u == gDdr.count) || (list[j].vcd != list[j + 1u].vcd);
-                for (unsigned i = 0; i < kDdrLevels; ++i) {
-                    uint32_t data = commit ? 0x40000000u : 0u;
-                    const uint32_t kbps = kCpuDdrKbps[i];
-                    if (kbps) {
-                        data |= 0x20000000u;
-                        if (fixed[j]) {
-                            if (kbps >= 10687500u) data |= 4u;
-                        } else {
-                            uint64_t peak = (static_cast<uint64_t>(kbps) * list[j].width) / busw[j];
-                            peak = (peak * 1000ULL) / list[j].unit;
-                            const uint32_t vote = peak > 0x3fffULL ? 0x3fffu : (peak ? static_cast<uint32_t>(peak) : 1u);
-                            data |= (vote << 14) | vote;
-                        }
+        dbMap->release();
+        BcmInfo sh0 = {}, mc0 = {}, acv = {};
+        const bool haveSh0 = parseCmdDbBcm(copy, kCmdDbSize, "SH0", true, sh0);
+        const bool haveMc0 = parseCmdDbBcm(copy, kCmdDbSize, "MC0", true, mc0);
+        const bool haveAcv = parseCmdDbBcm(copy, kCmdDbSize, "ACV", false, acv);
+        IOFreeData(copy, kCmdDbSize);
+        if (!haveSh0 || !haveMc0) return DdrInitStatus::Failed;
+
+        gDdr.sh0 = sh0;
+        gDdr.mc0 = mc0;
+        gDdr.acv = acv;
+        const BcmInfo list[3] = {sh0, mc0, acv};
+        const unsigned busw[3] = {16u, 4u, 0u};
+        const bool fixed[3] = {false, false, true};
+        gDdr.count = haveAcv ? 3u : 2u;
+        for (unsigned j = 0; j < gDdr.count; ++j) {
+            gDdr.addrs[j] = list[j].addr;
+            const bool commit = (j + 1u == gDdr.count) || (list[j].vcd != list[j + 1u].vcd);
+            for (unsigned i = 0; i < kDdrLevels; ++i) {
+                uint32_t data = commit ? 0x40000000u : 0u;
+                const uint32_t kbps = kCpuDdrKbps[i];
+                if (kbps) {
+                    data |= 0x20000000u;
+                    if (fixed[j]) {
+                        if (kbps >= 10687500u) data |= 4u;
+                    } else {
+                        uint64_t peak = (static_cast<uint64_t>(kbps) * list[j].width) / busw[j];
+                        peak = (peak * 1000ULL) / list[j].unit;
+                        const uint32_t vote = peak > 0x3fffULL ? 0x3fffu : (peak ? static_cast<uint32_t>(peak) : 1u);
+                        data |= (vote << 14) | vote;
                     }
-                    gDdr.words[i][j] = data;
                 }
+                gDdr.words[i][j] = data;
             }
-            ok = true;
         }
     }
-    if (copy) IOFreeData(copy, kCmdDbSize);
-    if (dbMap) dbMap->release();
-    if (!ok) return false;
 
     IODeviceMemory *rscMem = IODeviceMemory::withRange(kRscBase, kRscSize);
-    gDdr.rscMap = rscMem ? rscMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    IOMemoryMap *rscMap = rscMem ? rscMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     if (rscMem) rscMem->release();
-    gDdr.rscVa = gDdr.rscMap ? static_cast<uintptr_t>(gDdr.rscMap->getVirtualAddress()) : 0;
-    gDdr.ready = (gDdr.rscVa != 0);
-    gDdr.curLevel = 0;
-    if (gDdr.ready) {
-        gDdr.layout = qcom_rsc_layout(rd32(gDdr.rscVa, 0u));
-        printf("TB710FU cpufreq: DDR BCM voter ready (SH0=%#x MC0=%#x ACV=%#x cnt=%u)\n",
-               gDdr.sh0.addr, gDdr.mc0.addr, gDdr.acv.addr, gDdr.count);
+    if (!rscMap) return DdrInitStatus::Retry;
+    const uintptr_t rscVa = static_cast<uintptr_t>(rscMap->getVirtualAddress());
+    if (!rscVa || rscMap->getLength() < kRscSize) {
+        rscMap->release();
+        return DdrInitStatus::Retry;
     }
-    return gDdr.ready;
+    const uint32_t drvId = rd32(rscVa, 0u);
+    if (drvId == UINT32_MAX) {
+        rscMap->release();
+        return DdrInitStatus::Retry;
+    }
+
+    gDdr.layout = qcom_rsc_layout(drvId);
+    gDdr.rscMap = rscMap;
+    gDdr.rscVa = rscVa;
+    gDdr.curLevel = 0;
+    gDdr.ready = true;
+    printf("TB710FU cpufreq: DDR BCM voter ready (SH0=%#x MC0=%#x ACV=%#x cnt=%u)\n",
+           gDdr.sh0.addr, gDdr.mc0.addr, gDdr.acv.addr, gDdr.count);
+    return DdrInitStatus::Ready;
 }
 
 bool sendCpuDdrVote(unsigned level) {
@@ -1609,7 +1640,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t busyNs[kDomains] = {};
     uint32_t changes[kDomains] = {};
     bool fastPoll = false;
-    bool ddrInitTried = false;
+    unsigned ddrInitAttempts = 0;
     uint64_t ddrDelayNs = 0;
     TbPower::DdrVoteWindow ddrWindow = {};
     TbPower::SustainedLoad load = {};
@@ -2008,11 +2039,13 @@ void governorThread(void *, wait_result_t) {
 
         // CPU-side LLCC (SH0) + LPDDR5X (MC0) + ACV RPMh BCM dynamic voting (after WCN rails settle).
         if (gDdrEnable && lockAwakeSample(cycle)) {
-            if (!ddrInitTried) {
+            if (!gDdr.ready && ddrInitAttempts < kDdrInitMaxAttempts) {
                 ddrDelayNs += ns;
-                if (ddrDelayNs >= 15000000000ull) {
-                    ddrInitTried = true;
-                    initCpuDdrVoter();
+                if (ddrDelayNs >= kDdrInitDelayNs) {
+                    ddrDelayNs = 0;
+                    const DdrInitStatus status = initCpuDdrVoter();
+                    if (status == DdrInitStatus::Retry) ++ddrInitAttempts;
+                    else ddrInitAttempts = kDdrInitMaxAttempts;
                 }
             }
             if (gDdr.ready) {
