@@ -312,32 +312,57 @@ void spmiArmSrc(PmicSrc &s) {
     }
 }
 
-void spmiAlarmOff() {
-    if (gPmicAlarm.rc != 0 || !gPmicAlarm.chn) return;
-    (void)spmiWrite8(gPmicAlarm.chn, 0x46u, 0u);
-    (void)spmiWrite8(gPmicAlarm.chn, 0x48u, 1u);
+int spmiAlarmOff() {
+    if (gPmicAlarm.rc != 0 || !gPmicAlarm.chn) return -2;
+    const int rc0 = spmiWrite8(gPmicAlarm.chn, 0x46u, 0u);
+    const int rc1 = spmiWrite8(gPmicAlarm.chn, 0x48u, 1u);
     wr32(gPmicAlarm.chn, kSpmiIrqClear, gPmicAlarm.bit);
-    (void)spmiWrite8(gPmicAlarm.chn, 0x14u, gPmicAlarm.bit);
+    const int rc2 = spmiWrite8(gPmicAlarm.chn, 0x14u, gPmicAlarm.bit);
+    return rc0 != 0 ? rc0 : (rc1 != 0 ? rc1 : rc2);
+}
+
+// SPMI reads the seconds counter one byte at a time. If the low byte
+// ticked, retry the whole word so a carry cannot delay wake by 256 s.
+int spmiClockRead(uint32_t &seconds) {
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        uint8_t b[4] = {};
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const int rc = spmiRead8(gPmicClock.obs, static_cast<uint8_t>(0x48u + i), &b[i]);
+            if (rc != 0) return rc;
+        }
+        uint8_t lo = 0u;
+        const int rc = spmiRead8(gPmicClock.obs, 0x48u, &lo);
+        if (rc != 0) return rc;
+        if (lo == b[0]) {
+            seconds = le32p(b);
+            return 0;
+        }
+    }
+    return -5;
 }
 
 int spmiAlarmSet(uint32_t seconds) {
-    if (gPmicAlarm.rc != 0 || !gPmicAlarm.chn || !gPmicClock.obs) return -2;
-    spmiAlarmOff();
-    if (seconds == 0u) return 0;
+    if (gPmicAlarm.rc != 0 || !gPmicAlarm.chn) return -2;
+    if (seconds == 0u) return spmiAlarmOff();
+    if (!gPmicClock.obs) return -2;
+    const int offRc = spmiAlarmOff();
+    if (offRc != 0) return offRc;
     uint32_t now = 0u;
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        uint8_t b = 0u;
-        const int rc = spmiRead8(gPmicClock.obs, static_cast<uint8_t>(0x48u + i), &b);
-        if (rc != 0) return rc;
-        now |= static_cast<uint32_t>(b) << (8u * i);
-    }
+    const int readRc = spmiClockRead(now);
+    if (readRc != 0) return readRc;
+    if (seconds > UINT32_MAX - now) return -6;
     const uint32_t at = now + seconds;
     for (uint32_t i = 0u; i < 4u; ++i) {
         const int rc = spmiWrite8(gPmicAlarm.chn, static_cast<uint8_t>(0x40u + i),
                                   static_cast<uint8_t>((at >> (8u * i)) & 0xffu));
         if (rc != 0) return rc;
     }
-    return spmiWrite8(gPmicAlarm.chn, 0x46u, 0x80u);
+    const int enRc = spmiWrite8(gPmicAlarm.chn, 0x46u, 0x80u);
+    if (enRc != 0) {
+        (void)spmiAlarmOff();
+        return enRc;
+    }
+    return 0;
 }
 
 void dropForeign() {
@@ -1169,8 +1194,15 @@ extern "C" int tb710fu_lpm_pmic_should_wake(void) {
     }
     if (gPmicAlarm.rc == 0 && gPmicAlarm.chn) {
         const uint32_t st = rd32(gPmicAlarm.chn, kSpmiIrqStatus);
+        // dropForeign skips our APID. Drain unrelated latched bits here
+        // so a level interrupt cannot bounce the CPU straight back out.
+        const uint32_t other = st & ~static_cast<uint32_t>(gPmicAlarm.bit);
+        if (other) {
+            wr32(gPmicAlarm.chn, kSpmiIrqClear, other);
+            (void)spmiWrite8(gPmicAlarm.chn, 0x14u, static_cast<uint8_t>(other));
+        }
         if (st & gPmicAlarm.bit) {
-            spmiAlarmOff();
+            (void)spmiAlarmOff();
             gPmicWakeReason = 2u;
             return 2;
         }

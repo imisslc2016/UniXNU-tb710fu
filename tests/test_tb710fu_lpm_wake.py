@@ -68,7 +68,7 @@ uint32_t rd32(volatile uint8_t *base, uint32_t off) {
 void wr32(volatile uint8_t *, uint32_t, uint32_t) {}
 int spmiWrite8(volatile uint8_t *, uint8_t, uint8_t) { return 0; }
 int spmiAlarmSet(uint32_t seconds) { ++alarmSetCalls; lastAlarmSeconds = seconds; return alarmSetRet; }
-void spmiAlarmOff() { ++alarmOffCalls; }
+int spmiAlarmOff() { ++alarmOffCalls; return 0; }
 void dropForeign() {}
 bool ensurePmicIrqInited() {
     if (gPmicInited) return gPmicArmed;
@@ -115,6 +115,17 @@ int main() {
         tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
         assert(!alarmOffCalls && !votesClears && !wakeAfterSeconds && wakeAfterSetCalls == 1u);
     };
+
+    // A cancelled PM notification never reaches tick suspension.
+    reset(true); tb710fu_lpm_init_boot();
+    wakeAfterSeconds = 3;
+    tb710fu_lpm_before_sleep();
+    assert(!alarmSetCalls && !alarmOffCalls && !gArmedState);
+    tb710fu_lpm_before_sleep();
+    assert(!alarmSetCalls && !tickSuspendHook() && alarmSetCalls == 1);
+    tb710fu_lpm_enter_masked();
+    tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+    assert(alarmOffCalls == 1 && !wakeAfterSeconds);
 
     // Normal untimed standby uses PMIC wake without borrowing the RTC.
     reset(true); tb710fu_lpm_init_boot();
