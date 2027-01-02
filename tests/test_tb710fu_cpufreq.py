@@ -1156,6 +1156,16 @@ int main() {
     gov.tick();
     assert(gov.submitCycle == 20 && gov.fastPoll && gPerfCapLevel[2] == 8);
     assert(!gCurBusyPm[2]);
+
+    // Input invalidates old samples before CPU park. A new HID edge can
+    // share an absolute tick with the park and still request the wake floor.
+    tb710fu_cpu_sleep_prepare();
+    touchMach = nowNs;
+    tb710fu_cpu_sleep_resume();
+    overrideWaitNs = UINT64_MAX;
+    gov.tick();
+    assert(gov.submitCycle == 22 && gTouchActiveCached && gFramingCached);
+    checkVote(2, 6);
 }
 """)
 

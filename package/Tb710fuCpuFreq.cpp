@@ -1419,7 +1419,9 @@ void governorThread(void *, wait_result_t) {
         }
         const uint64_t lastTouch = tb710fu_touch_last_mach();
         const uint64_t touchCutoff = __atomic_load_n(&gSleepTouchCutoff, __ATOMIC_ACQUIRE);
-        const bool touchBoost = !screenOff && lastTouch > touchCutoff && t >= lastTouch &&
+        // Input invalidates old hints before CPU park. The first new edge
+        // may have the same absolute timestamp as the cutoff.
+        const bool touchBoost = !screenOff && lastTouch && lastTouch >= touchCutoff && t >= lastTouch &&
                                 t - lastTouch < interactionAbs;
         const bool interacting = touchBoost || (mode == TbPower::Performance && t < highFpsEnd);
         const bool warming = startup.update(mode, !screenOff, touchBoost, ns);

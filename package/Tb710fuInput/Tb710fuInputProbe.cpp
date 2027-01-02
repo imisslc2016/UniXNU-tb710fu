@@ -2057,15 +2057,35 @@ bool touch_engine(void)
 
 static volatile uint64_t gTouchLastMach = 0;
 
+// A parked stamp is invisible to the governors, but still orders a delayed
+// pre-sleep writer against the first wake event. Bit 63 is more than 12,000
+// years away on the 24 MHz counter. The timestamp is the entire payload.
+static constexpr uint64_t kTouchParked = 1ull << 63;
+
 extern "C" uint64_t tb710fu_touch_last_mach(void)
 {
-    return __atomic_load_n(&gTouchLastMach, __ATOMIC_RELAXED);
+    const uint64_t stamp = __atomic_load_n(&gTouchLastMach, __ATOMIC_RELAXED);
+    return stamp & kTouchParked ? 0 : stamp;
+}
+
+static inline uint64_t record_touch_last_mach(uint64_t now, bool park = false)
+{
+    const uint64_t next = park ? (now | kTouchParked) : now;
+    uint64_t prev = __atomic_load_n(&gTouchLastMach, __ATOMIC_RELAXED);
+    // Absolute time can stand still during suspend. Accept a new edge in
+    // the same tick as the park, without reviving older interaction hints.
+    while (now >= (prev & ~kTouchParked)) {
+        if (__atomic_compare_exchange_n(&gTouchLastMach, &prev, next, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return prev & kTouchParked ? 0 : prev;
+    }
+    return prev & ~kTouchParked;
 }
 
 static inline void note_hid_interaction(void)
 {
     const uint64_t now = mach_absolute_time();
-    const uint64_t prev = __atomic_exchange_n(&gTouchLastMach, now, __ATOMIC_RELAXED);
+    const uint64_t prev = record_touch_last_mach(now);
     uint64_t gapNs = 0;
     if (prev && now > prev) absolutetime_to_nanoseconds(now - prev, &gapNs);
     if (!prev || gapNs > 120000000ull) tb710fu_interaction_started(now);
@@ -3986,7 +4006,7 @@ void touch_loop(void)
         if (count > 0) {
             gPenMotion.pressed_ns = 0;
             const uint64_t contactTime = mach_absolute_time();
-            __atomic_store_n(&gTouchLastMach, contactTime, __ATOMIC_RELAXED);
+            (void)record_touch_last_mach(contactTime);
             if (!hadFingers) tb710fu_interaction_started(contactTime);
             __atomic_add_fetch(&gTouchContacts, 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&gTouchLastX, (uint32_t)rawPoints[0].x, __ATOMIC_RELAXED);
@@ -4516,6 +4536,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
             IOLockLock(gTouchFwLock);
             IOLockUnlock(gTouchFwLock);
         }
+        (void)record_touch_last_mach(mach_absolute_time(), true);
         if (tb710fu_backlight_park(&gWakeCycle.offGeneration)) gWakeCycle.ownsOff = true;
         sleepDrainBegin();
         if (tb710fu_gop_sleep_suspend) tb710fu_gop_sleep_suspend();

@@ -336,8 +336,17 @@ int run_backlight_op(int op, unsigned) {
 }
 void PE_parse_boot_argn(const char *, int *, unsigned) { assert(false); }
 #define BL_LOG(...) ((void)0)
-uint64_t mach_absolute_time() { return 5; }
-void tb710fu_interaction_started(uint64_t) { assert(!locked); }
+uint64_t nowTicks = 5;
+unsigned interactionStarts = 0;
+uint64_t lastInteractionTick = 0;
+bool hidDuringSuspend = false;
+uint64_t mach_absolute_time() { return nowTicks; }
+void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = 500000 * t; }
+void tb710fu_interaction_started(uint64_t at) {
+    assert(!locked);
+    ++interactionStarts;
+    lastInteractionTick = at;
+}
 void notifyPanelChange() { assert(!locked); }
 uint64_t tb710fu_pen_sleep_token() { return 0; }
 void tb710fu_pen_sleep_relit(uint64_t) { assert(!locked); }
@@ -373,9 +382,17 @@ bool gTorchBoardRestored;
 void (*tb710fu_lpm_exit_masked)();
 void *gKeysDevice;
 bool standbyCoverClosed() { return closed; }
+extern "C" uint64_t tb710fu_touch_last_mach(void);
+static inline void note_hid_interaction(void);
 void (*tb710fu_gop_sleep_suspend)() = [] {
     assert(!locked && drains == gStandbyWill && gTouchResume.parked(gTouchResume.ticket()));
+    assert(!tb710fu_touch_last_mach());
     scanout = false;
+    if (hidDuringSuspend) {
+        hidDuringSuspend = false;
+        nowTicks += 2;
+        note_hid_interaction();
+    }
 };
 bool (*tb710fu_gop_sleep_resume)() = [] { return scanout = panelReady; };
 bool (*tb710fu_gop_retry_on_power)(bool *) = [](bool *ready) {
@@ -405,6 +422,8 @@ void reportStandbyResume(bool, bool) { ++reports; gSleepDrain.pending = 0; }
                        'extern "C" int tb710fu_backlight_snapshot(')
         source += part("Tb710fuBacklightPm.cpp", "static bool changeBacklightPower(",
                        'extern "C" int tb710fu_backlight_set_level(')
+        source += part("Tb710fuInputProbe.cpp", "static volatile uint64_t gTouchLastMach = 0;",
+                       "// The touch worker is the only writer")
         source += part("Tb710fuInputProbe.cpp", "void restoreStandby()\n{", "volatile int32_t gCdcKeepInSleep")
         source += part("Tb710fuInputProbe.cpp", "static void resumeTouchAfterPanel(", "int32_t gStandbyFail")
         source += r"""
@@ -507,6 +526,73 @@ int main() {
     sample(0, 1);
     assert(pwrSleepDeadlineNs > now); // ordinary short press after a successful retry
     assert(touchWakes == beforeRetry + 1);
+    const auto timersBeforeCancel = timerReleases;
+    assert(!gKeyResume);
+    nowTicks = 1000;
+    note_hid_interaction();
+    assert(tb710fu_touch_last_mach() == 1000);
+    auto startsBefore = interactionStarts;
+    // Sleep cancel preserves a fresh edge recorded after the drain.
+    nowTicks = 1001;
+    begin();
+    assert(!tb710fu_touch_last_mach());
+    // A delayed writer must not refill an invalidated slot with an old hint.
+    (void)record_touch_last_mach(1000);
+    assert(!tb710fu_touch_last_mach());
+    nowTicks = 1002;
+    note_hid_interaction();
+    assert(interactionStarts == startsBefore + 1 && lastInteractionTick == 1002);
+    abort();
+    // Relighting the panel sends a separate governor wake.
+    assert(interactionStarts == startsBefore + 2 && lastInteractionTick == 1002);
+    startsBefore = interactionStarts;
+    assert(tb710fu_touch_last_mach() == 1002);
+    nowTicks = 1102; // 50 ms later (< 120 ms debounce window)
+    note_hid_interaction();
+    assert(tb710fu_touch_last_mach() == 1102);
+    assert(interactionStarts == startsBefore);
+    // Older writer or stale revoke cannot replace/erase a strictly newer hint.
+    assert(record_touch_last_mach(1000) == 1102 && tb710fu_touch_last_mach() == 1102);
+    (void)record_touch_last_mach(1005, true);
+    assert(tb710fu_touch_last_mach() == 1102);
+    // Fresh wake edge during suspend (before scanout finishes) survives finish().
+    nowTicks = 1400;
+    hidDuringSuspend = true;
+    begin();
+    assert(tb710fu_touch_last_mach() == 1402);
+    assert(interactionStarts == startsBefore + 1 && lastInteractionTick == 1402);
+    finish();
+    assert(tb710fu_touch_last_mach() == 1402);
+    // Same-tick wake edge (0 advance in sleep) still triggers after revoke.
+    startsBefore = interactionStarts;
+    nowTicks = 1800;
+    begin();
+    assert(!tb710fu_touch_last_mach());
+    note_hid_interaction();
+    assert(tb710fu_touch_last_mach() == 1800);
+    assert(interactionStarts == startsBefore + 1 && lastInteractionTick == 1800);
+    abort();
+    assert(tb710fu_touch_last_mach() == 1800);
+    assert(timerReleases == timersBeforeCancel);
+    // Real board restore: first wake edge (+2 ticks = 1 ms) triggers, second within 120 ms debounces.
+    nowTicks = 2200;
+    begin();
+    assert(!tb710fu_touch_last_mach());
+    restoreStandby();
+    assert(!tb710fu_touch_last_mach());
+    startsBefore = interactionStarts;
+    nowTicks = 2202;
+    note_hid_interaction();
+    assert(tb710fu_touch_last_mach() == 2202);
+    assert(interactionStarts == startsBefore + 1 && lastInteractionTick == 2202);
+    nowTicks = 2302; // 50 ms later (< 120 ms)
+    note_hid_interaction();
+    assert(tb710fu_touch_last_mach() == 2302);
+    assert(interactionStarts == startsBefore + 1);
+    // Fresh wake edge before PM completion survives finish().
+    finish();
+    assert(tb710fu_touch_last_mach() == 2302);
+    assert(timerReleases == timersBeforeCancel);
 }
 """
         self.compile_and_run(source)
