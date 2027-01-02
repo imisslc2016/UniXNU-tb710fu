@@ -47,7 +47,16 @@ extern uint32_t tb710fu_cdc_dark_waits(void) __attribute__((weak_import));
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void);
 extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t);
 
+// The pinned scheduler exports this read-only accessor, declared in
+// kern/sched_prim.h only under MACH_KERNEL_PRIVATE.
+extern "C" perfcontrol_class_t thread_get_perfcontrol_class(thread_t);
+
 namespace {
+bool sameRunningThread(uint64_t id, perfcontrol_class_t cls) {
+    thread_t t = current_thread();
+    return t && thread_tid(t) == id && thread_get_perfcontrol_class(t) == cls;
+}
+
 int gPowerMode = TbPower::Balanced;
 uint64_t gInteractionStart = 0;
 uint64_t gPolicyChanged = 0;
@@ -301,6 +310,7 @@ uint32_t gPerfModeCached = 0;
 uint64_t gWiActiveEnd = 0;
 uint64_t gWiMaxHoldAbs = 0;
 uint64_t gSustainedRunAbs = 0;
+uint64_t gEarlyRunAbs = 0, gEarlyCooldownAbs = 0;
 uint64_t gSubmitStart = 0, gSubmitDurationAbs = 0;
 TbPower::QuantumPeakWindow gQuantumPeak = {};
 uint64_t gQuantumPeakMaxAgeAbs = 0;
@@ -322,9 +332,10 @@ struct alignas(64) PerfCswCounter {
     uint64_t value;
     uint64_t quantumRises;
     // The scheduler owns these fields on the current CPU.
-    uint64_t started, threadId;
+    uint64_t started, threadId, lastEarlyArm;
     uint32_t cycle, mode;
     perfcontrol_class_t cls;
+    bool earlyPending;
     // A single atomic snapshot for the governor. 0 is IDLE, 1 is a
     // running thread without a foreground vote.
     uint64_t running;
@@ -961,14 +972,29 @@ inline bool quantumPeakEligible(uint32_t mode, uint32_t cycle, uint64_t timestam
     return gQuantumPeak.eligible(mode, cycle, timestamp, gQuantumPeakMaxAgeAbs);
 }
 
+inline bool thermalWindowReady(uint32_t mode, uint32_t cycle, uint64_t timestamp) {
+    // Acquire the GPU sample before consuming its temperature.
+    if (!tb710fu_a750_cpu_peer_ready(timestamp, gGpuPeerMaxAgeAbs)) return false;
+    const int gpu = tb710fu_a750_temp_deci_c();
+    return gpu > 0 && gpu < kGpuGamingDeciC && quantumPeakEligible(mode, cycle, timestamp);
+}
+
+inline unsigned foregroundActiveLevel(unsigned d, uint32_t mode, perfcontrol_class_t cls) {
+    const PerfLevels &levels = mode == TbPower::Balanced ? gBalancedForeground[d] : gPerfLevels[d][mode];
+    return cls == PERFCONTROL_CLASS_UI ? levels.ui : levels.initiated;
+}
+
+enum class PerfVote { Normal, Foreground, Early, Quantum };
+
 bool perfctlRaise(unsigned d, unsigned want, uint32_t sampledMode, uint32_t cycle = sleepCycle(),
-                  bool foreground = false, uint64_t quantum = 0) {
-    // Revisit only a cold foreground run that lasted through a full quantum.
-    // Use the already filtered LUT. Cap and thermal evidence are checked
-    // again after the try-lock and never require an IRQ-time sensor read.
+                  PerfVote vote = PerfVote::Normal, uint64_t revisit = 0) {
+    // Of the two revisits, only a full quantum extends logical demand.
+    // Early votes expire at the next sample. Both use pre-filtered LUTs
+    // and cached thermal evidence, with no IRQ-time sensor reads.
+    const bool transient = vote == PerfVote::Early;
     const unsigned normal = want;
-    const bool peak = quantum && foreground && d && gLevels[d].count > want + 1u &&
-                      quantumPeakEligible(sampledMode, cycle, quantum);
+    const bool peak = vote == PerfVote::Quantum && d && gLevels[d].count > want + 1u &&
+                      quantumPeakEligible(sampledMode, cycle, revisit);
     if (peak) want = gLevels[d].count - 1u;
     // Avoid lock traffic on the common no-change path. A cap or a new
     // governor vote can land between this check and the try-lock.
@@ -976,15 +1002,16 @@ bool perfctlRaise(unsigned d, unsigned want, uint32_t sampledMode, uint32_t cycl
     if (want > limit) want = limit;
     Window &w = gDomain[d];
     if (want <= __atomic_load_n(&w.demand, __ATOMIC_RELAXED)) return false;
+    if (transient && want <= __atomic_load_n(&gCurLevelIdx[d], __ATOMIC_RELAXED)) return false;
     IOSimpleLock *lock = gPerfVoteLock[d];
     if ((cycle & 1u) || !lock || !IOSimpleLockTryLock(lock)) return false;
-    if (peak) {
-        // A750 can revoke its sample independently between governor ticks.
-        const bool fresh = tb710fu_a750_cpu_peer_ready(quantum, gGpuPeerMaxAgeAbs);
-        const int gpu = tb710fu_a750_temp_deci_c();
-        if (!fresh || gpu <= 0 || gpu >= kGpuGamingDeciC ||
-            !quantumPeakEligible(sampledMode, cycle, quantum))
-            want = normal;
+    // The GPU can revoke its sample independently of the CPU governor.
+    if ((transient || peak) && !thermalWindowReady(sampledMode, cycle, revisit)) {
+        if (transient) {
+            IOSimpleLockUnlock(lock);
+            return false;
+        }
+        want = normal;
     }
     const unsigned cap = __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED);
     if (want > cap) want = cap;
@@ -998,12 +1025,12 @@ bool perfctlRaise(unsigned d, unsigned want, uint32_t sampledMode, uint32_t cycl
                         want < gLevels[d].count &&
                         want > previous &&
                         !tb710fu_backlight_is_off();
-    if (accept) {
+    if (accept && !transient) {
         // A genuine new dispatch can reclaim only the unexpired portion of
         // the normal hold. A changed mode or tighter cap wins immediately.
-        const bool track = foreground && d >= 2u && sampledMode != TbPower::Saver &&
+        const bool track = vote != PerfVote::Normal && d >= 2u && sampledMode != TbPower::Saver &&
                            gPerfLevels[d][sampledMode].idleKnee;
-        if (track && !quantum && w.tailMode == sampledMode + 1 && w.parkedLevel > want)
+        if (track && vote == PerfVote::Foreground && w.tailMode == sampledMode + 1 && w.parkedLevel > want)
             want = w.parkedLevel <= cap ? w.parkedLevel : cap;
         w.tailMode = track ? static_cast<uint8_t>(sampledMode + 1u) : 0;
         w.quietSamples = w.parkedLevel = 0;
@@ -1015,7 +1042,8 @@ bool perfctlRaise(unsigned d, unsigned want, uint32_t sampledMode, uint32_t cycl
     }
     // A higher peer vote can hide a genuine dispatch. Keep its normal
     // demand without renewing the peak past the next governor sample.
-    if (accept) {
+    // A transient mid-quantum raise leaves the original hold unchanged.
+    if (accept && !transient) {
         const unsigned demand = peak && want > normal ? normal : want;
         if (demand > previous) __atomic_store_n(&w.demand, demand, __ATOMIC_RELAXED);
     }
@@ -1185,9 +1213,15 @@ void perfctlCsw(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp, ui
                 struct perfcontrol_thread_data *offcore,
                 struct perfcontrol_thread_data *oncore,
                 struct perfcontrol_cpu_counters *,
-                uint64_t *) {
+                uint64_t *timeout_ticks) {
     if (cpu_id >= kCpus) return;
     auto &run = gPerfCswCount[cpu_id];
+    // IDLE deactivates XNU running timers without clearing their slots.
+    // Cancel before every early return, or replace below for a new run.
+    if (run.earlyPending) {
+        run.earlyPending = false;
+        if (timeout_ticks) *timeout_ticks = UINT64_MAX;
+    }
     if (run.started && oncore && offcore && timestamp - run.started >= gQueueWaitMinAbs)
         rememberForeground(run, event, cpu_id, timestamp, *offcore, *oncore);
     run.started = 0;
@@ -1257,6 +1291,9 @@ void perfctlCsw(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp, ui
 
     if (sampledMode != TbPower::Saver && !(cycle & 1u) && want == levels.idleKnee &&
         (cls == PERFCONTROL_CLASS_UI || cls == PERFCONTROL_CLASS_USER_INITIATED)) {
+        // Absolute time can stand still over sleep. A pre-sleep arm must
+        // not spend the first cold foreground opportunity on resume.
+        if (run.cycle != cycle) run.lastEarlyArm = 0;
         run.threadId = oncore->thread_id;
         run.cycle = cycle;
         run.mode = sampledMode;
@@ -1270,25 +1307,72 @@ void perfctlCsw(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp, ui
         want = gA720DispatchLevel;
     if (pCoreFg && d >= 2u && !(cycle & 1u) && want)
         __atomic_store_n(&run.running, foregroundKey(cycle, sampledMode) | want, __ATOMIC_RELEASE);
-    (void)perfctlRaise(d, want, sampledMode, cycle, pCoreFg);
+    (void)perfctlRaise(d, want, sampledMode, cycle,
+                       pCoreFg ? PerfVote::Foreground : PerfVote::Normal);
+
+    // A cold dispatch on X4 or the high A720 pair may finish before
+    // the 10 ms quantum. Revisit at most once, only while it is running.
+    if (!run.started || !pCoreFg || d < 2u || !timeout_ticks || !want || active ||
+        wiActive || !gEarlyRunAbs || !gEarlyCooldownAbs ||
+        (run.lastEarlyArm && (timestamp < run.lastEarlyArm ||
+         timestamp - run.lastEarlyArm < gEarlyCooldownAbs)) ||
+        __atomic_load_n(&gFramingCached, __ATOMIC_RELAXED)) return;
+    const unsigned target = foregroundActiveLevel(d, sampledMode, cls);
+    const unsigned physical = __atomic_load_n(&gCurLevelIdx[d], __ATOMIC_RELAXED);
+    if (target <= want || target <= physical ||
+        __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED) <= physical ||
+        sampledMode != static_cast<uint32_t>(tb710fu_power_mode()) ||
+        tb710fu_backlight_is_off() || !thermalWindowReady(sampledMode, cycle, timestamp)) return;
+    run.lastEarlyArm = timestamp;
+    run.earlyPending = true;
+    *timeout_ticks = gEarlyRunAbs;
 }
 
 // Revisit an idle-knee dispatch once if it runs through a whole quantum.
-// No new timer, no waiting for the domain writer, no synthetic switch.
+// Do not renew a running timer or wait for a domain writer here.
 void perfctlStateUpdate(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp,
-                        uint32_t, struct perfcontrol_thread_data *thread, uint64_t *) {
-    if (event != QUANTUM_EXPIRY || cpu_id >= kCpus || !thread) return;
+                        uint32_t, struct perfcontrol_thread_data *thread,
+                        uint64_t *timeout_ticks) {
+    if (cpu_id >= kCpus) return;
     auto &run = gPerfCswCount[cpu_id];
-    if (!run.started || timestamp < run.started || timestamp - run.started < gSustainedRunAbs ||
-        !run.threadId || run.threadId != thread->thread_id || run.cls != thread->perfctl_class) return;
+    if (!run.earlyPending && event != QUANTUM_EXPIRY) return;
+    const bool match = thread && run.started && timestamp >= run.started && run.threadId &&
+                       run.threadId == thread->thread_id && run.cls == thread->perfctl_class;
+    const bool sustained = match && event == QUANTUM_EXPIRY && timestamp - run.started >= gSustainedRunAbs;
+    if (run.earlyPending && (!match || sustained)) {
+        run.earlyPending = false;
+        if (timeout_ticks) *timeout_ticks = UINT64_MAX;
+    }
+    if (!sustained) return;
     run.started = 0;
     const unsigned d = gCpuDomain[cpu_id];
     if (d >= kDomains || !__atomic_load_n(&gPerfDomainReady[d], __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED)) return;
-    const PerfLevels &levels = run.mode == TbPower::Balanced ? gBalancedForeground[d] : gPerfLevels[d][run.mode];
-    const unsigned want = run.cls == PERFCONTROL_CLASS_UI ? levels.ui : levels.initiated;
-    if (perfctlRaise(d, want, run.mode, run.cycle, true, timestamp))
+    const unsigned want = foregroundActiveLevel(d, run.mode, run.cls);
+    if (perfctlRaise(d, want, run.mode, run.cycle, PerfVote::Quantum, timestamp))
         __atomic_fetch_add(&run.quantumRises, 1ull, __ATOMIC_RELAXED);
+}
+
+// XNU starts with EndOfAllTime. Never rearm on expiry or use a stale
+// QoS after an in-place priority change. Keep run.started for the normal
+// quantum callback and for a possible short, preempted continuation.
+void perfctlRunningTimerExpire(uint64_t now, uint32_t, uint32_t cpu_id, uint64_t *timeout_ticks) {
+    if (timeout_ticks) *timeout_ticks = UINT64_MAX;
+    if (cpu_id >= kCpus) return;
+    auto &run = gPerfCswCount[cpu_id];
+    if (!run.earlyPending) return;
+    run.earlyPending = false;
+    if (!run.started || now < run.started || now - run.started < gEarlyRunAbs ||
+        run.cycle != sleepCycle() || !sameRunningThread(run.threadId, run.cls)) return;
+    const uint64_t running = __atomic_load_n(&run.running, __ATOMIC_ACQUIRE);
+    if ((running & ~0xffull) != foregroundKey(run.cycle, run.mode)) return;
+    const unsigned d = gCpuDomain[cpu_id];
+    if (d < 2u || d >= kDomains || !__atomic_load_n(&gPerfDomainReady[d], __ATOMIC_ACQUIRE)) return;
+    // In Performance mode the filtered ceiling is available early. Balanced
+    // still needs a full quantum to go above the normal foreground row.
+    const unsigned want = run.mode == TbPower::Performance
+        ? gLevels[d].count - 1u : foregroundActiveLevel(d, run.mode, run.cls);
+    (void)perfctlRaise(d, want, run.mode, run.cycle, PerfVote::Early, now);
 }
 
 void registerPerfControl() {
@@ -1302,16 +1386,19 @@ void registerPerfControl() {
     IOLockUnlock(gLock);
     nanoseconds_to_absolutetime(33000000ull, &gWiMaxHoldAbs);
     nanoseconds_to_absolutetime(8000000ull, &gSustainedRunAbs);
+    nanoseconds_to_absolutetime(4000000ull, &gEarlyRunAbs);
+    nanoseconds_to_absolutetime(48000000ull, &gEarlyCooldownAbs);
     nanoseconds_to_absolutetime(TbPower::SubmitStartup::durationNs, &gSubmitDurationAbs);
     nanoseconds_to_absolutetime(TbPower::QuantumPeakWindow::maxAgeNs, &gQuantumPeakMaxAgeAbs);
     nanoseconds_to_absolutetime(2000000ull, &gQueueWaitMinAbs);
     nanoseconds_to_absolutetime(1000000000ull, &gQueueWaitMaxAbs);
     static struct sched_perfcontrol_callbacks cbs = {};
-    cbs.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_8;
+    cbs.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_10;
     cbs.work_interval_notify = perfctlWorkIntervalNotify;
     cbs.csw = perfctlCsw;
     cbs.state_update = perfctlStateUpdate;
     cbs.work_interval_ctl = perfctlWorkIntervalCtl;
+    cbs.running_timer_expire = perfctlRunningTimerExpire;
     sched_perfcontrol_register_callbacks(&cbs, sizeof(PerfThreadState));
     __atomic_store_n(&gPerfCtlRegistered, 1u, __ATOMIC_RELEASE);
 }

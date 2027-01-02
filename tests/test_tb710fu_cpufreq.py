@@ -27,7 +27,11 @@ PREAMBLE = r"""
 int gpuTempDeciC = 500;
 bool peerThermalReady = true;
 int tb710fu_a750_temp_deci_c() { return gpuTempDeciC; }
-extern "C" bool tb710fu_a750_cpu_peer_ready(uint64_t, uint64_t maxAge) { return maxAge && peerThermalReady; }
+void (*duringThermalReady)();
+extern "C" bool tb710fu_a750_cpu_peer_ready(uint64_t, uint64_t maxAge) {
+    if (duringThermalReady) { auto f = duringThermalReady; duringThermalReady = nullptr; f(); }
+    return maxAge && peerThermalReady;
+}
 struct IOMemoryMap;
 struct IOLock { bool held; };
 IOLock governor{};
@@ -47,6 +51,10 @@ struct perfcontrol_thread_data {
     uint64_t scheduling_latency_at_same_basepri = 0;
     void *perfctl_state = nullptr;
 };
+perfcontrol_thread_data *liveThread = nullptr;
+bool sameRunningThread(uint64_t id, perfcontrol_class_t cls) {
+    return liveThread && liveThread->thread_id == id && liveThread->perfctl_class == cls;
+}
 struct perfcontrol_cpu_counters {};
 """ + section("constexpr unsigned kDomains", "constexpr uint64_t kDomainBase") + section(
     "constexpr unsigned kDomainHwSlots", "// Runtime-populated"
@@ -260,6 +268,35 @@ struct ReplayGovernor {
         } while (false);
     }
 };
+"""
+
+
+REGISTER_PERFCONTROL = r"""
+using perfcontrol_state_t = void *;
+using perfcontrol_work_interval_t = void *;
+using perfcontrol_work_interval_instance_t = void *;
+enum { SCHED_PERFCONTROL_CALLBACKS_VERSION_10 = 10 };
+struct sched_perfcontrol_callbacks {
+    unsigned version;
+    void (*work_interval_notify)(perfcontrol_state_t, perfcontrol_work_interval_t);
+    void (*csw)(perfcontrol_event, uint32_t, uint64_t, uint32_t, perfcontrol_thread_data *,
+                perfcontrol_thread_data *, perfcontrol_cpu_counters *, uint64_t *);
+    void (*state_update)(perfcontrol_event, uint32_t, uint64_t, uint32_t, perfcontrol_thread_data *, uint64_t *);
+    void (*work_interval_ctl)(perfcontrol_state_t, perfcontrol_work_interval_instance_t);
+    void (*running_timer_expire)(uint64_t, uint32_t, uint32_t, uint64_t *);
+};
+void perfctlWorkIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t) {}
+void perfctlWorkIntervalCtl(perfcontrol_state_t, perfcontrol_work_interval_instance_t) {}
+void PE_parse_boot_argn(const char *, void *, int) {}
+IOSimpleLock *IOSimpleLockAlloc() { static unsigned next = 0; assert(next < kDomains); return &locks[next++]; }
+unsigned registeredStateSize = 0;
+void sched_perfcontrol_register_callbacks(sched_perfcontrol_callbacks *cbs, unsigned sz) {
+    assert(cbs->version == SCHED_PERFCONTROL_CALLBACKS_VERSION_10 && cbs->csw == perfctlCsw &&
+           cbs->state_update == perfctlStateUpdate && cbs->running_timer_expire == perfctlRunningTimerExpire);
+    assert(cbs->work_interval_notify == perfctlWorkIntervalNotify &&
+           cbs->work_interval_ctl == perfctlWorkIntervalCtl);
+    registeredStateSize = sz;
+}
 """
 
 
@@ -848,30 +885,9 @@ int main() {
 """)
 
     def test_queued_foreground_dispatch(self):
-        self.run_cpp(r"""
+        self.run_cpp(REGISTER_PERFCONTROL + r"""
 #include <limits>
-using perfcontrol_state_t = void *;
-using perfcontrol_work_interval_t = void *;
-using perfcontrol_work_interval_instance_t = void *;
-enum { SCHED_PERFCONTROL_CALLBACKS_VERSION_8 = 8 };
-struct sched_perfcontrol_callbacks {
-    unsigned version;
-    void (*work_interval_notify)(perfcontrol_state_t, perfcontrol_work_interval_t);
-    void (*csw)(perfcontrol_event, uint32_t, uint64_t, uint32_t,
-                perfcontrol_thread_data *, perfcontrol_thread_data *,
-                perfcontrol_cpu_counters *, uint64_t *);
-    void (*state_update)(perfcontrol_event, uint32_t, uint64_t, uint32_t,
-                         perfcontrol_thread_data *, uint64_t *);
-    void (*work_interval_ctl)(perfcontrol_state_t, perfcontrol_work_interval_instance_t);
-};
-void perfctlWorkIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t) {}
-void perfctlWorkIntervalCtl(perfcontrol_state_t, perfcontrol_work_interval_instance_t) {}
-void PE_parse_boot_argn(const char *, void *, int) {}
-IOSimpleLock *IOSimpleLockAlloc() { static unsigned next = 0; assert(next < 4); return &locks[next++]; }
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns * 192ull / 10000ull; }
-void sched_perfcontrol_register_callbacks(sched_perfcontrol_callbacks *cbs, unsigned) {
-    assert(cbs->csw == perfctlCsw && cbs->version == SCHED_PERFCONTROL_CALLBACKS_VERSION_8);
-}
 """ + section("void registerPerfControl(", "void setL3Level(") + r"""
 int main() {
     using namespace TbPower;
@@ -1310,32 +1326,9 @@ int main() {
 
 
     def test_preempted_foreground_continuation(self):
-        self.run_cpp(r"""
+        self.run_cpp(REGISTER_PERFCONTROL + r"""
 #include <limits>
-using perfcontrol_state_t = void *;
-using perfcontrol_work_interval_t = void *;
-using perfcontrol_work_interval_instance_t = void *;
-enum { SCHED_PERFCONTROL_CALLBACKS_VERSION_8 = 8 };
-struct sched_perfcontrol_callbacks {
-    unsigned version;
-    void (*work_interval_notify)(perfcontrol_state_t, perfcontrol_work_interval_t);
-    void (*csw)(perfcontrol_event, uint32_t, uint64_t, uint32_t,
-                perfcontrol_thread_data *, perfcontrol_thread_data *,
-                perfcontrol_cpu_counters *, uint64_t *);
-    void (*state_update)(perfcontrol_event, uint32_t, uint64_t, uint32_t,
-                         perfcontrol_thread_data *, uint64_t *);
-    void (*work_interval_ctl)(perfcontrol_state_t, perfcontrol_work_interval_instance_t);
-};
-void perfctlWorkIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t) {}
-void perfctlWorkIntervalCtl(perfcontrol_state_t, perfcontrol_work_interval_instance_t) {}
-void PE_parse_boot_argn(const char *, void *, int) {}
-IOSimpleLock *IOSimpleLockAlloc() { static unsigned n = 0; assert(n < 4); return &locks[n++]; }
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns * 24ull / 1000ull; }
-unsigned registeredStateSize = 0;
-void sched_perfcontrol_register_callbacks(sched_perfcontrol_callbacks *cbs, unsigned sz) {
-    assert(cbs->csw == perfctlCsw && cbs->version == SCHED_PERFCONTROL_CALLBACKS_VERSION_8);
-    registeredStateSize = sz;
-}
 """ + section("void registerPerfControl(", "void setL3Level(") + r"""
 int main() {
     using namespace TbPower;
@@ -1857,27 +1850,7 @@ int main() {
     checkVote(2, 7); assert(gDomain[2].voted == 7 && gDomain[2].votedKHz == 1728000);
 }
 """)
-        self.run_cpp(REPLAY_GOVERNOR + r"""
-using perfcontrol_state_t = void *;
-using perfcontrol_work_interval_t = void *;
-using perfcontrol_work_interval_instance_t = void *;
-enum { SCHED_PERFCONTROL_CALLBACKS_VERSION_8 = 8 };
-struct sched_perfcontrol_callbacks {
-    unsigned version;
-    void (*work_interval_notify)(perfcontrol_state_t, perfcontrol_work_interval_t);
-    void (*csw)(perfcontrol_event, uint32_t, uint64_t, uint32_t, perfcontrol_thread_data *,
-                perfcontrol_thread_data *, perfcontrol_cpu_counters *, uint64_t *);
-    void (*state_update)(perfcontrol_event, uint32_t, uint64_t, uint32_t, perfcontrol_thread_data *, uint64_t *);
-    void (*work_interval_ctl)(perfcontrol_state_t, perfcontrol_work_interval_instance_t);
-};
-void perfctlWorkIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t) {}
-void perfctlWorkIntervalCtl(perfcontrol_state_t, perfcontrol_work_interval_instance_t) {}
-void PE_parse_boot_argn(const char *, void *, int) {}
-IOSimpleLock *IOSimpleLockAlloc() { static unsigned n = 0; assert(n < kDomains); return &locks[n++]; }
-void sched_perfcontrol_register_callbacks(sched_perfcontrol_callbacks *cbs, unsigned) {
-    assert(cbs->csw == perfctlCsw && cbs->state_update == perfctlStateUpdate);
-}
-""" + section("void registerPerfControl(", "void setL3Level(") + r"""
+        self.run_cpp(REPLAY_GOVERNOR + REGISTER_PERFCONTROL + section("void registerPerfControl(", "void setL3Level(") + r"""
 ReplayGovernor *gTestGov = nullptr;
 int main() {
     using namespace TbPower;
@@ -1998,6 +1971,202 @@ int main() {
     tb710fu_cpu_sleep_prepare(); tb710fu_cpu_sleep_resume(); gov.tick(); resetD(2);
     qexp(5, nowNs + 10 * kMs, &ui); checkVote(2, 0);
     runQ(5, kUi, nowNs, nowNs + 10 * kMs, 3, 8);
+}
+""")
+
+    def test_running_timer_transient_raise(self):
+        self.run_cpp(REPLAY_GOVERNOR + REGISTER_PERFCONTROL + section("void registerPerfControl(", "void setL3Level(") + r"""
+int main() {
+    using namespace TbPower;
+    constexpr int kUi = PERFCONTROL_CLASS_UI, kIn = PERFCONTROL_CLASS_USER_INITIATED;
+    registerPerfControl();
+    assert(gPerfCtlRegistered && gEarlyRunAbs == 4 * kMs && gEarlyCooldownAbs == 48 * kMs);
+    const uint64_t earlyRun = gEarlyRunAbs, earlyCd = gEarlyCooldownAbs;
+    for (unsigned d = 0; d < kDomains; ++d) { setup(d); gDomain[d].usableRows = gLevels[d].count; }
+    ReplayGovernor gov;
+    for (unsigned d = 0; d < kDomains; ++d) gov.ready[d] = true;
+    auto clearD = [&](unsigned d, unsigned cap = 8, unsigned peer = 0) {
+        unsigned c = 0, dn = 0; (void)commitDomainVote(d, 0, cap, 1, false, peer, c, dn);
+    };
+    auto reset = [&](int mode = Balanced, unsigned cap = 8, unsigned peer = 0) {
+        dark = false; gScreenOffCached = 0; gPowerMode = mode;
+        peerThermalReady = true; gpuTempDeciC = 500; cpuTempDeciC = 500; tsensBothBanks = true;
+        gTouchActiveCached = gFramingCached = 0; gWiActiveEnd = gSubmitStart = 0;
+        liveThread = nullptr; beforeTry = nullptr;
+        gEarlyRunAbs = earlyRun;
+        gEarlyCooldownAbs = earlyCd;
+        for (unsigned c = 0; c < kCpus; ++c) { cpuBusyPm[c] = 0; gPerfCswCount[c] = {}; }
+        for (unsigned d = 0; d < kDomains; ++d) {
+            gCurBusyPm[d] = gov.cur[d] = gov.down[d] = 0;
+            gov.activity[d].quietTicks = cpuQuietFastTicks;
+            clearD(d);
+        }
+        if (sleepCycle() & 1u) tb710fu_cpu_sleep_resume();
+        gov.tick();
+        if (cap != 8 || peer) clearD(2, cap, peer);
+    };
+    auto arm = [&](unsigned cpu, perfcontrol_thread_data *t, uint64_t ts, perfcontrol_event ev = CONTEXT_SWITCH) {
+        uint64_t tout = 0; perfctlCsw(ev, cpu, ts, 0, nullptr, t, nullptr, &tout); return tout;
+    };
+    auto expire = [&](unsigned cpu, uint64_t ts) {
+        uint64_t tout = 0; perfctlRunningTimerExpire(ts, 0, cpu, &tout); assert(tout == UINT64_MAX);
+    };
+    perfcontrol_thread_data ui{kUi, 71}, user{kIn, 72}, idleT{PERFCONTROL_CLASS_IDLE, 1};
+    // Happy path: cold D2 UI/USER_INITIATED (Balanced/Performance) raise physically, keep demand at knee,
+    // do not extend tail via commitDomainVote, and stay eligible for sustained quantum peak.
+    for (int mode : {Balanced, Performance}) {
+        const unsigned knee = mode == Balanced ? 3u : 2u;
+        const unsigned target = mode == Balanced ? 6u : 8u;
+        for (perfcontrol_thread_data *t : {&ui, &user}) {
+            reset(mode); const uint64_t t0 = nowNs;
+            const unsigned f0 = gPerfFastUps[2]; const uint64_t q0 = gPerfCswCount[5].quantumRises;
+            assert(arm(5, t, t0) == earlyRun && gPerfCswCount[5].earlyPending == 1);
+            checkVote(2, knee); assert(gDomain[2].demand == knee && gPerfFastUps[2] == f0 + 1);
+            liveThread = t; expire(5, t0 + earlyRun);
+            checkVote(2, target); assert(gDomain[2].demand == knee && !gPerfCswCount[5].earlyPending);
+            assert(gPerfCswCount[5].started == t0 && gPerfFastUps[2] == f0 + 2);
+            expire(5, t0 + earlyRun + 1); checkVote(2, target); assert(gPerfFastUps[2] == f0 + 2);
+            unsigned cur = knee, down = 2;
+            assert(commitDomainVote(2, 0, 8, 4, false, 0, cur, down));
+            assert(cur == knee && down == 3 && gDomain[2].demand == knee); checkVote(2, knee);
+            assert(commitDomainVote(2, 0, 8, 4, false, 0, cur, down));
+            assert(!cur && !down && !gDomain[2].demand); checkVote(2, 0);
+            perfctlStateUpdate(QUANTUM_EXPIRY, 5, t0 + gSustainedRunAbs, 0, t, nullptr);
+            checkVote(2, 8); assert(gDomain[2].demand == 6 && gPerfCswCount[5].quantumRises == q0 + 1);
+        }
+    }
+    // A720-high shares a domain but each CPU owns an independent timer.
+    reset();
+    assert(arm(1, &ui, nowNs) == earlyRun);
+    perfcontrol_thread_data otherUi{kUi, 73};
+    assert(arm(2, &otherUi, nowNs) == earlyRun);
+    assert(arm(1, &idleT, nowNs + earlyRun, IDLE) == UINT64_MAX);
+    liveThread = &idleT;
+    expire(1, nowNs + earlyRun); checkVote(3, 3);
+    liveThread = &otherUi;
+    expire(2, nowNs + earlyRun); checkVote(3, 6);
+    assert(gDomain[3].demand == 3);
+    assert(arm(2, &idleT, nowNs + earlyRun, IDLE) == 0);
+    // A sleep cycle fences both old timers and their cooldown.
+    reset(); {
+        const uint64_t t0 = nowNs;
+        assert(arm(5, &ui, t0) == earlyRun);
+        tb710fu_cpu_sleep_prepare(); tb710fu_cpu_sleep_resume();
+        overrideWaitNs = 6 * kMs; gov.tick();
+        liveThread = &ui; expire(5, nowNs); checkVote(2, 0);
+        assert(nowNs - t0 < earlyCd && arm(5, &ui, nowNs) == earlyRun);
+    }
+    // Cancels (IDLE/null/CSW), liveThread id/class/null mismatch, premature/rewind/invalid running states.
+    for (int k = 0; k < 3; ++k) {
+        reset(); const uint64_t t0 = nowNs; assert(arm(5, &ui, t0) == earlyRun);
+        assert(arm(5, k == 0 ? &idleT : (k == 1 ? nullptr : &user), t0 + 1, k == 0 ? IDLE : CONTEXT_SWITCH) == UINT64_MAX);
+        assert(!gPerfCswCount[5].earlyPending); liveThread = &ui; expire(5, t0 + earlyRun); checkVote(2, 3);
+    }
+    perfcontrol_thread_data badId{kUi, 99}, badCls{kIn, 71};
+    for (perfcontrol_thread_data *lt : {static_cast<perfcontrol_thread_data *>(nullptr), &badId, &badCls}) {
+        reset(); const uint64_t t0 = nowNs; assert(arm(5, &ui, t0) == earlyRun);
+        liveThread = lt; expire(5, t0 + earlyRun); checkVote(2, 3); assert(!gPerfCswCount[5].earlyPending);
+    }
+    for (int k = 0; k < 4; ++k) {
+        reset(); const uint64_t t0 = nowNs; assert(arm(5, &ui, t0) == earlyRun); liveThread = &ui;
+        if (k == 2) gPerfCswCount[5].running = 1; else if (k == 3) gPerfCswCount[5].started = 0;
+        expire(5, k == 0 ? t0 + earlyRun - 1 : (k == 1 ? t0 - 1 : t0 + earlyRun));
+        checkVote(2, 3); assert(!gPerfCswCount[5].earlyPending);
+    }
+    // QUANTUM_EXPIRY: mismatch cancels; pre-sustained match keeps armed; sustained match cancels and raises.
+    reset(); {
+        const uint64_t t0 = nowNs; uint64_t qt = 0; assert(arm(5, &ui, t0) == earlyRun);
+        perfctlStateUpdate(QUANTUM_EXPIRY, 5, t0 + gSustainedRunAbs - 1, 0, &badId, &qt);
+        assert(qt == UINT64_MAX && !gPerfCswCount[5].earlyPending);
+    }
+    reset(); {
+        const uint64_t t0 = nowNs; uint64_t qt = 0; assert(arm(5, &ui, t0) == earlyRun);
+        perfctlStateUpdate(QUANTUM_EXPIRY, 5, t0 + gSustainedRunAbs - 1, 0, &ui, &qt);
+        assert(!qt && gPerfCswCount[5].earlyPending == 1);
+        perfctlStateUpdate(QUANTUM_EXPIRY, 5, t0 + gSustainedRunAbs, 0, &ui, &qt);
+        assert(qt == UINT64_MAX && !gPerfCswCount[5].earlyPending); checkVote(2, 8);
+    }
+    // Expiration guards: stale GPU/CPU thermal, mode, dark, lock contention, sleep (parked & resumed).
+    for (int k = 0; k < 11; ++k) {
+        reset(); const uint64_t t0 = nowNs; assert(arm(5, &ui, t0) == earlyRun); liveThread = &ui;
+        uint64_t ts = t0 + earlyRun; unsigned exp = 3;
+        if (k == 0) peerThermalReady = false; else if (k == 1) gpuTempDeciC = 740;
+        else if (k == 2) gpuTempDeciC = 0; else if (k == 3) gQuantumPeak.clear();
+        else if (k == 4) ts = t0 + gQuantumPeakMaxAgeAbs + 1; else if (k == 5) gPowerMode = Performance;
+        else if (k == 6) dark = true; else if (k == 7) gScreenOffCached = 1;
+        else if (k == 8) locks[2].held = true;
+        else { tb710fu_cpu_sleep_prepare(); if (k == 10) tb710fu_cpu_sleep_resume(); exp = 0; }
+        expire(5, ts); if (k == 8) locks[2].held = false;
+        checkVote(2, exp); assert(gDomain[2].demand == exp && !gPerfCswCount[5].earlyPending);
+    }
+    // A new GPU sample can go hot as the peer publishes readiness.
+    reset();
+    assert(arm(5, &ui, nowNs) == earlyRun);
+    liveThread = &ui;
+    duringThermalReady = [] { gpuTempDeciC = 740; };
+    expire(5, nowNs + earlyRun);
+    assert(!duringThermalReady && gDomain[2].demand == 3);
+    checkVote(2, 3);
+    // Cap tightened before expire clamps raise while keeping demand; trylock checks re-validate.
+    reset(); {
+        const uint64_t t0 = nowNs; assert(arm(5, &ui, t0) == earlyRun); liveThread = &ui;
+        gPerfCapLevel[2] = 4; expire(5, t0 + earlyRun); checkVote(2, 4); assert(gDomain[2].demand == 3);
+    }
+    for (int k = 0; k < 5; ++k) {
+        reset(); const uint64_t t0 = nowNs; assert(arm(5, &ui, t0) == earlyRun); liveThread = &ui;
+        beforeTry = k == 0 ? +[] { gpuTempDeciC = 740; } : k == 1 ? +[] { peerThermalReady = false; } :
+                    k == 2 ? +[] { gQuantumPeak.clear(); } : k == 3 ? +[] { gPerfCapLevel[2] = 3; } :
+                             +[] { gPowerMode = Saver; };
+        expire(5, t0 + earlyRun); assert(!beforeTry); checkVote(2, 3); assert(gDomain[2].demand == 3);
+    }
+    reset(Performance); {
+        assert(arm(5, &ui, nowNs) == earlyRun); liveThread = &ui;
+        beforeTry = [] { gPerfCapLevel[2] = 5; };
+        expire(5, nowNs + earlyRun); assert(!beforeTry); checkVote(2, 5);
+        assert(gDomain[2].demand == 2);
+    }
+    // Repeated cooldown persists across cancels (IDLE, null, premature expire) until elapsed.
+    reset(); {
+        uint64_t t = nowNs;
+        for (int k = 0; k < 3; ++k) {
+            assert(arm(5, &ui, t) == earlyRun && gPerfCswCount[5].earlyPending == 1);
+            if (k < 2) assert(arm(5, k ? nullptr : &idleT, t + 1, k ? CONTEXT_SWITCH : IDLE) == UINT64_MAX);
+            else expire(5, t + earlyRun - 1);
+            gQuantumPeak.publish(t + earlyCd - 1, sleepCycle(), Balanced);
+            assert(!arm(5, &ui, t + earlyCd - 1));
+            overrideWaitNs = earlyCd;
+            gov.tick();
+            t += earlyCd;
+            assert(nowNs == t);
+        }
+        assert(arm(5, &ui, t) == earlyRun);
+    }
+    // Non-arm: D0, D1, other QoS, queued, active/non-cold, mode/dark, missing thermal, zero params.
+    reset(); assert(!arm(0, &ui, nowNs) && !arm(3, &ui, nowNs));
+    for (int cls : {PERFCONTROL_CLASS_ABOVEUI, PERFCONTROL_CLASS_REALTIME, PERFCONTROL_CLASS_NONUI,
+                    PERFCONTROL_CLASS_BACKGROUND, PERFCONTROL_CLASS_UTILITY, PERFCONTROL_CLASS_IDLE}) {
+        perfcontrol_thread_data o{cls, 80}; assert(!arm(5, &o, nowNs));
+    }
+    perfcontrol_thread_data queued{kUi, 81, gQueueWaitMinAbs}; assert(!arm(5, &queued, nowNs));
+    for (int k = 0; k < 14; ++k) {
+        reset(k == 5 ? Saver : Balanced);
+        if (k == 0) gCurBusyPm[2] = 350; else if (k == 1) gTouchActiveCached = 1;
+        else if (k == 2) gWiActiveEnd = nowNs + 2 * earlyRun; else if (k == 3) gSubmitStart = nowNs;
+        else if (k == 4) gFramingCached = 1; else if (k == 6) dark = true;
+        else if (k == 7) gScreenOffCached = 1; else if (k == 8) gPowerMode = Saver;
+        else if (k == 9) gQuantumPeak.clear(); else if (k == 10) peerThermalReady = false;
+        else if (k == 11) gpuTempDeciC = 740; else if (k == 12) { tsensBothBanks = false; gov.tick(); }
+        else if (k == 13) { cpuTempDeciC = 840; gov.tick(); }
+        assert(!arm(5, &ui, nowNs));
+    }
+    reset(); gEarlyRunAbs = 0; assert(!arm(5, &ui, nowNs));
+    reset(); gEarlyCooldownAbs = 0; assert(!arm(5, &ui, nowNs));
+    // Pre-arm guard: require target row > current physical AND cap > current physical.
+    reset(Balanced, 8, 1600000); assert(!arm(5, &ui, nowNs)); checkVote(2, 6);
+    reset(Balanced, 3, 1000000); assert(!arm(5, &ui, nowNs)); checkVote(2, 3);
+    reset(Balanced, 3); { unsigned c = 3, dn = 0; assert(commitDomainVote(2, 3, 3, 1, false, 0, c, dn)); }
+    assert(!arm(5, &ui, nowNs)); checkVote(2, 3);
+    reset(Balanced, 8, 1400000); assert(arm(5, &ui, nowNs) == earlyRun); checkVote(2, 5);
 }
 """)
 
