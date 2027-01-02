@@ -21,6 +21,7 @@ class StandbyStatus(unittest.TestCase):
         builder = BOARD.parents[1] / "scripts/build-tb710fu-armcpu.py"
         header = runpy.run_path(str(builder))["ARM_GIC_LPI_HEADER"]
         self.compile_and_run(header.removeprefix("#pragma once") + r"""
+static_assert(armGicIrqClass(513) == ArmGicIrqClass::legacy);
 static_assert(!armGicSleepSpi(27, 32) && !armGicSleepSpi(31, 32));
 static_assert(armGicSleepSpi(32, 2) && armGicSleepSpi(240, 8));
 static_assert(!armGicSleepSpi(513, 16) && armGicSleepSpi(513, 17));
@@ -438,7 +439,7 @@ unsigned gTouchCancelResume, touchWakes;
 using event_t = void *;
 void thread_wakeup(event_t e) { assert(e == &gTouchResume && scanout); ++touchWakes; }
 bool gTorchBoardRestored;
-void (*tb710fu_lpm_exit_masked)();
+int (*tb710fu_lpm_exit_masked)();
 void *gKeysDevice;
 bool standbyCoverClosed() { return closed; }
 extern "C" uint64_t tb710fu_touch_last_mach(void);
@@ -680,6 +681,49 @@ int main() {
     assert(interactionStarts == startsBefore);
     assert(panelLitNotifications == litBefore + 1 && panelDarkNotifications == darkBefore + 1);
     assert(lastPanelNotifyTick == 2303);
+    // restoreStandby propagates key into gWakeByPower only on confirmed return 1,
+    // preserving already-set power and weak-import fallback.
+    static int lpmExitReason = 0;
+    static unsigned lpmExitCalls = 0;
+    auto mockExit = []() -> int { ++lpmExitCalls; return lpmExitReason; };
+    auto checkRestore = [&](int (*fn)(), uint32_t initialPower, uint32_t expectedPower) {
+        tb710fu_lpm_exit_masked = fn;
+        gWakeByPower = initialPower;
+        restoreStandby();
+        assert(gWakeByPower == expectedPower);
+    };
+    checkRestore(nullptr, 0u, 0u);
+    checkRestore(nullptr, 1u, 1u);
+    for (int why = 0; why <= 2; ++why) {
+        lpmExitReason = why;
+        checkRestore(mockExit, 0u, why == 1 ? 1u : 0u);
+        checkRestore(mockExit, 1u, 1u);
+    }
+    assert(lpmExitCalls == 6u);
+    // Reset-vector powerdown wake without checkStandbyPower: restoreStandby recovers
+    // power wake so WillPowerOn claims power key and HasPoweredOn lights the panel.
+    begin();
+    gWakeByPower = 0u;
+    armcpu_sleep_stats.last_reason = 0u;
+    lpmExitReason = 1;
+    tb710fu_lpm_exit_masked = mockExit;
+    const auto claimsBefore = root->claims;
+    const auto activeBefore = root->active;
+    restoreStandby();
+    assert(gWakeByPower == 1u);
+    finish();
+    assert(root->claims == claimsBefore + 1u && !strcmp(root->why, "TB710FU power key"));
+    assert(root->active == activeBefore + 1u && !tb710fu_backlight_is_off());
+    // Alarm restore (return 2) leaves gWakeByPower=0 and does not claim power key.
+    begin();
+    gWakeByPower = 0u;
+    armcpu_sleep_stats.last_reason = 0u;
+    lpmExitReason = 2;
+    restoreStandby();
+    assert(gWakeByPower == 0u);
+    finish();
+    assert(root->claims == claimsBefore + 2u && !strcmp(root->why, "TB710FU standby wake"));
+    assert(root->active == activeBefore + 1u);
 }
 """
         self.compile_and_run(source)

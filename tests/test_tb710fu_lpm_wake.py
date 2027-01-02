@@ -429,6 +429,61 @@ int main() {
     reset(true); tb710fu_lpm_init_boot();
     gSleepForceWakeSpi = kWakeSpiTlmm;
     expectRefused(10u);
+
+    // The reset vector may lose GIC pending bits. Recover only real latches
+    // and break the empty IRQ run only for a positively identified wake.
+    for (unsigned test = 0; test < 64; ++test) {
+        reset(true); tb710fu_lpm_init_boot();
+        const bool armedAlarm = test & 1u;
+        if (armedAlarm) wakeAfterSeconds = 10u;
+        tb710fu_lpm_before_sleep(); assert(!tickSuspendHook());
+        tb710fu_lpm_enter_masked();
+        gPmicIdleRun = 999u;
+        const bool seen = test & 2u;
+        if (seen) {
+            keyIrqStatus = 0x80u;
+            assert(tb710fu_lpm_pmic_should_wake() == 1 && !keyIrqStatus);
+        }
+        keyIrqStatus = (test & 4u ? 0x40u : 0u) | (test & 8u ? 0x80u : 0u);
+        alarmIrqStatus = (test & 16u ? 4u : 0u) | (test & 32u ? 2u : 0u);
+        const int expected = seen || (test & 8u) ? 1 : (armedAlarm && (test & 32u) ? 2 : 0);
+        const unsigned clears = (seen ? 2u : 0u) + (keyIrqStatus ? 2u : 0u);
+        assert(tb710fu_lpm_exit_masked() == expected);
+        assert(gPmicWakeReason == static_cast<uint32_t>(expected));
+        assert(!keyIrqStatus && keyClears == clears && gAlarmRc == 1);
+        assert(alarmOffCalls == (armedAlarm ? 1u : 0u));
+        assert(!gPmicIrqs && !gPmicKeyHits && !gPmicAlarmHits);
+        assert(gPmicIdleRun == (expected ? 0u : 999u));
+        tb710fu_lpm_after_wake();
+    }
+
+    // Masked key breaks a 999 empty IRQ run before the next awake blank IRQ;
+    // a normal storm and an unclassified restore still quarantine at 1000.
+    reset(true); tb710fu_lpm_init_boot();
+    for (uint32_t i = 0u; i < 999u; ++i) onPmicIrq(nullptr);
+    assert(pmicRoute() == PmicArmed && gPmicIdleRun == 999u && gPmicIrqs == 999u && !gPmicKeyHits && !gPmicAlarmHits);
+    tb710fu_lpm_before_sleep(); assert(!tickSuspendHook());
+    tb710fu_lpm_enter_masked();
+    keyIrqStatus = 0x80u;
+    assert(tb710fu_lpm_exit_masked() == 1 && gPmicWakeReason == 1u && gPmicIdleRun == 0u);
+    assert(gPmicIrqs == 999u && !gPmicKeyHits && !gPmicAlarmHits);
+    tb710fu_lpm_after_wake();
+    onPmicIrq(nullptr);
+    assert(pmicRoute() == PmicArmed && gPmicIdleRun == 1u && gPmicIrqs == 1000u && !spiMaskCalls && gSleepForceWakeSpi == kWakeSpiPmic);
+    for (uint32_t i = 0u; i < 998u; ++i) onPmicIrq(nullptr);
+    assert(pmicRoute() == PmicArmed && gPmicIdleRun == 999u && !spiMaskCalls);
+    onPmicIrq(nullptr);
+    assert(pmicRoute() == PmicStorm && spiMaskCalls == 1u && lastMaskedSpi == kWakeSpiPmic && lastMaskedState && !gSleepForceWakeSpi);
+
+    reset(true); tb710fu_lpm_init_boot();
+    for (uint32_t i = 0u; i < 999u; ++i) onPmicIrq(nullptr);
+    tb710fu_lpm_before_sleep(); assert(!tickSuspendHook());
+    tb710fu_lpm_enter_masked();
+    keyIrqStatus = 0x40u;
+    assert(tb710fu_lpm_exit_masked() == 0 && gPmicWakeReason == 0u && gPmicIdleRun == 999u);
+    tb710fu_lpm_after_wake();
+    onPmicIrq(nullptr);
+    assert(pmicRoute() == PmicStorm && spiMaskCalls == 1u && lastMaskedSpi == kWakeSpiPmic && lastMaskedState && !gSleepForceWakeSpi);
 }
 """
         )

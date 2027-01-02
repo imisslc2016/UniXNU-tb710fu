@@ -1443,17 +1443,32 @@ extern "C" int tb710fu_lpm_pmic_should_wake(void) {
 }
 
 // Masked boot-core context right after wake (inline or reset-vector sleepDeepFinish).
-extern "C" void tb710fu_lpm_exit_masked(void) {
+// Returns 1=power key, 2=RTC alarm, 0=other/unclassified.
+extern "C" int tb710fu_lpm_exit_masked(void) {
+    const bool armed = pmicRoute() == PmicArmed;
+    uint32_t reason = armed ? gPmicWakeReason : 0u;
+    // A reset-vector wake may leave no GIC pending bit for should_wake.
+    // Capture the PMIC latches before the usual cleanup. Only this sleep's
+    // armed RTC counts, and a power press takes priority over the timer.
     if (gAlarmRc == 0) {
+        if (armed && !reason && gPmicAlarm.rc == 0 && gPmicAlarm.chn &&
+            (rd32(gPmicAlarm.chn, kSpmiIrqStatus) & gPmicAlarm.bit)) reason = 2u;
         spmiAlarmOff();
         gAlarmRc = 1;
     }
-    if (pmicRoute() == PmicArmed && gPmicKey.chn) {
+    if (armed && gPmicKey.chn) {
         const uint32_t st = rd32(gPmicKey.chn, kSpmiIrqStatus);
         if (st) {
+            if (st & gPmicKey.bit) reason = 1u;
             wr32(gPmicKey.chn, kSpmiIrqClear, st);
             (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(st));
         }
+    }
+    if (reason) {
+        gPmicWakeReason = reason;
+        // A handled wake breaks the empty IRQ run, even if its subsequent
+        // unmasked interrupt arrives after both latches have been cleared.
+        gPmicIdleRun = 0u;
     }
     if (gVotesActive) {
         tcsSetsOff();
@@ -1463,6 +1478,7 @@ extern "C" void tb710fu_lpm_exit_masked(void) {
         gUfsUnparkRc = ufsUnpark();
     }
     endResidency();
+    return static_cast<int>(reason);
 }
 
 // Clear one-shot wake_after timer on resume so test timers never loop dark-wake forever.

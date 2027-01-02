@@ -68,7 +68,7 @@ extern "C" void tb710fu_audio_sleep_resume(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_init_boot(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_before_sleep(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_enter_masked(void) __attribute__((weak_import));
-extern "C" void tb710fu_lpm_exit_masked(void) __attribute__((weak_import));
+extern "C" int tb710fu_lpm_exit_masked(void) __attribute__((weak_import));
 extern "C" int tb710fu_lpm_pmic_should_wake(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_after_wake(void) __attribute__((weak_import));
 extern "C" volatile int32_t native_battery_stats[16] __attribute__((weak_import));
@@ -4429,7 +4429,9 @@ int checkStandbyPower(uint32_t intid)
 
 void restoreStandby()
 {
-    if (tb710fu_lpm_exit_masked) tb710fu_lpm_exit_masked();
+    if (tb710fu_lpm_exit_masked && tb710fu_lpm_exit_masked() == 1) {
+        __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
+    }
     (void)gEntryKey.finish();
     gTouchResume.park(true);
     __atomic_add_fetch(&gStandbyRestored, 1u, __ATOMIC_RELEASE);
