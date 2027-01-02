@@ -146,6 +146,16 @@ int main() {
     gNowNs += 50 * ms; native_legacy_vsync_notify(&primaryObj, 2, 2, iv120); assert(gPromoDiv == 2u);
     for (unsigned i = 0; i < 6u; ++i) { gNowNs += 50 * ms; native_legacy_vsync_notify(&primaryObj, 3u + i, 3u + i, iv120); }
     assert(gPromoDiv == 4u);
+    reset(1, 5000 * ms, 0); gPowerMode = TbPower::Saver; prime(iv120, 500 * ms, 500 * ms, 0u, false); // Validation after sparse flip.
+    gNowNs += iv120; ++native_legacy_swapstat[9]; native_legacy_vsync_notify(&primaryObj, 1, 1, iv120);
+    assert(gPromoDiv == 1u && gCadence.presented);
+    gNowNs += 20 * ms; ++native_legacy_swapstat[0]; native_legacy_vsync_notify(&primaryObj, 2, 2, iv120);
+    assert(gPromoDiv == 2u && !gCadence.presented);
+    gNowNs += 50 * ms; native_legacy_vsync_notify(&primaryObj, 3, 3, iv120); assert(gPromoDiv == 2u);
+    gNowNs += 50 * ms; ++native_legacy_swapstat[9]; native_legacy_vsync_notify(&primaryObj, 4, 4, iv120);
+    assert(gPromoDiv == 2u && gCadence.presented);
+    for (unsigned i = 0; i < 6u; ++i) { gNowNs += 50 * ms; native_legacy_vsync_notify(&primaryObj, 5u + i, 5u + i, iv120); assert(gPromoDiv == 2u); }
+    gNowNs += 50 * ms; native_legacy_vsync_notify(&primaryObj, 11, 11, iv120); assert(gPromoDiv == 4u);
 
     reset(1, 5000 * ms, 0); prime(iv120, 0u, 20 * ms, 0x2au, true); // Onset guard, video half, high-rate & gap fail.
     gNowNs += iv120; ++native_legacy_swapstat[9]; native_legacy_vsync_notify(&primaryObj, 1, 1, iv120); assert(gPromoDiv == 1u);

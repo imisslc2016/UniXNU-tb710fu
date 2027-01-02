@@ -3678,7 +3678,7 @@ static unsigned panelDivider(uint64_t interval)
         c.work = work;
         const bool cold = ns - c.workNs >= quietNs;
         c.workNs = ns;
-        c.presented = flipped || (!cold && c.presented);
+        c.presented = flipped;
         if (cold) {
             c.onsetNs = ns;
             return 1u;
