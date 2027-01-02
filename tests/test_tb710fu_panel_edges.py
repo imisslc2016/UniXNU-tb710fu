@@ -36,7 +36,8 @@ IOLock lockWord;
 bool held, gBlProbed = true, gBlEnabled = true, gAutoJumpNext, fail;
 unsigned gBlLastResult, gBlPowerGen, gBlPanelOff, native_legacy_panel_off, gBlSleeps, gBlWakes;
 unsigned gBlSets, gBlNativeOwnsOff, gBlNativeSuppressedLogged, gBlNativeZero;
-unsigned sensorWakes, touchWakes, govWakes, cleared, blocked, deadline;
+unsigned sensorWakes, touchWakes, policyDarkWakes, policyLitWakes, interactionWakes;
+unsigned actualDarkEdges, actualLitEdges, cleared, blocked, deadline;
 int32_t gDtwEnabled;
 bool closed, rejectWait;
 int tb710fu_cover_is_closed() { return closed; }
@@ -52,16 +53,28 @@ void endIdleBlank() { assert(held); }
 struct { bool transferable; } gIdleBlank;
 bool adoptIdleBlankLocked(uint32_t *) { assert(held); return false; }
 int darkenIdlePanelLocked() { assert(false); return -1; }
-unsigned run_backlight_op(int, unsigned) { assert(held); return fail; }
+unsigned run_backlight_op(int op, unsigned level) {
+    assert(held);
+    if (fail) return fail;
+    const bool wasOff = (gBlPanelOff != 0);
+    if ((op == kOpPowerOff || (op == kOpSetLevel && level == 0)) && !wasOff) ++actualDarkEdges;
+    else if ((op == kOpPowerOn || (op == kOpSetLevel && level != 0)) && wasOff) ++actualLitEdges;
+    return 0;
+}
 void PE_parse_boot_argn(const char *, int *, unsigned) { assert(false); }
 #define BL_LOG(...) ((void)0)
 uint64_t awakeMs = 5000000000ull;
 uint64_t mach_absolute_time() { return awakeMs * 1000000ull; }
 void absolutetime_to_nanoseconds(uint64_t v, uint64_t *out) { *out = v; }
-void tb710fu_interaction_started(uint64_t) { assert(!held); ++govWakes; }
+void tb710fu_interaction_started(uint64_t) { assert(!held); ++interactionWakes; }
 uint64_t tb710fu_pen_sleep_token() { assert(held); return 1; }
 void tb710fu_pen_sleep_relit(uint64_t token) { assert(!held && token == 1); }
 extern "C" bool tb710fu_backlight_is_off();
+void tb710fu_governor_policy_changed() {
+    assert(!held);
+    if (tb710fu_backlight_is_off()) ++policyDarkWakes;
+    else ++policyLitWakes;
+}
 int current_thread() { return 1; }
 void thread_wakeup(event_t);
 int assert_wait_timeout(event_t, int, unsigned ms, int) {
@@ -173,26 +186,28 @@ int main() {
     assert(!tb710fu_backlight_set_level(20));
     fail = true;
     assert(!tb710fu_backlight_power(false) && tb710fu_backlight_set_level(0));
-    assert(!sensorWakes && !touchWakes && !govWakes);
+    assert(!sensorWakes && !touchWakes && !policyDarkWakes && !policyLitWakes && !interactionWakes);
     fail = false;
     assert(tb710fu_backlight_power(false) && !tb710fu_backlight_set_level(0));
     awakeMs += 300;
-    assert(sensorWakes == 1 && touchWakes == 1 && !govWakes);
+    assert(sensorWakes == 1 && touchWakes == 1 && policyDarkWakes == 1 && !policyLitWakes &&
+           !interactionWakes);
     // A QRTR arrival cannot swallow a panel edge or vice versa.
     wakeVar(&gSens.qrtrEvents, 1);
     assert(waitVar(&gSens.qrtrEvents, 1000) == 5 && !blocked);
     auto ticket = gDarkTouchEvent;
     onArm = [] { assert(!tb710fu_backlight_set_level(30)); };
     touch_wait_dark(500, ticket);
-    assert(cleared == 1 && !blocked && govWakes == 1 && touchWakes == 2);
+    assert(cleared == 1 && !blocked && policyDarkWakes == 1 && policyLitWakes == 1 && touchWakes == 2);
     assert(waitVar(&gSens.qrtrEvents, 1000) == 4);
     onArm = [] { assert(tb710fu_backlight_power(false)); };
     assert(waitVar(&gSens.qrtrEvents, 250) == 4 && cleared == 2 && !blocked);
+    assert(policyDarkWakes == 2 && policyLitWakes == 1);
     // Off -> on -> off during registration leaves the final state dark,
     // yet both workers must re-evaluate their state once.
     onArm = [] { assert(tb710fu_backlight_power(true) && tb710fu_backlight_power(false)); };
     touch_wait_dark(20, gDarkTouchEvent);
-    assert(cleared == 3 && !blocked && deadline == 20 && govWakes == 2);
+    assert(cleared == 3 && !blocked && deadline == 20 && policyDarkWakes == 3 && policyLitWakes == 2);
     assert(waitVar(&gSens.qrtrEvents, 1000) == 4);
     ticket = gDarkTouchEvent;
     tb710fu_double_tap_wake_set(1);
@@ -202,13 +217,15 @@ int main() {
     assert(cleared == 4 && !blocked);
     onBlock = [] { assert(tb710fu_backlight_power(true)); };
     touch_wait_dark(45, gDarkTouchEvent);
-    assert(blocked == 1 && govWakes == 3 && !tb710fu_backlight_is_off());
+    assert(blocked == 1 && policyDarkWakes == 3 && policyLitWakes == 3 && !tb710fu_backlight_is_off());
     assert(waitVar(&gSens.qrtrEvents, 1000) == 4);
     onBlock = [] { assert(!tb710fu_backlight_set_level(0)); };
     assert(waitVar(&gSens.qrtrEvents, 250) == 4 && blocked == 2);
+    assert(policyDarkWakes == 4 && policyLitWakes == 3);
     optionalSensors = nullptr;
-    assert(tb710fu_backlight_power(true) && govWakes == 4 && !gSens.qrtrEvents);
+    assert(tb710fu_backlight_power(true) && policyDarkWakes == 4 && policyLitWakes == 4 && !gSens.qrtrEvents);
     assert(gBlPowerGen == 8 && touchWakes == 9 && sensorWakes == 8);
+    assert(actualDarkEdges == 4 && actualLitEdges == 4 && !interactionWakes);
     for (unsigned i = 0; i <= 6; ++i) taps(i);
     blankAfterLitFrame(false);
     blankAfterLitFrame(true);
@@ -223,6 +240,12 @@ int main() {
     awakeMs += 70;
     assert(gBlPowerGen == edges + 2);
     taps(7);
+    fail = true;
+    assert(!tb710fu_backlight_power(true) && tb710fu_backlight_set_level(30));
+    fail = false;
+    assert(tb710fu_backlight_is_off());
+    assert(policyDarkWakes == actualDarkEdges && policyLitWakes == actualLitEdges);
+    assert(policyDarkWakes + policyLitWakes == gBlPowerGen && !interactionWakes);
     // A failed enqueue must never block the caller or clear an unrelated wait.
     unsigned savedBlocks = blocked, savedClears = cleared;
     rejectWait = true;

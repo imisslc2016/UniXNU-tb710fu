@@ -96,7 +96,6 @@ void accountPanelEdge(bool on) { assert(locked && off==on); ++edges; }
 uint64_t tb710fu_pen_sleep_token() { return 0; }
 void tb710fu_pen_sleep_relit(uint64_t) { assert(false); }
 void notifyPanelChange() { assert(!locked); }
-void tb710fu_interaction_started(uint64_t) { assert(!locked); }
 """
         src += part("static bool changeBacklightPower(", 'extern "C" bool tb710fu_backlight_is_off(')
         src += part("static void idleBlankTimeout(thread_call_param_t, thread_call_param_t deadline)",

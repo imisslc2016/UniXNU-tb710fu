@@ -1261,12 +1261,14 @@ extern "C" volatile uint32_t native_legacy_panel_off = 0u;
 
 extern "C" void tb710fu_sensors_panel_changed(void) __attribute__((weak_import));
 
-// Both workers re-read the current state, even if another edge arrived
-// between unlocking the backlight and sending this notification.
+// Workers re-read the panel state after the backlight lock is released.
+// Both edges must interrupt active and idle waits, including an OFF edge
+// just before the governors switch to their long dark-panel timeout.
 static void notifyPanelChange()
 {
     tb710fu_touch_panel_changed();
     if (tb710fu_sensors_panel_changed) tb710fu_sensors_panel_changed();
+    tb710fu_governor_policy_changed();
 }
 
 // Under the backlight lock. Count display PM edges. A temporary LED hold
@@ -1377,8 +1379,6 @@ static bool changeBacklightPower(bool on, uint32_t *ticket, uint64_t idle = 0, i
     const bool ok = (gBlLastResult == 0);
     unlockDisplayTransition(lock);
     if (ok) notifyPanelChange();
-    // Wake the dark-panel CPU/GPU governor waits before the first UI frame.
-    if (ok && on) tb710fu_interaction_started(mach_absolute_time());
     if (ok && penToken) tb710fu_pen_sleep_relit(penToken);
     return ok;
 }
@@ -1439,7 +1439,6 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     const int rc = gBlLastResult;
     unlockDisplayTransition(lock);
     if (!rc && (waking || sleeping)) notifyPanelChange();
-    if (!rc && waking) tb710fu_interaction_started(mach_absolute_time());
     if (!rc && penToken) tb710fu_pen_sleep_relit(penToken);
     return rc;
 }

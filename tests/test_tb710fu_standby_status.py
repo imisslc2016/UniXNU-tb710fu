@@ -338,7 +338,10 @@ void PE_parse_boot_argn(const char *, int *, unsigned) { assert(false); }
 #define BL_LOG(...) ((void)0)
 uint64_t nowTicks = 5;
 unsigned interactionStarts = 0;
+unsigned panelDarkNotifications = 0;
+unsigned panelLitNotifications = 0;
 uint64_t lastInteractionTick = 0;
+uint64_t lastPanelNotifyTick = 0;
 bool hidDuringSuspend = false;
 uint64_t mach_absolute_time() { return nowTicks; }
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = 500000 * t; }
@@ -347,7 +350,12 @@ void tb710fu_interaction_started(uint64_t at) {
     ++interactionStarts;
     lastInteractionTick = at;
 }
-void notifyPanelChange() { assert(!locked); }
+void notifyPanelChange() {
+    assert(!locked);
+    if (gBlPanelOff) ++panelDarkNotifications;
+    else ++panelLitNotifications;
+    lastPanelNotifyTick = nowTicks;
+}
 uint64_t tb710fu_pen_sleep_token() { return 0; }
 void tb710fu_pen_sleep_relit(uint64_t) { assert(!locked); }
 
@@ -500,10 +508,15 @@ int main() {
     assert(tb710fu_backlight_is_off());
     closed = false;
     assert(tb710fu_backlight_power(true));
+    const auto failedDark = panelDarkNotifications;
+    const auto failedLit = panelLitNotifications;
+    const auto failedStarts = interactionStarts;
     fail = true;
     begin();
     assert(!gWakeCycle.ownsOff && !tb710fu_backlight_is_off());
     abort();
+    assert(panelDarkNotifications == failedDark && panelLitNotifications == failedLit &&
+           interactionStarts == failedStarts);
     fail = false;
     begin();
     abort();
@@ -532,10 +545,13 @@ int main() {
     note_hid_interaction();
     assert(tb710fu_touch_last_mach() == 1000);
     auto startsBefore = interactionStarts;
+    auto litBefore = panelLitNotifications;
+    auto darkBefore = panelDarkNotifications;
     // Sleep cancel preserves a fresh edge recorded after the drain.
     nowTicks = 1001;
     begin();
     assert(!tb710fu_touch_last_mach());
+    assert(panelDarkNotifications == darkBefore + 1 && panelLitNotifications == litBefore);
     // A delayed writer must not refill an invalidated slot with an old hint.
     (void)record_touch_last_mach(1000);
     assert(!tb710fu_touch_last_mach());
@@ -543,8 +559,10 @@ int main() {
     note_hid_interaction();
     assert(interactionStarts == startsBefore + 1 && lastInteractionTick == 1002);
     abort();
-    // Relighting the panel sends a separate governor wake.
-    assert(interactionStarts == startsBefore + 2 && lastInteractionTick == 1002);
+    // Relighting the panel sends a policy notification without duplicating the HID wake.
+    assert(interactionStarts == startsBefore + 1 && lastInteractionTick == 1002);
+    assert(panelLitNotifications == litBefore + 1 && panelDarkNotifications == darkBefore + 1);
+    assert(lastPanelNotifyTick == 1002);
     startsBefore = interactionStarts;
     assert(tb710fu_touch_last_mach() == 1002);
     nowTicks = 1102; // 50 ms later (< 120 ms debounce window)
@@ -593,6 +611,24 @@ int main() {
     finish();
     assert(tb710fu_touch_last_mach() == 2302);
     assert(timerReleases == timersBeforeCancel);
+    // Failed relight sends neither a HID interaction nor a panel notification.
+    startsBefore = interactionStarts;
+    litBefore = panelLitNotifications;
+    darkBefore = panelDarkNotifications;
+    nowTicks = 2303;
+    begin();
+    assert(tb710fu_backlight_is_off());
+    assert(panelDarkNotifications == darkBefore + 1 && panelLitNotifications == litBefore);
+    fail = true;
+    abort();
+    assert(tb710fu_backlight_is_off());
+    assert(interactionStarts == startsBefore);
+    assert(panelLitNotifications == litBefore && panelDarkNotifications == darkBefore + 1);
+    fail = false;
+    assert(tb710fu_backlight_power(true));
+    assert(interactionStarts == startsBefore);
+    assert(panelLitNotifications == litBefore + 1 && panelDarkNotifications == darkBefore + 1);
+    assert(lastPanelNotifyTick == 2303);
 }
 """
         self.compile_and_run(source)
