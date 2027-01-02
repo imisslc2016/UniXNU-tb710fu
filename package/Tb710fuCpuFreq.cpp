@@ -1005,7 +1005,7 @@ bool perfctlRaise(unsigned d, unsigned want, uint32_t sampledMode, uint32_t cycl
                            gPerfLevels[d][sampledMode].idleKnee;
         if (track && !quantum && w.tailMode == sampledMode + 1 && w.parkedLevel > want)
             want = w.parkedLevel <= cap ? w.parkedLevel : cap;
-        w.tailMode = track ? sampledMode + 1 : 0;
+        w.tailMode = track ? static_cast<uint8_t>(sampledMode + 1u) : 0;
         w.quietSamples = w.parkedLevel = 0;
     }
     const bool raise = accept && want > __atomic_load_n(&gCurLevelIdx[d], __ATOMIC_RELAXED);
@@ -1091,7 +1091,7 @@ bool commitDomainVote(unsigned d, unsigned want, unsigned capIdx,
     }
     if (!quiet) w.quietSamples = 0;
     else if (w.quietSamples < 2u) ++w.quietSamples;
-    w.parkedLevel = w.quietSamples == 2u ? cur : 0u;
+    w.parkedLevel = w.quietSamples == 2u ? static_cast<uint8_t>(cur) : 0;
     const unsigned demand = w.parkedLevel ? 0u : cur;
     unsigned vote = demand;
     while (vote < capIdx && l.khz[vote] < peerFloor) ++vote;
