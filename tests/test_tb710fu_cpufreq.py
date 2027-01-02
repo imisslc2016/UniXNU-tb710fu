@@ -134,6 +134,8 @@ constexpr uint32_t kRegEnable = 0x0, kRegDomainState = 0x20, kRegDcvsCtrl = 0xb0
 """ + section("constexpr unsigned kDdrLevels", "struct BcmInfo {") + section(
     "struct BwmonRegs {", "void initBwmon("
 ) + r"""
+static_assert(kBwmonWindowTicks == 4u * kXoKHz && kBwmonUnitMbps == 16u,
+              "bandwidth replay uses 64 KiB counts per 4 ms window");
 Window gL3{};
 Levels gL3Levels{};
 struct { bool ready; unsigned curLevel; } gDdr{true, 0};
