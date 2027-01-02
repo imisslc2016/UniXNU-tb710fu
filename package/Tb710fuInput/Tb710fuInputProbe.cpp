@@ -4661,8 +4661,8 @@ void registerStandby()
         gPenPort.client = nullptr;
     }
     __atomic_store_n(&gStandbyFail, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&tb710fu_wake_ready, 1u, __ATOMIC_RELEASE);
     if (tb710fu_lpm_init_boot) tb710fu_lpm_init_boot();
+    __atomic_store_n(&tb710fu_wake_ready, 1u, __ATOMIC_RELEASE);
     TB710FU_LOG("standby ready: PON + Hall cover (platform-sleep=1)\n");
 }
 

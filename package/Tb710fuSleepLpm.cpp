@@ -21,6 +21,7 @@ int armcpu_sleep_psci_control(int set, uint32_t value);
 uint32_t armcpu_sleep_wake_after(int set, uint32_t seconds);
 int32_t armcpu_sleep_set_osi(uint32_t mode);
 uint32_t armcpu_sleep_force_wake_spi(int set, uint32_t intid);
+void armcpu_sleep_drop_wake_spi(uint32_t intid);
 uint32_t armcpu_gic_spi_status(uint32_t intid);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router);
@@ -150,7 +151,6 @@ SleepVoteTable gFullTable = {};
 uint32_t gWakeKnownCount = 0u;
 
 volatile int gSleepDepth = 3;       // 0..3 (default 3 = Cluster-E3 0x0100c344)
-volatile int gSleepWakeIrq = 0;     // 0=off, 1=INTID 513 (PMIC0), 2=INTID 240 (TLMM)
 volatile int gSleepRpmhMode = 1;    // 0=off, 1=DDR (MC0/SH0/ACV, verified), 2=all buses, 3=buses+rails
 volatile int gSleepUfsMode = 2;     // 0=off, 1=Hibern8, 2=Hibern8 + SM8650 GCC UFS clock gate (verified)
 volatile int32_t gLastOsiRc = 0;
@@ -213,7 +213,9 @@ volatile uint8_t *gPdcVa = nullptr;
 uint32_t gPdcVer = 0u;
 uint32_t gSpmiApids = 0u;
 bool gPmicInited = false;
-volatile bool gPmicArmed = false;
+enum PmicRoute : uint32_t { PmicOff, PmicArmed, PmicStorm };
+uint32_t gPmicRoute = PmicOff;
+inline uint32_t pmicRoute() { return __atomic_load_n(&gPmicRoute, __ATOMIC_ACQUIRE); }
 IOReturn gPmicAttachRc = kIOReturnNotReady;
 uint32_t gPmicSpiRb = 0u;
 uint64_t gPmicSpiRouter = 0u;
@@ -223,7 +225,6 @@ volatile uint32_t gPmicAlarmHits = 0u;
 volatile uint32_t gPmicForeign = 0u;
 volatile uint32_t gPmicForeignLast = 0u;
 volatile uint32_t gPmicIdleRun = 0u;
-volatile uint32_t gPmicStorm = 0u;
 volatile uint32_t gPmicWakeReason = 0u; // 1=power key, 2=rtc alarm
 volatile int32_t gAlarmRc = 1;
 volatile int32_t gAlarmTestRc = 1;
@@ -448,26 +449,19 @@ void onPmicIrq(void *) {
         gPmicIdleRun = run;
         if (run >= 1000u) {
             (void)armcpu_spi_mask(kWakeSpiPmic, true);
-            gPmicStorm = 1u;
-            gPmicArmed = false;
-            // A forced wake SPI overrides the distributor mask on entry.
-            // Leave the PON/Hall poll available after quarantining this line.
-            if (armcpu_sleep_force_wake_spi(0, 0u) == kWakeSpiPmic) {
-                (void)armcpu_sleep_force_wake_spi(1, 0u);
-                __atomic_store_n(&gSleepWakeIrq, 0, __ATOMIC_RELEASE);
-            }
+            __atomic_store_n(&gPmicRoute, PmicStorm, __ATOMIC_RELEASE);
+            // A forced route overrides the distributor mask on entry.
+            armcpu_sleep_drop_wake_spi(kWakeSpiPmic);
         }
     }
 }
 
-bool ensurePmicIrqInited() {
-    if (gPmicInited) return gPmicArmed;
-    gPmicInited = true;
-
+int discoverPmicSources() {
     IOMemoryMap *coreMap = nullptr;
     IOMemoryMap *cnfgMap = nullptr;
     volatile uint8_t *coreVa = mapPageSlice(kSpmiCore, 0x3000u, false, &coreMap);
-    volatile uint8_t *cnfgVa = mapPageSlice(kSpmiCnfg, 0x4000u, false, &cnfgMap);
+    volatile uint8_t *cnfgVa = coreVa ? mapPageSlice(kSpmiCnfg, 0x4000u, false, &cnfgMap) : nullptr;
+    int rc = -12;
     if (coreVa && cnfgVa) {
         const uint32_t ver = rd32(coreVa, 0x00u);
         const uint32_t apids = rd32(coreVa, 0x04u) & 0x7ffu;
@@ -487,26 +481,56 @@ bool ensurePmicIrqInited() {
                     }
                 }
             }
+            rc = 0;
+        } else {
+            rc = -19;
         }
     }
     if (coreMap) coreMap->release();
     if (cnfgMap) cnfgMap->release();
+    return rc;
+}
 
+// Only failures before the first peripheral write are retryable. A partial
+// SPMI transaction or SPI registration is terminal, even on a timeout.
+bool ensurePmicIrqInited() {
+    if (gPmicInited) return pmicRoute() == PmicArmed;
+
+    // Keep valid APIDs across allocation failures so channel mappings
+    // cannot be reused for a different source on the next attempt.
+    if (!gSpmiApids) {
+        const int rc = discoverPmicSources();
+        if (rc || gPmicKey.apid < 0 || gPmicKey.owner != 0u) {
+            gPmicKey.rc = rc ? rc : (gPmicKey.apid < 0 ? -2 : -13);
+            gPmicInited = rc != -12;
+            return false;
+        }
+    }
+    if (!gIntrVa) gIntrVa = mapPageSlice(kSpmiIntr, 0x1000u, false, &gIntrMap);
+    if (!gChnAll) gChnAll = mapPageSlice(kSpmiChn, static_cast<uint64_t>(kSpmiChnStride) * gSpmiApids, true, &gChnAllMap);
+    if (!gPdcVa) gPdcVa = mapPageSlice(kPdcBase, 0x2000u, true, &gPdcMap);
+    if (!gIntrVa || !gChnAll || !gPdcVa) {
+        gPmicKey.rc = -12;
+        return false;
+    }
+
+    gPdcVer = rd32(gPdcVa, kPdcVersion);
+    const uint32_t was = rd32(gPdcVa, kPdcCfg1);
+    if (gPdcVer == UINT32_MAX || was == UINT32_MAX) {
+        gPmicKey.rc = -5;
+        gPmicInited = true;
+        return false;
+    }
+    spmiArmSrc(gPmicKey);
+    gPmicInited = gPmicKey.rc != -12;
+    if (gPmicKey.rc != 0) return false;
+
+    // A failed optional RTC must not take PON-only standby down with it.
     if (gPmicClock.apid >= 0) {
         gPmicClock.obs = mapPageSlice(kSpmiObs + kSpmiObsStride * static_cast<uint32_t>(gPmicClock.apid),
                                       kSpmiObsStride, true, &gPmicClock.obsMap);
     }
-    gIntrVa = mapPageSlice(kSpmiIntr, 0x1000u, false, &gIntrMap);
-    if (gSpmiApids > 0u) {
-        gChnAll = mapPageSlice(kSpmiChn, static_cast<uint64_t>(kSpmiChnStride) * gSpmiApids, true, &gChnAllMap);
-    }
-    gPdcVa = mapPageSlice(kPdcBase, 0x2000u, true, &gPdcMap);
-    if (!gIntrVa || !gPdcVa) return false;
-
-    spmiArmSrc(gPmicKey);
     spmiArmSrc(gPmicAlarm);
-    gPdcVer = rd32(gPdcVa, kPdcVersion);
-    const uint32_t was = rd32(gPdcVa, kPdcCfg1);
     if (gPdcVer >= kPdcEnableInConfig) {
         wr32(gPdcVa, kPdcCfg1, (was & ~0xfu) | (1u << 3) | kPdcLevelHigh);
     } else {
@@ -515,8 +539,55 @@ bool ensurePmicIrqInited() {
     }
     dropForeign();
     gPmicAttachRc = armcpu_spi_attach(kWakeSpiPmic, false, onPmicIrq, nullptr, &gPmicSpiRb, &gPmicSpiRouter);
-    gPmicArmed = (gPmicAttachRc == kIOReturnSuccess && gPmicKey.rc == 0);
-    return gPmicArmed;
+    if (gPmicAttachRc != kIOReturnSuccess) return false;
+    // The handler can quarantine this line as soon as attach unmasks it.
+    uint32_t expected = PmicOff;
+    return __atomic_compare_exchange_n(&gPmicRoute, &expected, PmicArmed, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+// Setup can allocate and attach an IRQ. Never race another setup, or
+// block a masked callback waiting for a sysctl writer to make progress.
+bool gSleepConfigBusy = false;
+struct SleepConfigUpdate {
+    const bool acquired = !__atomic_exchange_n(&gSleepConfigBusy, true, __ATOMIC_ACQUIRE);
+    ~SleepConfigUpdate() {
+        if (acquired) __atomic_store_n(&gSleepConfigBusy, false, __ATOMIC_RELEASE);
+    }
+};
+
+int gDeferredDepth = 0; // Boot request only. Explicit settings take precedence.
+
+int selectedWakeIrq() {
+    const uint32_t spi = armcpu_sleep_force_wake_spi(0, 0u);
+    return spi == kWakeSpiPmic ? 1 : (spi == kWakeSpiTlmm ? 2 : 0);
+}
+
+bool selectWakeIrq(int value) {
+    const uint32_t spi = value == 1 ? kWakeSpiPmic : (value == 2 ? kWakeSpiTlmm : 0u);
+    (void)armcpu_sleep_force_wake_spi(1, spi);
+    if (value != 1 || pmicRoute() == PmicArmed) return true;
+    armcpu_sleep_drop_wake_spi(kWakeSpiPmic);
+    return false;
+}
+
+int configureSleepState(uint32_t state) {
+    if (state && !ensurePmicIrqInited()) return gPmicInited ? ENODEV : ENOMEM;
+    const int rc = armcpu_sleep_psci_control(1, state);
+    if (rc < 0) return rc == -12 ? ENOMEM : EIO;
+    if (state && !selectWakeIrq(1)) {
+        (void)armcpu_sleep_psci_control(1, 0u);
+        __atomic_store_n(&gSleepDepth, 0, __ATOMIC_RELEASE);
+        return ENODEV;
+    }
+    return 0;
+}
+
+void enableBootDepth(int depth) {
+    const int err = configureSleepState(kSleepStates[depth]);
+    gDeferredDepth = err == ENOMEM ? depth : 0;
+    if (err) (void)armcpu_sleep_psci_control(1, 0u);
+    __atomic_store_n(&gSleepDepth, err ? 0 : depth, __ATOMIC_RELEASE);
 }
 
 uint32_t findCmdDbAddr(const uint8_t *db, size_t bytes, const char *name) {
@@ -939,14 +1010,11 @@ int sleepDepthSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req
     const int err = sysctl_handle_int(oid, &val, 0, req);
     if (err || !req->newptr) return err;
     if (val < 0 || val > 3) return EINVAL;
-    if (val >= 1) {
-        // Depth 1..3 powers down cpu0 (local-timer-stop), so arm PMIC0 PON hardware wake IRQ 513.
-        if (!ensurePmicIrqInited()) return ENODEV;
-        (void)armcpu_sleep_force_wake_spi(1, kWakeSpiPmic);
-        __atomic_store_n(&gSleepWakeIrq, 1, __ATOMIC_RELEASE);
-    }
-    const int rc = armcpu_sleep_psci_control(1, kSleepStates[val]);
-    if (rc < 0) return EIO;
+    SleepConfigUpdate update;
+    if (!update.acquired) return EBUSY;
+    gDeferredDepth = 0;
+    const int rc = configureSleepState(kSleepStates[val]);
+    if (rc) return rc;
     __atomic_store_n(&gSleepDepth, val, __ATOMIC_RELEASE);
     return 0;
 }
@@ -961,15 +1029,15 @@ int sleepWakeAfterSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req 
 }
 
 int sleepWakeIrqSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
-    int val = __atomic_load_n(&gSleepWakeIrq, __ATOMIC_RELAXED);
+    int val = selectedWakeIrq();
     const int err = sysctl_handle_int(oid, &val, 0, req);
     if (err || !req->newptr) return err;
     if (val < 0 || val > 2) return EINVAL;
+    SleepConfigUpdate update;
+    if (!update.acquired) return EBUSY;
+    gDeferredDepth = 0;
     if (val == 1 && !ensurePmicIrqInited()) return ENODEV;
-    const uint32_t spi = (val == 1) ? kWakeSpiPmic : ((val == 2) ? kWakeSpiTlmm : 0u);
-    (void)armcpu_sleep_force_wake_spi(1, spi);
-    __atomic_store_n(&gSleepWakeIrq, val, __ATOMIC_RELEASE);
-    return 0;
+    return selectWakeIrq(val) ? 0 : ENODEV;
 }
 
 int sleepRpmhSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
@@ -1030,6 +1098,8 @@ int pmicAlarmTestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *
     const int err = sysctl_handle_int(oid, &val, 0, req);
     if (err || !req->newptr) return err;
     if (val < 0 || val > 3600) return EINVAL;
+    SleepConfigUpdate update;
+    if (!update.acquired) return EBUSY;
     if (!ensurePmicIrqInited()) return ENODEV;
     const int rc = spmiAlarmSet(static_cast<uint32_t>(val));
     __atomic_store_n(&gAlarmTestRc, rc, __ATOMIC_RELEASE);
@@ -1040,13 +1110,10 @@ int sleepPsciRawSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *r
     uint32_t val = armcpu_sleep_deep[0];
     const int err = sysctl_handle_int(oid, &val, 0, req);
     if (err || !req->newptr) return err;
-    if (val != 0u) {
-        if (!ensurePmicIrqInited()) return ENODEV;
-        (void)armcpu_sleep_force_wake_spi(1, kWakeSpiPmic);
-        __atomic_store_n(&gSleepWakeIrq, 1, __ATOMIC_RELEASE);
-    }
-    const int rc = armcpu_sleep_psci_control(1, val);
-    return rc < 0 ? EIO : 0;
+    SleepConfigUpdate update;
+    if (!update.acquired) return EBUSY;
+    gDeferredDepth = 0;
+    return configureSleepState(val);
 }
 
 int usbProbeSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1104,7 +1171,7 @@ int lpmStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     readSocModes(now);
     // Observing a battery endpoint must not attach an IRQ or set up votes.
     const bool ready = gRpmhReady;
-    const bool pmicRdy = gPmicArmed;
+    const uint32_t route = pmicRoute();
     const uint32_t st513 = armcpu_gic_spi_status(kWakeSpiPmic);
     const uint32_t st240 = armcpu_gic_spi_status(kWakeSpiTlmm);
     char buf[1536];
@@ -1118,13 +1185,13 @@ int lpmStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
         __atomic_load_n(&gSleepDepth, __ATOMIC_RELAXED),
         armcpu_sleep_deep[0],
         armcpu_sleep_wake_after(0, 0u),
-        __atomic_load_n(&gSleepWakeIrq, __ATOMIC_RELAXED),
+        selectedWakeIrq(),
         __atomic_load_n(&gSleepRpmhMode, __ATOMIC_RELAXED),
         ready ? 1u : 0u, gCmdDbFoundBus, gCmdDbFoundRail,
         __atomic_load_n(&gLastVotesRc, __ATOMIC_RELAXED),
         __atomic_load_n(&gLastOsiRc, __ATOMIC_RELAXED),
-        pmicRdy ? 1u : 0u, static_cast<int>(gPmicAttachRc), gPmicSpiRb,
-        gPmicIrqs, gPmicKeyHits, gPmicAlarmHits, gPmicForeign, gPmicForeignLast, gPmicStorm,
+        route == PmicArmed ? 1u : 0u, static_cast<int>(gPmicAttachRc), gPmicSpiRb,
+        gPmicIrqs, gPmicKeyHits, gPmicAlarmHits, gPmicForeign, gPmicForeignLast, route == PmicStorm ? 1u : 0u,
         gPmicKey.apid, gPmicKey.rc, gPmicAlarm.apid, gPmicAlarm.owner, gPmicAlarm.rc,
         __atomic_load_n(&gPmicWakeReason, __ATOMIC_RELAXED), gPdcVer,
         st513, st240,
@@ -1214,7 +1281,8 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_ddr_stats,
 // Refusing tick suspension keeps WFI, its deadline and the PON/Hall poll.
 int suspendStandbyPoll() {
     const uint32_t state = armcpu_sleep_deep[0];
-    if (!state || !gPmicArmed || gPmicStorm || gPmicKey.rc || !gPmicKey.chn ||
+    if (__atomic_load_n(&gSleepConfigBusy, __ATOMIC_ACQUIRE)) return -1;
+    if (!state || pmicRoute() != PmicArmed || gPmicKey.rc || !gPmicKey.chn ||
         armcpu_sleep_force_wake_spi(0, 0u) != kWakeSpiPmic) return -1;
     const uint32_t seconds = armcpu_sleep_wake_after(0, 0u);
     if (seconds) {
@@ -1235,16 +1303,11 @@ extern "C" void tb710fu_lpm_init_boot(void) {
     if (depth < 0) depth = 0;
     if (depth > 3) depth = 3;
     if (armcpu_sleep_register_deep(suspendStandbyPoll, nullptr) != 0) depth = 0;
-    __atomic_store_n(&gSleepDepth, depth, __ATOMIC_RELEASE);
-    if (depth >= 1) {
-        if (ensurePmicIrqInited() && armcpu_sleep_psci_control(1, kSleepStates[depth]) == 0) {
-            (void)armcpu_sleep_force_wake_spi(1, kWakeSpiPmic);
-            __atomic_store_n(&gSleepWakeIrq, 1, __ATOMIC_RELEASE);
-        } else {
-            __atomic_store_n(&gSleepDepth, 0, __ATOMIC_RELEASE);
-            (void)armcpu_sleep_psci_control(1, 0u);
-        }
-    }
+    SleepConfigUpdate update;
+    if (!update.acquired) return;
+    gDeferredDepth = 0;
+    if (depth) enableBootDepth(depth);
+    else __atomic_store_n(&gSleepDepth, 0, __ATOMIC_RELEASE);
 }
 
 // Blocking PM context (before secondary cores power off): map MMIO windows & cmd-db.
@@ -1252,11 +1315,14 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
     gArmedState = 0u;
     gAlarmRc = 1;
     (void)ensureStatsMapped();
-    const int depth = __atomic_load_n(&gSleepDepth, __ATOMIC_ACQUIRE);
-    if (depth >= 1 || __atomic_load_n(&gSleepWakeIrq, __ATOMIC_ACQUIRE) == 1) {
-        (void)ensurePmicIrqInited();
+    {
+        SleepConfigUpdate update;
+        if (update.acquired && gDeferredDepth) {
+            if (pmicRoute() == PmicStorm) gDeferredDepth = 0;
+            else enableBootDepth(gDeferredDepth);
+        }
     }
-    if (depth >= 3) {
+    if (__atomic_load_n(&gSleepDepth, __ATOMIC_ACQUIRE) >= 3) {
         (void)ensureRpmhInited();
     }
     if (__atomic_load_n(&gSleepUfsMode, __ATOMIC_ACQUIRE) >= 1) {
@@ -1282,7 +1348,7 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
     gPmicWakeReason = 0u;
     gUfsParkRc = 1;
     gUfsUnparkRc = 1;
-    if (gPmicArmed && gPmicKey.chn) {
+    if (pmicRoute() == PmicArmed && gPmicKey.chn) {
         wr32(gPmicKey.chn, kSpmiIrqClear, 0xffu);
         (void)spmiWrite8(gPmicKey.chn, 0x14u, gPmicKey.bit);
     }
@@ -1335,7 +1401,7 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
 // Called from checkStandbyPower(513) on PMIC0 SPMI arbiter wake IRQ.
 // Returns 1=power key, 2=RTC alarm, 0=spurious/foreign.
 extern "C" int tb710fu_lpm_pmic_should_wake(void) {
-    if (!gPmicArmed) return 0;
+    if (pmicRoute() != PmicArmed) return 0;
     if (gPmicKey.chn) {
         const uint32_t st = rd32(gPmicKey.chn, kSpmiIrqStatus);
         if (st & gPmicKey.bit) {
@@ -1374,7 +1440,7 @@ extern "C" void tb710fu_lpm_exit_masked(void) {
         spmiAlarmOff();
         gAlarmRc = 1;
     }
-    if (gPmicArmed && gPmicKey.chn) {
+    if (pmicRoute() == PmicArmed && gPmicKey.chn) {
         const uint32_t st = rd32(gPmicKey.chn, kSpmiIrqStatus);
         if (st) {
             wr32(gPmicKey.chn, kSpmiIrqClear, st);

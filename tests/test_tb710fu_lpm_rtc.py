@@ -27,7 +27,6 @@ PmicSrc gPmicKey{0x013u, 0x80u, 1, 0u, nullptr, keyBuf, 0},
         gPmicAlarm{0x062u, 0x02u, 3, 0u, nullptr, almBuf, 0};
 volatile uint8_t *gIntrVa = intrBuf, *gChnAll = allBuf;
 uint32_t gSpmiApids = 16u, keySt = 0u, almSt = 0u, intrWord = 0u;
-volatile bool gPmicArmed = true;
 volatile uint32_t gPmicForeign = 0u, gPmicForeignLast = 0u, gPmicWakeReason = 0u;
 struct WriteOp { volatile uint8_t *base; uint32_t reg, val; bool mmio; };
 std::vector<WriteOp> writes;
@@ -64,6 +63,7 @@ int spmiWrite8(volatile uint8_t *chn, uint8_t reg, uint8_t val) {
     return 0;
 }
 """
+        source += part("enum PmicRoute :", "IOReturn gPmicAttachRc =")
         source += part("inline uint16_t le16p(", "bool ensureStatsMapped()")
         source += part("int spmiAlarmOff()", "void onPmicIrq(void *)")
         source += part('extern "C" int tb710fu_lpm_pmic_should_wake(void)',
@@ -74,7 +74,7 @@ int main() {
         writes.clear(); clkReads.clear(); clkIdx = 0u;
         keySt = almSt = intrWord = 0u; failReadAt = failWriteReg = failWriteVal = -1; failWriteOnce = false;
         gPmicClock.obs = clkBuf; gPmicAlarm.chn = almBuf; gPmicAlarm.rc = 0;
-        gPmicKey.chn = keyBuf; gPmicArmed = true; gPmicForeign = gPmicForeignLast = gPmicWakeReason = 0u;
+        gPmicKey.chn = keyBuf; gPmicRoute = PmicArmed; gPmicForeign = gPmicForeignLast = gPmicWakeReason = 0u;
     };
     auto isOp = [&](size_t i, volatile uint8_t *b, bool m, uint32_t r, uint32_t v) {
         return i < writes.size() && writes[i].base == b && writes[i].mmio == m && writes[i].reg == r && writes[i].val == v;
@@ -121,7 +121,7 @@ int main() {
            isOp(8u, almBuf, false, 0x46u, 0x80u) && isOffSeq(9u));
 
     // Wake arbiter: unarmed, key priority, alarm+non-wake clear, non-wake+foreign drop.
-    reset(); gPmicArmed = false; keySt = 0x80u; almSt = 0x02u;
+    reset(); gPmicRoute = PmicOff; keySt = 0x80u; almSt = 0x02u;
     assert(tb710fu_lpm_pmic_should_wake() == 0 && writes.empty());
     reset(); keySt = 0x80u; almSt = 0x02u;
     assert(tb710fu_lpm_pmic_should_wake() == 1 && gPmicWakeReason == 1u &&

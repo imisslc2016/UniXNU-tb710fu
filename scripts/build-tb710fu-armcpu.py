@@ -75,6 +75,19 @@ public:
 };
 '''
 
+ARMCPU_WAKE_SPI = '''static volatile uint32_t gSleepForceWakeSpi = 0;
+extern "C" uint32_t armcpu_sleep_force_wake_spi (int set, uint32_t intid)
+{
+  if (set) { __atomic_store_n (&gSleepForceWakeSpi, (intid >= 32u && intid < 1020u) ? intid : 0u, __ATOMIC_RELEASE); }
+  return __atomic_load_n (&gSleepForceWakeSpi, __ATOMIC_ACQUIRE);
+}
+extern "C" void armcpu_sleep_drop_wake_spi (uint32_t intid)
+{
+  // Quarantine only this SPI, even if another CPU just selected a different wake source.
+  __atomic_compare_exchange_n (&gSleepForceWakeSpi, &intid, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+'''
+
 # TB710FU suspends the PON/Hall poll only for a real power-down. Firmware
 # can return inline with an error, or even SUCCESS but no deliverable IRQ.
 # Keep ordinary interrupt processing (including the LPI storm guard) intact.
@@ -226,7 +239,6 @@ def transform_armcpu(text):
          '  armcpu_sleep_deep[ArmcpuDeepState] = value;\n'
          '  return 0;\n'
          '}',
-         'static volatile uint32_t gSleepForceWakeSpi = 0;\n'
          'extern "C" uint32_t armcpu_sleep_wake_after (int set, uint32_t seconds)\n'
          '{\n'
          '  if (set) { __atomic_store_n (&gSleepWakeAfterS, seconds <= 86400u ? seconds : 0u, __ATOMIC_RELEASE); }\n'
@@ -237,11 +249,7 @@ def transform_armcpu(text):
          '  if (!gSleepEnabled) { return -1; }\n'
          '  return static_cast<int32_t> (psciCall (gSleepHvc, 0x8400000fULL, mode, 0, 0));\n'
          '}\n'
-         'extern "C" uint32_t armcpu_sleep_force_wake_spi (int set, uint32_t intid)\n'
-         '{\n'
-         '  if (set) { __atomic_store_n (&gSleepForceWakeSpi, (intid >= 32u && intid < 1020u) ? intid : 0u, __ATOMIC_RELEASE); }\n'
-         '  return __atomic_load_n (&gSleepForceWakeSpi, __ATOMIC_ACQUIRE);\n'
-         '}\n'
+         + ARMCPU_WAKE_SPI +
          'extern "C" uint32_t armcpu_gic_spi_status (uint32_t intid)\n'
          '{\n'
          '  if (gDist == 0 || intid < 32u || intid >= 1020u) { return 0u; }\n'
