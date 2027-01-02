@@ -451,18 +451,23 @@ void onPmicIrq(void *) {
         gPmicIdleRun = 0u;
         gPmicIdleTick = 0u;
     } else {
-        // Do not permanently lose PON wake just because empty IRQs
-        // accumulate over hours. Retire one event per whole quiet second.
-        // Keep the full count on short gaps and on a stalled/rewound clock.
+        // Retire one empty IRQ per elapsed second. Carry sub-second
+        // fractions across jittered events without banking quiet time
+        // once the run drains. Stalled or rewound clocks earn no credit.
         constexpr uint64_t second = 19200000ull;
         const uint64_t now = qtimerTicks();
         const uint64_t last = gPmicIdleTick;
         uint32_t run = gPmicIdleRun;
         if (run && last && now > last) {
             const uint64_t elapsed = (now - last) / second;
-            run = elapsed >= run ? 0u : run - static_cast<uint32_t>(elapsed);
+            if (elapsed >= run) {
+                run = 0u;
+            } else if (elapsed) {
+                run -= static_cast<uint32_t>(elapsed);
+                gPmicIdleTick = last + elapsed * second;
+            }
         }
-        if (!run || now > last) gPmicIdleTick = now;
+        if (!run || !last) gPmicIdleTick = now;
         gPmicIdleRun = ++run;
         if (run >= 1000u) {
             (void)armcpu_spi_mask(kWakeSpiPmic, true);

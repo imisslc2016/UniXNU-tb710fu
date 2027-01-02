@@ -536,12 +536,9 @@ int main() {
     // 2nd fast event hits 1000 and quarantines.
     reset(true); tb710fu_lpm_init_boot();
     customTicks = true; mockTicks = 10ull * kSec;
-    for (uint32_t i = 0u; i < 999u; ++i) {
-        onPmicIrq(nullptr);
-        mockTicks += kSec - 1ull;
-    }
+    for (uint32_t i = 0u; i < 999u; ++i) onPmicIrq(nullptr);
     assert(pmicRoute() == PmicArmed && gPmicIdleRun == 999u && !spiMaskCalls);
-    mockTicks += 1ull; // total 1 full second since event 999
+    mockTicks = 11ull * kSec; // exact 1 full second since accounted tick
     onPmicIrq(nullptr);
     assert(pmicRoute() == PmicArmed && gPmicIdleRun == 999u && !spiMaskCalls && gSleepForceWakeSpi == kWakeSpiPmic);
     tb710fu_lpm_before_sleep(); assert(tickSuspendHook() == 0);
@@ -556,8 +553,8 @@ int main() {
            !gSleepForceWakeSpi && !selectedWakeIrq() && !ensurePmicIrqInited());
     tb710fu_lpm_before_sleep(); assert(tickSuspendHook() == -1);
 
-    // Invalid clocks and sub-second gaps must all quarantine on event 1000.
-    for (int mode = 0; mode < 6; ++mode) {
+    // Invalid clocks must all quarantine on event 1000.
+    for (int mode = 0; mode < 5; ++mode) {
         reset(true); tb710fu_lpm_init_boot();
         customTicks = true;
         for (uint32_t i = 0u; i < 1000u; ++i) {
@@ -565,14 +562,50 @@ int main() {
             else if (mode == 1) mockTicks = 50ull * kSec;
             else if (mode == 2) mockTicks = (2000ull - i) * kSec;
             else if (mode == 3) mockTicks = (i & 1u) ? 50ull * kSec : 100ull * kSec;
-            else if (mode == 4) mockTicks = (i & 1u) ? 0u : 100ull * kSec;
-            else mockTicks = kSec + i * (kSec - 1ull);
+            else mockTicks = (i & 1u) ? 0u : 100ull * kSec;
             onPmicIrq(nullptr);
             assert(gPmicIdleRun == i + 1u);
             assert((pmicRoute() == PmicStorm) == (i == 999u));
         }
         assert(spiMaskCalls == 1u && !gSleepForceWakeSpi && !selectedWakeIrq());
     }
+
+    // Regression: old near-1Hz sub-second spacing and 0.99/1.01 s jittered 1 Hz
+    // never trip quarantine across 3600 events.
+    for (int kind = 0; kind < 2; ++kind) {
+        reset(true); tb710fu_lpm_init_boot();
+        customTicks = true; mockTicks = kSec;
+        for (uint32_t i = 0u; i < 3600u; ++i) {
+            onPmicIrq(nullptr);
+            assert(pmicRoute() == PmicArmed && gPmicIdleRun <= 2u && !spiMaskCalls);
+            const uint64_t jitter = kSec / 100u;
+            mockTicks += kind ? ((i & 1u) ? kSec + jitter : kSec - jitter) : kSec - 1ull;
+        }
+        assert(gSleepForceWakeSpi == kWakeSpiPmic && selectedWakeIrq() == 1);
+    }
+
+    // True sustained 2 Hz and fast 1000-in-1s bursts still quarantine at run 1000.
+    reset(true); tb710fu_lpm_init_boot();
+    customTicks = true; mockTicks = kSec;
+    uint32_t hz2Count = 0u;
+    for (; hz2Count < 4000u && pmicRoute() != PmicStorm; ++hz2Count) {
+        onPmicIrq(nullptr);
+        mockTicks += kSec / 2ull;
+    }
+    assert(pmicRoute() == PmicStorm && gPmicIdleRun == 1000u && hz2Count == 1998u &&
+           spiMaskCalls == 1u && !gSleepForceWakeSpi && !selectedWakeIrq());
+
+    reset(true); tb710fu_lpm_init_boot();
+    customTicks = true; mockTicks = kSec;
+    for (uint32_t i = 0u; i < 999u; ++i) {
+        onPmicIrq(nullptr);
+        assert(pmicRoute() == PmicArmed && gPmicIdleRun == i + 1u && !spiMaskCalls);
+        if (i < 998u) mockTicks += 1000ull;
+    }
+    mockTicks = kSec + (kSec - 1ull);
+    onPmicIrq(nullptr);
+    assert(pmicRoute() == PmicStorm && gPmicIdleRun == 1000u &&
+           spiMaskCalls == 1u && !gSleepForceWakeSpi && !selectedWakeIrq());
 
     // Large gaps saturate at zero without underflow; post-UINT64_MAX wraps do not credit.
     reset(true); tb710fu_lpm_init_boot();
