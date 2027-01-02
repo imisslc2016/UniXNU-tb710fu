@@ -137,6 +137,7 @@ def transform_armcpu(text):
          'extern "C" __attribute__((weak)) volatile uint32_t native_external_display_active = 0;\n'
          'extern "C" __attribute__((weak)) volatile uint32_t sheng_system_sleeping = 0;\n'
          'extern "C" bool sheng_sched_has_active_gpu_render (void);\n'
+         'extern "C" bool tb710fu_dp_dpu_is_active (void);\n'
          'extern "C" bool tb710fu_balanced_idle_guard (void);'),
         # Enable PSCI CPU_SUSPEND adaptive idle core power-down by default
         # (mode 2: panel-off + bright-screen adaptive idle suppressed during active GPU render;
@@ -184,7 +185,9 @@ def transform_armcpu(text):
          '  }'),
         # The automatic-mode comparison can restore the pinned bright streak
         # gate on non-APC1 secondaries. Keep the APC1 exception by Aff1,
-        # real panel-off, other PSCI modes, and the v3 safety checks intact.
+        # other PSCI modes, and the v3 safety checks intact. The board DP
+        # path publishes its own atomic scanout bit, independent of the
+        # generic external-display flag. Panel-off requires both outputs off.
         ('  const bool panelOff = (&native_legacy_panel_off != nullptr &&\n'
          '                         __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extDisplayOn;\n'
          '  const bool activeGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());\n'
@@ -196,7 +199,8 @@ def transform_armcpu(text):
          '  const uint32_t aff1 = static_cast<uint32_t> ((gCoreAffinity[id] >> 8) & 0xffU);\n'
          '  const bool apc1Peer = (aff1 == 5U || aff1 == 6U);\n'
          '  const bool panelOff = (&native_legacy_panel_off != nullptr &&\n'
-         '                         __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extDisplayOn;\n'
+         '                         __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) &&\n'
+         '                        !extDisplayOn && !tb710fu_dp_dpu_is_active ();\n'
          '  const bool rawGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());\n'
          '  const bool activeGpu = !apc1Peer && rawGpu;\n'
          '  const bool effectivePanelOff = panelOff || (mode == ARMCPU_PSCI_MODE_ADAPTIVE &&\n'
