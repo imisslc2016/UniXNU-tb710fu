@@ -2121,6 +2121,17 @@ void publish_pen_command(int mode, unsigned attempts, int rc, bool pending)
     __atomic_store_n(&gPenCommandStatus, word, __ATOMIC_RELEASE);
 }
 
+bool pen_needs_service()
+{
+    // Touch-worker-owned state plus acquire loads of cross-thread requests.
+    return gPenCommand.pending || gPenPairActiveUntilNs || gPenProSent ||
+           __atomic_load_n(&gPenDirty, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&gPenPairUntilNs, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&gPenTipUntilNs, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&gPenProUntilNs, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&gPenProManual, __ATOMIC_ACQUIRE);
+}
+
 void service_pen_pairing()
 {
     auto &cmd = gPenCommand;
@@ -3661,9 +3672,13 @@ void touch_loop(void)
         }
         const bool touchPending = Tb710fuTouchResume::phase(touchTicket) == Tb710fuTouchResume::Pending;
         if (!touchPending && !fwBlocked) {
-            TouchBusGuard guard;
-            if (gTouchResume.ticket() != touchTicket) continue;
-            service_pen_pairing();
+            if (pen_needs_service()) {
+                TouchBusGuard guard;
+                if (gTouchResume.ticket() != touchTicket) continue;
+                service_pen_pairing();
+            } else if (gTouchResume.ticket() != touchTicket) {
+                continue;
+            }
         }
         if (gTrackpadButtons.release) gTrackpadButtons.flush(trackpad_release);
         if (gAbsolute.pending) gAbsolute.release(gAbsolute.wait, pointer_submit);

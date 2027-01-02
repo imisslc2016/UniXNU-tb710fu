@@ -144,6 +144,7 @@ void tb710fu_nvt_pen_step(tb710fu_nvt_chip*, tb710fu_nvt_pen_cmd *cmd, uint64_t 
             r"""
 void complete() {
     assert(gPenCommand.pending);
+    assert(pen_needs_service());
     const unsigned before = logs;
     ns = gPenCommand.due_ns - 1;
     service_pen_pairing();
@@ -356,7 +357,37 @@ void test_tip_hint() {
     assert(!gPenTipPeer && !gPenTipUntilNs);
     reset();
 }
+void test_quiet_guard() {
+    reset();
+    for (unsigned i = 0; i < 256; ++i) {
+        gPenCommand.pending = (i & 1u) != 0;
+        gPenPairActiveUntilNs = i & 2u;
+        gPenProSent = (i & 4u) ? -1 : 0;
+        gPenDirty = i & 8u;
+        gPenPairUntilNs = i & 16u;
+        gPenTipUntilNs = i & 32u;
+        gPenProUntilNs = i & 64u;
+        gPenProManual = i & 128u;
+        assert(pen_needs_service() == (i != 0));
+    }
+    gPenTipUntilNs = 0;
+    reset();
+    const uint8_t f0[] = {0xf0, 1, 2, 3, 4, 5, 6, 77};
+    tb710fu_pen_pairing_set(1);
+    pen_tip_for_search(f0, sizeof f0, gPenPairUntilNs);
+    gPenPairUntilNs = 0; // stale tip without matching request
+    assert(gPenTipUntilNs && gPenTipPeer && pen_needs_service());
+    service_pen_pairing();
+    assert(!gPenTipUntilNs && !gPenTipPeer && !logs && !pen_needs_service());
+    tb710fu_pen_pairing_set(1);
+    off = true;
+    assert(pen_needs_service());
+    service_pen_pairing();
+    assert(!gPenPairUntilNs && !logs && !pen_needs_service());
+    reset();
+}
 int main() {
+    test_quiet_guard();
     test_tip_hint();
     test_manual_profile();
     test_pro_link();
