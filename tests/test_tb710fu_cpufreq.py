@@ -2156,28 +2156,48 @@ int main() {
         uint64_t tout = 0; perfctlRunningTimerExpire(ts, 0, cpu, &tout); assert(tout == UINT64_MAX);
     };
     perfcontrol_thread_data ui{kUi, 71}, user{kIn, 72}, idleT{PERFCONTROL_CLASS_IDLE, 1};
-    // Happy path: cold D2 UI/USER_INITIATED (Balanced/Performance) raise physically, keep demand at knee,
+    // Happy path: cold D1/D2 UI/USER_INITIATED (Balanced/Performance) raise physically, keep demand at knee,
     // do not extend tail via commitDomainVote, and stay eligible for sustained quantum peak.
-    for (int mode : {Balanced, Performance}) {
-        const unsigned knee = mode == Balanced ? 3u : 2u;
-        const unsigned target = mode == Balanced ? 6u : 8u;
+    for (unsigned cpu : {3u, 4u, 5u}) for (int mode : {Balanced, Performance}) {
+        const unsigned d = gCpuDomain[cpu], knee = mode == Balanced ? 3u : 2u, target = mode == Balanced ? 6u : 8u;
         for (perfcontrol_thread_data *t : {&ui, &user}) {
             reset(mode); const uint64_t t0 = nowNs;
-            const unsigned f0 = gPerfFastUps[2]; const uint64_t q0 = gPerfCswCount[5].quantumRises;
-            assert(arm(5, t, t0) == earlyRun && gPerfCswCount[5].earlyPending == 1);
-            checkVote(2, knee); assert(gDomain[2].demand == knee && gPerfFastUps[2] == f0 + 1);
-            liveThread = t; expire(5, t0 + earlyRun);
-            checkVote(2, target); assert(gDomain[2].demand == knee && !gPerfCswCount[5].earlyPending);
-            assert(gPerfCswCount[5].started == t0 && gPerfFastUps[2] == f0 + 2);
-            expire(5, t0 + earlyRun + 1); checkVote(2, target); assert(gPerfFastUps[2] == f0 + 2);
+            const unsigned f0 = gPerfFastUps[d]; const uint64_t q0 = gPerfCswCount[cpu].quantumRises;
+            assert(arm(cpu, t, t0) == earlyRun && gPerfCswCount[cpu].earlyPending == 1);
+            if (d == 1u) assert(gPerfCswCount[cpu].running == foregroundKey(sleepCycle(), mode));
+            checkVote(d, knee); assert(gDomain[d].demand == knee && gPerfFastUps[d] == f0 + 1);
+            liveThread = t; expire(cpu, t0 + earlyRun);
+            checkVote(d, target); assert(gDomain[d].demand == knee && !gPerfCswCount[cpu].earlyPending);
+            assert(gPerfCswCount[cpu].started == t0 && gPerfFastUps[d] == f0 + 2);
+            expire(cpu, t0 + earlyRun + 1); checkVote(d, target); assert(gPerfFastUps[d] == f0 + 2);
             unsigned cur = knee, down = 2;
-            assert(commitDomainVote(2, 0, 8, 4, false, 0, cur, down));
-            assert(cur == knee && down == 3 && gDomain[2].demand == knee); checkVote(2, knee);
-            assert(commitDomainVote(2, 0, 8, 4, false, 0, cur, down));
-            assert(!cur && !down && !gDomain[2].demand); checkVote(2, 0);
-            perfctlStateUpdate(QUANTUM_EXPIRY, 5, t0 + gSustainedRunAbs, 0, t, nullptr);
-            checkVote(2, 8); assert(gDomain[2].demand == 6 && gPerfCswCount[5].quantumRises == q0 + 1);
+            assert(commitDomainVote(d, 0, 8, 4, false, 0, cur, down));
+            assert(cur == knee && down == 3 && gDomain[d].demand == knee); checkVote(d, knee);
+            assert(commitDomainVote(d, 0, 8, 4, false, 0, cur, down));
+            assert(!cur && !down && !gDomain[d].demand); checkVote(d, 0);
+            if (d == 1u) assert(!gDomain[d].tailMode && !gDomain[d].parkedLevel);
+            perfctlStateUpdate(QUANTUM_EXPIRY, cpu, t0 + gSustainedRunAbs, 0, t, nullptr);
+            checkVote(d, 8); assert(gDomain[d].demand == 6 && gPerfCswCount[cpu].quantumRises == q0 + 1);
         }
+    }
+    // D1 shares APC1: armed cold runs keep zero floor, never park, respect cancel/thermal/cap/attr-change.
+    perfcontrol_thread_data d1Changed{kIn, ui.thread_id};
+    for (unsigned cpu : {3u, 4u}) {
+        reset(Balanced); const uint64_t t0 = nowNs;
+        assert(arm(cpu, &ui, t0) == earlyRun && gPerfCswCount[cpu].running == foregroundKey(sleepCycle(), Balanced));
+        unsigned cur = 8, down = 0;
+        assert(commitDomainVote(1, 0, 8, 1, false, 0, cur, down, true, IdleSample::System));
+        checkVote(1, 0); assert(!cur && !gDomain[1].demand && !gDomain[1].tailMode && !gDomain[1].parkedLevel);
+        assert(arm(cpu, &idleT, t0 + 1, IDLE) == UINT64_MAX && !gPerfCswCount[cpu].earlyPending);
+        liveThread = &ui; expire(cpu, t0 + earlyRun); checkVote(1, 0);
+        reset(Balanced); gpuTempDeciC = 740; assert(!arm(cpu, &ui, nowNs) && gPerfCswCount[cpu].running == 1u);
+        reset(Balanced); assert(arm(cpu, &ui, nowNs) == earlyRun);
+        gPerfCapLevel[1] = 4; liveThread = &ui; expire(cpu, nowNs + earlyRun); checkVote(1, 4); assert(gDomain[1].demand == 3);
+        reset(Balanced); assert(arm(cpu, &ui, nowNs) == earlyRun);
+        gpuTempDeciC = 740; liveThread = &ui; expire(cpu, nowNs + earlyRun); checkVote(1, 3); assert(gDomain[1].demand == 3);
+        reset(Balanced); assert(arm(cpu, &ui, nowNs) == earlyRun);
+        perfctlStateUpdate(PERFCONTROL_ATTR_UPDATE, cpu, nowNs, 0, &d1Changed, nullptr);
+        assert(!gPerfCswCount[cpu].started && !gPerfCswCount[cpu].earlyPending && gPerfCswCount[cpu].running == 1u);
     }
     // A720-high shares a domain but each CPU owns an independent timer.
     reset();
@@ -2323,8 +2343,10 @@ int main() {
         }
         assert(arm(5, &ui, t) == earlyRun);
     }
-    // Non-arm: D0, D1, other QoS, queued, active/non-cold, mode/dark, missing thermal, zero params.
-    reset(); assert(!arm(0, &ui, nowNs) && !arm(3, &ui, nowNs));
+    // Non-arm: D0, D1 Saver, other QoS, queued, active/non-cold, mode/dark, missing thermal, zero params.
+    reset(); assert(!arm(0, &ui, nowNs));
+    reset(Saver); assert(!arm(3, &ui, nowNs) && !arm(4, &ui, nowNs));
+    reset();
     for (int cls : {PERFCONTROL_CLASS_ABOVEUI, PERFCONTROL_CLASS_REALTIME, PERFCONTROL_CLASS_NONUI,
                     PERFCONTROL_CLASS_BACKGROUND, PERFCONTROL_CLASS_UTILITY, PERFCONTROL_CLASS_IDLE}) {
         perfcontrol_thread_data o{cls, 80}; assert(!arm(5, &o, nowNs));

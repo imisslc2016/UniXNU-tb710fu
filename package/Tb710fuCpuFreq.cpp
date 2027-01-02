@@ -1394,9 +1394,9 @@ void perfctlCsw(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp, ui
     (void)perfctlRaise(d, want, sampledMode, cycle,
                        pCoreFg ? PerfVote::Foreground : PerfVote::Normal);
 
-    // A cold dispatch on X4 or the high A720 pair may finish before
-    // the 10 ms quantum. Revisit at most once, only while it is running.
-    if (!run.started || !pCoreFg || d < 2u || !timeout_ticks || !want || active ||
+    // A cold P-core dispatch may finish before the 10 ms quantum.
+    // Revisit at most once, only while it is running.
+    if (!run.started || !pCoreFg || !timeout_ticks || !want || active ||
         wiActive || !gEarlyRunAbs || !gEarlyCooldownAbs ||
         (run.lastEarlyArm && (timestamp < run.lastEarlyArm ||
          timestamp - run.lastEarlyArm < gEarlyCooldownAbs)) ||
@@ -1407,6 +1407,9 @@ void perfctlCsw(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp, ui
         __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED) <= physical ||
         sampledMode != static_cast<uint32_t>(tb710fu_power_mode()) ||
         tb710fu_displays_off() || !thermalWindowReady(sampledMode, cycle, timestamp)) return;
+    // Publish expiry identity for D1 without row bits so its floor stays zero.
+    if (d == 1u)
+        __atomic_store_n(&run.running, foregroundKey(cycle, sampledMode), __ATOMIC_RELEASE);
     run.lastEarlyArm = timestamp;
     run.earlyPending = true;
     *timeout_ticks = gEarlyRunAbs;
@@ -1462,7 +1465,7 @@ void perfctlRunningTimerExpire(uint64_t now, uint32_t, uint32_t cpu_id, uint64_t
     const uint64_t running = __atomic_load_n(&run.running, __ATOMIC_ACQUIRE);
     if ((running & ~0xffull) != foregroundKey(run.cycle, run.mode)) return;
     const unsigned d = gCpuDomain[cpu_id];
-    if (d < 2u || d >= kDomains || !__atomic_load_n(&gPerfDomainReady[d], __ATOMIC_ACQUIRE)) return;
+    if (d == 0u || d >= kDomains || !__atomic_load_n(&gPerfDomainReady[d], __ATOMIC_ACQUIRE)) return;
     // In Performance mode the filtered ceiling is available early. Balanced
     // still needs a full quantum to go above the normal foreground row.
     const unsigned want = run.mode == TbPower::Performance
