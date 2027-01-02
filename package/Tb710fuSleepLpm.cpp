@@ -119,7 +119,7 @@ struct SleepVoteTable {
 
     void clear() { count = 0u; }
     int add(uint32_t addr, uint32_t s, uint32_t w) {
-        if (!addr) return -1;
+        if (!addr || addr == UINT32_MAX) return -1;
         for (uint32_t i = 0u; i < count; ++i) {
             if (v[i].addr == addr) {
                 v[i].sleepVal = s;
@@ -132,6 +132,8 @@ struct SleepVoteTable {
         return static_cast<int>(count++);
     }
 };
+static_assert(SleepVoteTable::kCap <= kSetsEach * kPerSet && SleepVoteTable::kCap <= 32u,
+              "vote table exceeds TCS capacity or the hit bitmap");
 
 IOMemoryMap *gStatsMap = nullptr;
 volatile uint8_t *gStatsVa = nullptr;
@@ -683,30 +685,36 @@ inline void spinUs(uint32_t us) {
     while ((qtimerTicks() - start) < span) {}
 }
 
-// Snapshot the latest active TCS 0..2 votes so wake TCS restores exact active levels.
-void snapshotWakeVotes(SleepVoteTable &tbl) {
-    if (!gRpmhReady || !gRscVa) return;
+// The active request path clears cmd_enable on completion but leaves its
+// command slots intact. Start from the board defaults on every sleep.
+SleepVoteTable snapshotWakeVotes(const SleepVoteTable &base) {
+    SleepVoteTable out = base;
+    gWakeKnownCount = 0u;
+    if (!gRpmhReady || !gRscVa || !out.count || out.count > SleepVoteTable::kCap) return out;
     const QcomRscLayout &l = gRscLayout;
     uint32_t known = 0u;
+    uint32_t hitMask = 0u;
     for (uint32_t t = 0u; t < kActiveSets; ++t) {
         for (uint32_t c = 0u; c < kPerSet; ++c) {
             const uint32_t cmd = kRscTcs + l.tcs_stride * t + l.cmd_stride * c;
             const uint32_t addr = rd32(gRscVa, cmd + l.cmd_addr);
-            const uint32_t data = rd32(gRscVa, cmd + l.cmd_data);
-            if (!addr) continue;
             const uint32_t kind = addr >> 16;
             if (kind != 3u && kind != 5u) continue;
-            if (kind == 5u && (data & (1u << 29)) == 0u) continue; // BCM_TCS_CMD_VALID
-            for (uint32_t i = 0u; i < tbl.count; ++i) {
-                if (tbl.v[i].addr == addr) {
-                    tbl.v[i].wakeVal = (kind == 5u) ? (data | (1u << 30)) : data;
-                    ++known;
-                    break;
-                }
+            for (uint32_t i = 0u; i < out.count; ++i) {
+                if (out.v[i].addr != addr) continue;
+                const uint32_t msgid = rd32(gRscVa, cmd + l.cmd_msgid);
+                if (msgid && (msgid & ~kMsgAnswer) != kMsgWrite) break;
+                const uint32_t data = rd32(gRscVa, cmd + l.cmd_data);
+                if (data == UINT32_MAX || (kind == 5u && !(data & (1u << 29)))) break;
+                out.v[i].wakeVal = kind == 5u ? data | (1u << 30) : data;
+                if (!(hitMask & (1u << i))) ++known;
+                hitMask |= 1u << i;
+                break;
             }
         }
     }
     gWakeKnownCount = known;
+    return out;
 }
 
 // Write next wakeup timestamp (~0ULL = no scheduled timer wakeup) to apps_rsc CONTROL TCS.
@@ -876,6 +884,13 @@ void tcsSetsOff() {
 
 int tcsSetsWrite(const SleepVoteTable &table) {
     if (!gRpmhReady || !gRscVa || table.count == 0u) return 0;
+    if (table.count > SleepVoteTable::kCap) return -22;
+    for (uint32_t i = 0u; i < table.count; ++i) {
+        if (!table.v[i].addr || table.v[i].addr == UINT32_MAX ||
+            table.v[i].sleepVal == UINT32_MAX || table.v[i].wakeVal == UINT32_MAX) {
+            return -22;
+        }
+    }
     const QcomRscLayout &l = gRscLayout;
     for (uint32_t t = 0u; t < kActiveSets; ++t) {
         const uint32_t at = kRscTcs + l.tcs_stride * t;
@@ -1250,6 +1265,7 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
     gAdspWaitMs = 0u;
     gAdspAwakeMask = 0x700u; // unchecked this cycle
     gVotesActive = 0u;
+    gWakeKnownCount = 0u;
     gPmicWakeReason = 0u;
     gUfsParkRc = 1;
     gUfsUnparkRc = 1;
@@ -1293,10 +1309,10 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
                 else if (!waitAdspRest()) gLastVotesRc = -110;
                 if (gLastVotesRc < 0) return;
             }
-            SleepVoteTable &tbl = (rpmhMode >= 3) ? gFullTable
-                                : (rpmhMode == 2 ? gBusTable : gDdrTable);
-            snapshotWakeVotes(tbl);
-            const int rc = tcsSetsWrite(tbl);
+            const SleepVoteTable &tbl = (rpmhMode >= 3) ? gFullTable
+                                      : (rpmhMode == 2 ? gBusTable : gDdrTable);
+            const SleepVoteTable votes = snapshotWakeVotes(tbl);
+            const int rc = tcsSetsWrite(votes);
             gLastVotesRc = rc;
             if (rc > 0) gVotesActive = 1u;
         }

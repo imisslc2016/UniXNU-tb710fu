@@ -35,7 +35,7 @@ volatile int gSleepDepth, gSleepWakeIrq, gSleepRpmhMode, gSleepUfsMode;
 volatile int32_t gLastOsiRc, gLastVotesRc, gUfsParkRc, gUfsUnparkRc, gAlarmRc;
 volatile uint32_t gVotesActive, gPmicIrqs, gPmicKeyHits, gPmicAlarmHits;
 volatile uint32_t gPmicIdleRun, gPmicStorm, gPmicWakeReason;
-uint32_t gArmedState;
+uint32_t gArmedState, gWakeKnownCount;
 struct { bool parked; } gUfsState;
 SleepVoteTable gDdrTable, gBusTable, gFullTable;
 
@@ -104,7 +104,7 @@ void rscWriteNextWake(uint64_t) { ++rscWakeWrites; }
 bool waitAdspRest() { ++audioChecks; return audioAtRest; }
 int ufsPark(int) { return storageRc; }
 int ufsUnpark() { return 0; }
-void snapshotWakeVotes(SleepVoteTable &) {}
+SleepVoteTable snapshotWakeVotes(const SleepVoteTable &t) { return t; }
 int tcsSetsWrite(const SleepVoteTable &) { ++votesWrites; return 3; }
 void tcsSetsOff() { ++votesClears; }
 """
