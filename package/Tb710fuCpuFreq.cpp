@@ -1419,6 +1419,17 @@ void perfctlStateUpdate(perfcontrol_event event, uint32_t cpu_id, uint64_t times
                         uint64_t *timeout_ticks) {
     if (cpu_id >= kCpus) return;
     auto &run = gPerfCswCount[cpu_id];
+    // XNU can change the running thread's class without switching it out.
+    // A later promotion must not reuse an interrupted run or its floor.
+    if (event == PERFCONTROL_ATTR_UPDATE && thread) {
+        const bool lostFloor = !run.started && thread->perfctl_class != PERFCONTROL_CLASS_UI &&
+                               thread->perfctl_class != PERFCONTROL_CLASS_USER_INITIATED;
+        const bool changed = run.started && run.threadId && run.threadId == thread->thread_id &&
+                             run.cls != thread->perfctl_class;
+        if (changed) run.started = 0;
+        if ((lostFloor || changed) && __atomic_load_n(&run.running, __ATOMIC_RELAXED) > 1u)
+            __atomic_store_n(&run.running, 1u, __ATOMIC_RELEASE);
+    }
     if (!run.earlyPending && event != QUANTUM_EXPIRY) return;
     const bool match = thread && run.started && timestamp >= run.started && run.threadId &&
                        run.threadId == thread->thread_id && run.cls == thread->perfctl_class;

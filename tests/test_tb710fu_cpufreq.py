@@ -41,7 +41,7 @@ void IOLockUnlock(IOLock *m) { assert(m->held); m->held = false; }
 struct IOSimpleLock { bool held; };
 using IOInterruptState = bool;
 using perfcontrol_class_t = int;
-enum perfcontrol_event { CONTEXT_SWITCH, IDLE, QUANTUM_EXPIRY };
+enum perfcontrol_event { QUANTUM_EXPIRY = 1, PERFCONTROL_ATTR_UPDATE = 3, CONTEXT_SWITCH = 10, IDLE = 11 };
 enum { PERFCONTROL_CLASS_IDLE, PERFCONTROL_CLASS_BACKGROUND, PERFCONTROL_CLASS_UTILITY,
        PERFCONTROL_CLASS_NONUI, PERFCONTROL_CLASS_USER_INITIATED, PERFCONTROL_CLASS_UI,
        PERFCONTROL_CLASS_ABOVEUI, PERFCONTROL_CLASS_REALTIME, PERFCONTROL_CLASS_KERNEL };
@@ -2217,6 +2217,44 @@ int main() {
         expire(5, k == 0 ? t0 + earlyRun - 1 : (k == 1 ? t0 - 1 : t0 + earlyRun));
         checkVote(2, 3); assert(!gPerfCswCount[5].earlyPending);
     }
+    // A class change can be delivered before or after timer expiry.
+    // Restoring the same class does not make the run continuous again.
+    perfcontrol_thread_data demoted{PERFCONTROL_CLASS_BACKGROUND, ui.thread_id};
+    for (bool timer : {false, true}) {
+        for (auto *next : {&demoted, &badCls}) {
+            reset();
+            const auto t0 = nowNs;
+            PerfThreadState hint{};
+            perfcontrol_thread_data current = ui;
+            current.perfctl_state = &hint;
+            if (!timer) gEarlyRunAbs = 0;
+            assert(arm(5, &current, t0) == (timer ? earlyRun : 0u));
+            auto &run = gPerfCswCount[5];
+            assert(run.started == t0 && run.running > 1u);
+            uint64_t timeout = 0;
+            // XNU supplies approximate time here, sometimes behind the CSW.
+            perfctlStateUpdate(PERFCONTROL_ATTR_UPDATE, 5, t0 - 1, 0, next, &timeout);
+            assert(!run.started && !run.earlyPending && run.running == 1u);
+            assert(timeout == (timer ? UINT64_MAX : 0u));
+            perfctlStateUpdate(PERFCONTROL_ATTR_UPDATE, 5, t0 + kMs, 0, &current, nullptr);
+            perfctlStateUpdate(QUANTUM_EXPIRY, 5, t0 + 10 * kMs, 0, &current, nullptr);
+            checkVote(2, 3);
+            perfctlCsw(CONTEXT_SWITCH, 5, t0 + 11 * kMs, 0, &current, &badId, nullptr, nullptr);
+            assert(!consumeForeground(&hint));
+        }
+    }
+    reset();
+    assert(arm(5, &ui, nowNs) == earlyRun);
+    perfctlStateUpdate(PERFCONTROL_ATTR_UPDATE, 5, nowNs, 0, &ui, nullptr);
+    assert(gPerfCswCount[5].earlyPending);
+    perfctlStateUpdate(QUANTUM_EXPIRY, 5, nowNs + 10 * kMs, 0, &ui, nullptr);
+    checkVote(2, 8);
+    reset();
+    gCurBusyPm[2] = 449;
+    assert(arm(5, &ui, nowNs) == 0 && !gPerfCswCount[5].started);
+    assert(gPerfCswCount[5].running > 1u);
+    perfctlStateUpdate(PERFCONTROL_ATTR_UPDATE, 5, nowNs, 0, &demoted, nullptr);
+    assert(gPerfCswCount[5].running == 1u);
     // QUANTUM_EXPIRY: mismatch cancels; pre-sustained match keeps armed; sustained match cancels and raises.
     reset(); {
         const uint64_t t0 = nowNs; uint64_t qt = 0; assert(arm(5, &ui, t0) == earlyRun);
