@@ -61,12 +61,16 @@ bool (*tb710fu_a750_sleep_ready)();
 bool (*tb710fu_gop_sleep_ready)();
 int bootDepth, psciRet, alarmSetRet, (*tickSuspendHook)(void);
 uint32_t alarmSetCalls, alarmOffCalls, lastAlarmSeconds, wakeAfterSeconds, wakeAfterSetCalls;
-bool stormOnSet, injectKeyOnRead, injectKeyOnPark;
+bool stormOnSet, injectKeyOnRead, injectKeyOnPark, injectKeyOnSnapshot;
 unsigned keyClears, ufsParkCalls, ufsUnparkCalls, alarmOffFailures;
 uint32_t psciSetCalls, lastPsciSet, osiCalls, lastOsiMode;
 uint32_t osiDenyMode, osiFailures, osiPauseUs, pendingAt;
 int32_t osiError;
 uint32_t rscWakeWrites, votesWrites, votesClears, spiMaskCalls, lastMaskedSpi, keyIrqStatus, alarmIrqStatus;
+uint32_t tcsReadyCalls, snapshotCalls, spin10Calls, injectKeyOnSpin, injectAlarmOnSpin;
+uint64_t spinTickStep;
+int tcsReadySeq[16], tcsReadyDefault, tcsWriteRet;
+unsigned tcsReadySeqLen;
 
 bool PE_parse_boot_argn(const char *, int *out, size_t) { *out = bootDepth; return true; }
 int armcpu_sleep_register_deep(int (*fn)(void), void (*)(void)) { tickSuspendHook = fn; return 0; }
@@ -132,7 +136,15 @@ uint32_t armedState;
 uint32_t gAdspWaitMs, gAdspAwakeMask;
 void beginResidency(uint32_t state) { armedState = state; }
 void endResidency() { armedState = 0; }
-void spinUs(uint32_t us) { osiPauseUs += us; }
+void spinUs(uint32_t us) {
+    osiPauseUs += us;
+    if (us == 10u) {
+        ++spin10Calls;
+        if (customTicks && spinTickStep) mockTicks += spinTickStep;
+        if (injectKeyOnSpin && spin10Calls == injectKeyOnSpin) keyIrqStatus |= 0x80u;
+        if (injectAlarmOnSpin && spin10Calls == injectAlarmOnSpin) alarmIrqStatus |= 0x02u;
+    }
+}
 void rscWriteNextWake(uint64_t) { ++rscWakeWrites; }
 bool waitAdspRest() { ++audioChecks; return audioAtRest; }
 int ufsPark(int) {
@@ -142,8 +154,16 @@ int ufsPark(int) {
     return storageRc;
 }
 int ufsUnpark() { ++ufsUnparkCalls; gUfsState.parked = false; return 0; }
-SleepVoteTable snapshotWakeVotes(const SleepVoteTable &t) { return t; }
-int tcsSetsWrite(const SleepVoteTable &) { ++votesWrites; return 3; }
+int activeTcsReady() {
+    const unsigned idx = tcsReadyCalls++;
+    return idx < tcsReadySeqLen ? tcsReadySeq[idx] : tcsReadyDefault;
+}
+SleepVoteTable snapshotWakeVotes(const SleepVoteTable &t) {
+    ++snapshotCalls;
+    if (injectKeyOnSnapshot) keyIrqStatus |= 0x80u;
+    return t;
+}
+int tcsSetsWrite(const SleepVoteTable &) { ++votesWrites; return tcsWriteRet; }
 void tcsSetsOff() { ++votesClears; }
 """
             + part("void onPmicIrq(void *) {", "int discoverPmicSources()")
@@ -167,6 +187,9 @@ int main() {
         gSleepForceWakeSpi = psciSetCalls = lastPsciSet = osiCalls = lastOsiMode = 0;
         osiFailures = osiPauseUs = 0; osiDenyMode = 1; osiError = -3; pendingAt = UINT32_MAX;
         rscWakeWrites = votesWrites = votesClears = spiMaskCalls = lastMaskedSpi = keyIrqStatus = alarmIrqStatus = 0;
+        tcsReadyCalls = snapshotCalls = spin10Calls = injectKeyOnSpin = injectAlarmOnSpin = 0;
+        spinTickStep = 0u; tcsReadySeqLen = 0u; tcsReadyDefault = 0; tcsWriteRet = 3;
+        injectKeyOnSnapshot = false;
         for (auto &w : armcpu_sleep_deep) w = 0u;
         gPmicInited = stormOnSet = gRpmhReady = false;
         gPmicRoute = PmicOff;
@@ -591,6 +614,95 @@ int main() {
     tb710fu_lpm_after_wake();
     onPmicIrq(nullptr);
     assert(pmicRoute() == PmicArmed && gPmicIdleRun == 1u && !spiMaskCalls);
+
+    // Bounded active TCS drain before snapshotWakeVotes: transient, timeouts, corruption, PMIC preemption, gates.
+    auto enterDrain = [&] {
+        tb710fu_lpm_before_sleep(); assert(!tickSuspendHook());
+        tb710fu_lpm_enter_masked();
+    };
+    auto exitDrain = [&] { tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake(); };
+
+    // Transient busy clears on read #4 (30 us) and on boundary read #11 (100 us).
+    const unsigned transientBusy[2] = {3u, 10u};
+    for (unsigned busyReads : transientBusy) {
+        reset(true); tb710fu_lpm_init_boot();
+        for (unsigned i = 0u; i < busyReads; ++i) tcsReadySeq[i] = -16;
+        tcsReadySeq[busyReads] = 0; tcsReadySeqLen = busyReads + 1u;
+        enterDrain();
+        assert(rscWakeWrites == 1u && tcsReadyCalls == busyReads + 1u && osiPauseUs == busyReads * 10u);
+        assert(snapshotCalls == 1u && votesWrites == 1u && gVotesActive == 1u && gLastVotesRc == 3);
+        exitDrain();
+    }
+
+    // Timeout via 100 us / 11 reads, faster elapsed clock, and no simulated elapsed time.
+    for (int kind = 0; kind < 3; ++kind) {
+        reset(true); tb710fu_lpm_init_boot();
+        tcsReadyDefault = -16;
+        if (kind >= 1) { customTicks = true; mockTicks = 1000u; spinTickStep = kind == 1 ? 960u : 0u; }
+        enterDrain();
+        assert(rscWakeWrites == 1u && !snapshotCalls && !votesWrites && !gVotesActive && gLastVotesRc == -16);
+        assert(tcsReadyCalls == (kind == 1 ? 3u : 11u) && osiPauseUs == (kind == 1 ? 20u : 100u));
+        exitDrain();
+    }
+
+    // Corruption (-5) stops immediately without further spins or snapshot.
+    const unsigned corruptBusy[2] = {0u, 2u};
+    for (unsigned busyReads : corruptBusy) {
+        reset(true); tb710fu_lpm_init_boot();
+        for (unsigned i = 0u; i < busyReads; ++i) tcsReadySeq[i] = -16;
+        tcsReadySeq[busyReads] = -5; tcsReadySeqLen = busyReads + 1u;
+        enterDrain();
+        assert(rscWakeWrites == 1u && tcsReadyCalls == busyReads + 1u && osiPauseUs == busyReads * 10u);
+        assert(!snapshotCalls && !votesWrites && !gVotesActive && gLastVotesRc == -5);
+        exitDrain();
+    }
+
+    // PMIC preemption (SPI 513 pending or wakeLatched key/alarm) aborts drain without snapshot.
+    for (int kind = 0; kind < 5; ++kind) {
+        reset(true); tb710fu_lpm_init_boot();
+        tcsReadyDefault = -16;
+        if (kind == 0) pendingAt = 0u;
+        else if (kind == 1) pendingAt = 30u;
+        else if (kind == 2) injectKeyOnSpin = 2u;
+        else if (kind == 3) { wakeAfterSeconds = 10u; injectAlarmOnSpin = 2u; }
+        else { tcsReadySeq[0] = -16; tcsReadySeq[1] = 0; tcsReadySeqLen = 2u; injectKeyOnSpin = 1u; }
+        enterDrain();
+        const uint32_t wantCalls = kind == 0 || kind == 4 ? 1u : (kind == 1 ? 3u : 2u);
+        const uint32_t wantUs = kind == 0 ? 0u : (kind == 1 ? 30u : (kind == 4 ? 10u : 20u));
+        assert(rscWakeWrites == 1u && tcsReadyCalls == wantCalls && osiPauseUs == wantUs);
+        assert(!snapshotCalls && !votesWrites && !gVotesActive && gLastVotesRc == -16 && !keyClears);
+        exitDrain();
+    }
+
+    // Existing gates still prevent any drain poll; rscWriteNextWake(~0ULL) remains intact.
+    for (int gate = 0; gate < 3; ++gate) {
+        reset(true); tb710fu_lpm_init_boot();
+        tcsReadyDefault = -16;
+        if (gate == 0) gSleepRpmhMode = 0;
+        else if (gate == 1) { osiError = -1; osiFailures = 5u; }
+        else { gSleepRpmhMode = 2; gSleepUfsMode = 1; gpuAtRest = false; }
+        enterDrain();
+        assert(rscWakeWrites == 1u && !tcsReadyCalls && !osiPauseUs && !snapshotCalls && !votesWrites);
+        exitDrain();
+    }
+
+    reset(true); tb710fu_lpm_init_boot();
+    injectKeyOnSnapshot = true;
+    enterDrain();
+    assert(snapshotCalls == 1u && !votesWrites && !gVotesActive && gLastVotesRc == -114);
+    assert(!keyClears && keyIrqStatus == 0x80u);
+    exitDrain();
+
+    // Late busy or corruption reported by tcsSetsWrite leaves votes inactive.
+    const int lateRets[2] = {-16, -5};
+    for (int ret : lateRets) {
+        reset(true); tb710fu_lpm_init_boot();
+        tcsReadySeq[0] = -16; tcsReadySeq[1] = 0; tcsReadySeqLen = 2u; tcsWriteRet = ret;
+        enterDrain();
+        assert(tcsReadyCalls == 2u && osiPauseUs == 10u && snapshotCalls == 1u && votesWrites == 1u);
+        assert(!gVotesActive && gLastVotesRc == ret);
+        exitDrain();
+    }
 }
 """
         )

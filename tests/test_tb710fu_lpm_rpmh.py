@@ -159,6 +159,42 @@ void verifyLayout(uint32_t drvId) {
     assert(snapshotWakeVotes(tmpl).count == tmpl.count && mmioReads == kActiveSets * kPerSet);
     badTbl = tmpl; badTbl.v[0].wakeVal = UINT32_MAX;
     assert(tcsSetsWrite(badTbl) < 0 && mmioWrites == 0u);
+
+    // Active TCS readiness and no partial writes across all three ACTIVE banks.
+    SleepVoteTable alt = {};
+    assert(alt.add(0x00050090u, kVoteLow, kVoteHigh) == 0);
+    for (uint32_t t = 0u; t < kActiveSets; ++t) {
+        memset(rscMmio, 0, sizeof(rscMmio));
+        assert(tcsSetsWrite(tmpl) == 4);
+        const struct { uint32_t en, st; int want; } cases[7] = {
+            {1u, 0u, -16}, {1u, 2u, -16},
+            {UINT32_MAX, 0u, -5}, {UINT32_MAX, 1u, -5}, {UINT32_MAX, UINT32_MAX, -5},
+            {0u, UINT32_MAX, -5}, {1u, UINT32_MAX, -5},
+        };
+        for (const auto &c : cases) {
+            wr32(gRscVa, tcsOff(t, gRscLayout.cmd_enable), c.en);
+            wr32(gRscVa, tcsOff(t, gRscLayout.status), c.st);
+            mmioWrites = 0u;
+            assert(activeTcsReady() == c.want && mmioWrites == 0u);
+            assert(tcsSetsWrite(alt) == c.want && mmioWrites == 0u);
+            assert(regAt(tcsOff(kSleepSet, gRscLayout.cmd_enable)) == 0xfu);
+            assert(regAt(tcsOff(kWakeSet, gRscLayout.cmd_enable)) == 0xfu);
+            assert(regAt(cmdOff(kWakeSet, 0u, gRscLayout.cmd_addr)) == 0x00050010u);
+        }
+        wr32(gRscVa, tcsOff(t, gRscLayout.cmd_enable), 1u);
+        wr32(gRscVa, tcsOff(t, gRscLayout.status), 1u);
+        mmioWrites = 0u;
+        assert(activeTcsReady() == 0 && mmioWrites == 0u);
+        assert(tcsSetsWrite(alt) == 1 && mmioWrites > 0u);
+        assert(regAt(tcsOff(kSleepSet, gRscLayout.cmd_enable)) == 1u);
+    }
+    // Corruption on a later active bank overrides busy on an earlier bank.
+    memset(rscMmio, 0, sizeof(rscMmio));
+    wr32(gRscVa, tcsOff(0u, gRscLayout.cmd_enable), 1u);
+    wr32(gRscVa, tcsOff(0u, gRscLayout.status), 0u);
+    wr32(gRscVa, tcsOff(2u, gRscLayout.status), UINT32_MAX);
+    mmioWrites = 0u;
+    assert(activeTcsReady() == -5 && tcsSetsWrite(tmpl) == -5 && mmioWrites == 0u);
 }
 } // namespace
 

@@ -989,6 +989,20 @@ void tcsSetsOff() {
     }
 }
 
+int activeTcsReady() {
+    if (!gRpmhReady || !gRscVa) return -5;
+    const QcomRscLayout &l = gRscLayout;
+    int rc = 0;
+    for (uint32_t t = 0u; t < kActiveSets; ++t) {
+        const uint32_t at = kRscTcs + l.tcs_stride * t;
+        const uint32_t en = rd32(gRscVa, at + l.cmd_enable);
+        const uint32_t st = rd32(gRscVa, at + l.status);
+        if (en == UINT32_MAX || st == UINT32_MAX) return -5;
+        if (en != 0u && (st & 1u) == 0u) rc = -16;
+    }
+    return rc;
+}
+
 int tcsSetsWrite(const SleepVoteTable &table) {
     if (!gRpmhReady || !gRscVa || table.count == 0u) return 0;
     if (table.count > SleepVoteTable::kCap) return -22;
@@ -998,13 +1012,9 @@ int tcsSetsWrite(const SleepVoteTable &table) {
             return -22;
         }
     }
+    const int ready = activeTcsReady();
+    if (ready != 0) return ready;
     const QcomRscLayout &l = gRscLayout;
-    for (uint32_t t = 0u; t < kActiveSets; ++t) {
-        const uint32_t at = kRscTcs + l.tcs_stride * t;
-        if (rd32(gRscVa, at + l.cmd_enable) != 0u && (rd32(gRscVa, at + l.status) & 1u) == 0u) {
-            return -16; // active TCS busy
-        }
-    }
     tcsSetsOff();
     for (uint32_t t = kSleepSet; t < kWakeSet + kSetsEach; ++t) {
         wr32(gRscVa, kRscTcs + l.tcs_stride * t + l.wait_for_cmpl, 0u);
@@ -1418,10 +1428,34 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
                 else if (!waitAdspRest()) gLastVotesRc = -110;
                 if (gLastVotesRc < 0) return;
             }
+            // A last active transaction may still own a TCS. Delay only
+            // for busy, before sampling vote payloads. Budget ten 10 us
+            // pauses, also checking elapsed time on the 19.2 MHz timer.
+            int rc = activeTcsReady();
+            if (rc == -16) {
+                const uint64_t start = qtimerTicks();
+                for (uint32_t tries = 1u; tries < 11u; ++tries) {
+                    if ((armcpu_gic_spi_status(kWakeSpiPmic) & 1u) || wakeLatched() ||
+                        qtimerTicks() - start >= 1920ull) break;
+                    spinUs(10u);
+                    if ((armcpu_gic_spi_status(kWakeSpiPmic) & 1u) || wakeLatched()) break;
+                    rc = activeTcsReady();
+                    if (rc != -16) break;
+                }
+            }
+            if (rc != 0) {
+                gLastVotesRc = rc;
+                return;
+            }
             const SleepVoteTable &tbl = (rpmhMode >= 3) ? gFullTable
                                       : (rpmhMode == 2 ? gBusTable : gDdrTable);
             const SleepVoteTable votes = snapshotWakeVotes(tbl);
-            const int rc = tcsSetsWrite(votes);
+            if (wakeLatched()) {
+                gLastVotesRc = -114;
+                return;
+            }
+            // Revalidate all banks in tcsSetsWrite before the first write.
+            rc = tcsSetsWrite(votes);
             gLastVotesRc = rc;
             if (rc > 0) gVotesActive = 1u;
         }
