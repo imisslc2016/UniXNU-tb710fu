@@ -5024,17 +5024,17 @@ bool rtc_read_counter(uint32_t *out)
                      ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
             lastBe = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
                      ((uint32_t)b[2] << 8) | ((uint32_t)b[3]);
-            if (haveFirst) {
-                if (lastLe == first || lastLe == first + 1u) {
-                    *out = lastLe;
-                    return true;
-                }
-            } else {
-                first = lastLe;
-                haveFirst = true;
+            if (haveFirst && (lastLe == first || lastLe == first + 1u)) {
+                *out = lastLe;
+                return true;
             }
+            // A carry between byte reads can tear the first value. Look
+            // for two consecutive good samples without scheduling a timer.
+            first = lastLe;
+            haveFirst = true;
+        } else if (attempt + 1u < 4u) {
+            IOSleep(1); // Allow a failed observer transaction to settle.
         }
-        IOSleep(1);
     }
     snprintf(gRtcStatus, sizeof(gRtcStatus),
              "rtc: apid=%d owner=%u ctrl=0x%02x raw=%u be=%u rc=%d attempts=%u result=read_fail",
