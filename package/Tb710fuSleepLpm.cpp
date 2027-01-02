@@ -541,20 +541,19 @@ uint32_t findCmdDbAddr(const uint8_t *db, size_t bytes, const char *name) {
     return 0u;
 }
 
-bool ensureRpmhInited() {
-    if (gRpmhInited) return gRpmhReady;
-    gRpmhInited = true;
-
+// Called only by the serialized, blocking sleep prepare path. Keep a parsed
+// CMD DB across RSC map failures. An unreadable map can recover next sleep,
+// whereas a successfully parsed DB without a DDR resource cannot.
+bool loadSleepVoteTables() {
     IODeviceMemory *dbMem = IODeviceMemory::withRange(kCmdDbBase, kCmdDbSize);
     IOMemoryMap *dbMap = dbMem ? dbMem->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapInhibitCache) : nullptr;
     if (dbMem) dbMem->release();
-    uint8_t *copy = dbMap ? static_cast<uint8_t *>(IOMallocData(kCmdDbSize)) : nullptr;
-    if (!dbMap || !copy) {
-        if (copy) IOFreeData(copy, kCmdDbSize);
+    volatile uint8_t *dbVa = dbMap ? reinterpret_cast<volatile uint8_t *>(dbMap->getVirtualAddress()) : nullptr;
+    uint8_t *copy = dbVa ? static_cast<uint8_t *>(IOMallocData(kCmdDbSize)) : nullptr;
+    if (!copy) {
         if (dbMap) dbMap->release();
         return false;
     }
-    volatile uint8_t *dbVa = reinterpret_cast<volatile uint8_t *>(dbMap->getVirtualAddress());
     for (uint32_t off = 0u; off < kCmdDbSize; off += 4u) {
         const uint32_t w = rd32(dbVa, off);
         memcpy(copy + off, &w, 4u);
@@ -599,19 +598,33 @@ bool ensureRpmhInited() {
         }
     }
     IOFreeData(copy, kCmdDbSize);
-    if (gDdrTable.count == 0u) return false;
+    if (gDdrTable.count == 0u) gRpmhInited = true;
+    return gDdrTable.count != 0u;
+}
+
+bool ensureRpmhInited() {
+    if (gRpmhInited) return gRpmhReady;
+    if (!gDdrTable.count && !loadSleepVoteTables()) return false;
 
     if (gRscMap && gRscVa) {
         gRpmhReady = true;
+        gRpmhInited = true;
         return true;
     }
     IODeviceMemory *rscMem = IODeviceMemory::withRange(kRscBase, kRscSize);
-    gRscMap = rscMem ? rscMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    IOMemoryMap *rscMap = rscMem ? rscMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     if (rscMem) rscMem->release();
-    if (!gRscMap) return false;
-    gRscVa = reinterpret_cast<volatile uint8_t *>(gRscMap->getVirtualAddress());
+    volatile uint8_t *rscVa = rscMap ? reinterpret_cast<volatile uint8_t *>(rscMap->getVirtualAddress()) : nullptr;
+    if (!rscVa) {
+        if (rscMap) rscMap->release();
+        return false;
+    }
+    if (gRscMap) gRscMap->release();
+    gRscMap = rscMap;
+    gRscVa = rscVa;
     gRscLayout = qcom_rsc_layout(rd32(gRscVa, 0u));
     gRpmhReady = true;
+    gRpmhInited = true;
     return true;
 }
 
