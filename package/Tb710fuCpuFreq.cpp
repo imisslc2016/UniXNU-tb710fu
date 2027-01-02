@@ -311,11 +311,22 @@ static_assert(sizeof(PerfThreadState) <= 64u && alignof(PerfThreadState) <= 8u,
 struct alignas(64) PerfCswCounter {
     uint64_t value;
     uint64_t quantumRises;
-    // Only this CPU's scheduler callbacks touch the current run.
+    // The scheduler owns these fields on the current CPU.
     uint64_t started, threadId;
     uint32_t cycle, mode;
     perfcontrol_class_t cls;
+    // A single atomic snapshot for the governor. 0 is IDLE, 1 is a
+    // running thread without a foreground vote.
+    uint64_t running;
 };
+static_assert(sizeof(PerfCswCounter) == 64u, "keep scheduler counters on one cache line");
+static_assert(kLutEntries <= 256u, "foreground row must fit in the low byte");
+
+// Bits 63:32 are the sleep cycle, 31:8 the mode plus one, 7:0 the LUT row.
+constexpr uint64_t foregroundKey(uint32_t cycle, uint32_t mode) {
+    return (uint64_t(cycle) << 32) | ((mode + 1u) << 8);
+}
+
 PerfCswCounter gPerfCswCount[kCpus] = {};
 uint64_t gPerfWiNotifyCount = 0;
 uint64_t gPerfWiCtlCount = 0;
@@ -971,12 +982,13 @@ bool perfctlRaise(unsigned d, unsigned want, uint32_t sampledMode, uint32_t cycl
 // need to exclude the scheduler. A tighter limit bypasses the hold immediately.
 bool commitDomainVote(unsigned d, unsigned want, unsigned capIdx,
                       unsigned downHold, bool gradual, unsigned peerFloor,
-                      unsigned &cur, unsigned &down) {
+                      unsigned &cur, unsigned &down, bool protectDispatch = false) {
     const Levels &l = gLevels[d];
     IOSimpleLock *lock = gPerfVoteLock[d];
     IOInterruptState state{};
     if (lock) state = IOSimpleLockLockDisableInterrupt(lock);
     __atomic_store_n(&gPerfCapLevel[d], capIdx, __ATOMIC_RELAXED);
+    unsigned dispatchFloor = 0;
     // Absorb actual demand, never the previous sample's peer floor.
     const unsigned fastIdx = __atomic_load_n(&gDomain[d].demand, __ATOMIC_RELAXED);
     if (fastIdx > cur && fastIdx < l.count) {
@@ -988,14 +1000,30 @@ bool commitDomainVote(unsigned d, unsigned want, unsigned capIdx,
         cur = want;
         down = 0;
     } else if (cur > capIdx || ++down >= downHold) {
+        const unsigned prev = cur;
         cur = cur <= capIdx && gradual && cur > want + 2u ? cur - 2u : want;
         down = 0;
+        // A foreground dispatch can find an adequate vote just before the
+        // current sample expires. Preserve at most that row for this one
+        // interval, without renewing the hold or bypassing a tighter cap.
+        if (protectDispatch && prev <= capIdx) {
+            const uint64_t key = foregroundKey(sleepCycle(), __atomic_load_n(&gPerfModeCached, __ATOMIC_RELAXED));
+            for (unsigned cpu = 0; cpu < kCpus; ++cpu) {
+                if (gCpuDomain[cpu] != d) continue;
+                const uint64_t run = __atomic_load_n(&gPerfCswCount[cpu].running, __ATOMIC_ACQUIRE);
+                if ((run & ~0xffull) != key) continue;
+                const unsigned row = static_cast<uint8_t>(run);
+                if (row > dispatchFloor) dispatchFloor = row < prev ? row : prev;
+            }
+        }
     }
     unsigned vote = cur;
     while (vote < capIdx && l.khz[vote] < peerFloor) ++vote;
+    const bool peerRise = vote > cur && vote > dispatchFloor;
+    if (dispatchFloor > vote) vote = dispatchFloor;
     const bool changed = __atomic_load_n(&gDomain[d].voted, __ATOMIC_RELAXED) != l.index[vote];
     if (changed) {
-        if (vote > cur) __atomic_fetch_add(&gPeerRise[d], 1u, __ATOMIC_RELAXED);
+        if (peerRise) __atomic_fetch_add(&gPeerRise[d], 1u, __ATOMIC_RELAXED);
         setDomainLevel(d, vote);
     }
     if (cur != fastIdx) __atomic_store_n(&gDomain[d].demand, cur, __ATOMIC_RELAXED);
@@ -1082,8 +1110,11 @@ void perfctlCsw(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp, ui
     if (run.started && oncore && offcore && timestamp - run.started >= gQueueWaitMinAbs)
         rememberForeground(run, event, cpu_id, timestamp, *offcore, *oncore);
     run.started = 0;
+    __atomic_store_n(&run.running, event == IDLE && oncore ? 0u : 1u, __ATOMIC_RELEASE);
     if (!oncore) return;
-    __atomic_fetch_add(&run.value, 1ull, __ATOMIC_RELAXED);
+    // XNU serializes switches on each CPU. Stats readers never write here.
+    const uint64_t prior = __atomic_load_n(&run.value, __ATOMIC_RELAXED);
+    __atomic_store_n(&run.value, prior + 1, __ATOMIC_RELAXED);
     const bool resume = consumeForeground(oncore->perfctl_state);
     if (__atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED)) return;
     // Avoid the domain acquire for classes which cannot request a vote.
@@ -1156,6 +1187,8 @@ void perfctlCsw(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp, ui
     if (d == 3u && initiated && foreground && !active &&
         (tb710fu_latency_policy() & TbPower::A720Dispatch))
         want = gA720DispatchLevel;
+    if (pCoreFg && d >= 2u && !(cycle & 1u) && want)
+        __atomic_store_n(&run.running, foregroundKey(cycle, sampledMode) | want, __ATOMIC_RELEASE);
     (void)perfctlRaise(d, want, sampledMode, cycle);
 }
 
@@ -1618,9 +1651,11 @@ void governorThread(void *, wait_result_t) {
             if (screenOff && cap > kScreenOffCapKHz[d]) cap = kScreenOffCapKHz[d];
             unsigned capIdx = l.count - 1;
             while (capIdx > 0 && l.khz[capIdx] > cap) --capIdx;
+            const bool protectDispatch = d >= 2u && busy[d] < 350u && !screenOff && !woke &&
+                                         mode != TbPower::Saver && cpuTemp > 0 && !thermalTaperPm;
             const unsigned hold = TbPower::cpuDownHold(mode, screenOff, fastPoll, d1Idle);
             if (commitDomainVote(d, want, capIdx, hold, framing && !d1Idle,
-                                 d1Idle ? 0u : peerFloor, cur[d], down[d])) ++changes[d];
+                                 d1Idle ? 0u : peerFloor, cur[d], down[d], protectDispatch)) ++changes[d];
             // Publish only after the first capped vote, never an uncapped
             // maximum while bringing up a late domain.
             if (firstVote && gPerfVoteLock[d])

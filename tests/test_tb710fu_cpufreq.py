@@ -1510,6 +1510,110 @@ int main() {
 }
 """)
 
+    def test_dispatch_floor_keeps_one_sample_without_extra_hold(self):
+        self.run_cpp(REPLAY_GOVERNOR + r"""
+int main() {
+    using namespace TbPower;
+    for (unsigned d = 1; d < kDomains; ++d) {
+        setup(d, false);
+        gDomain[d].usableRows = gLevels[d].count;
+        gDomain[d].voted = -1;
+    }
+    ReplayGovernor gov;
+    perfcontrol_thread_data idleT{PERFCONTROL_CLASS_IDLE, 1}, bgT{PERFCONTROL_CLASS_BACKGROUND, 2};
+    perfcontrol_thread_data nonUiT{PERFCONTROL_CLASS_NONUI, 3}, noTidT{PERFCONTROL_CLASS_UI, 0};
+    perfcontrol_thread_data uiT{PERFCONTROL_CLASS_UI, 41}, userT{PERFCONTROL_CLASS_USER_INITIATED, 42};
+    auto csw = [&](perfcontrol_event ev, unsigned cpu, perfcontrol_thread_data *on) {
+        perfctlCsw(ev, cpu, nowNs, 0, nullptr, on, nullptr, nullptr);
+    };
+    auto arm = [&](int m, unsigned busy, unsigned ticks = 2, bool clear = true) {
+        if (clear) for (unsigned c = 0; c < kCpus; ++c) csw(IDLE, c, &idleT);
+        dark = false; cpuTempDeciC = 500; touchMach = gWiActiveEnd = 0;
+        gGpuSample.publish(0, 0, 0, 0, false); gPowerMode = m;
+        for (unsigned c = 0; c < kCpus; ++c) cpuBusyPm[c] = 800;
+        gov.tick();
+        for (unsigned d = 1; d < kDomains; ++d) gov.activity[d].quietTicks = cpuQuietFastTicks;
+        for (unsigned c = 0; c < kCpus; ++c) cpuBusyPm[c] = busy;
+        for (unsigned k = 0; k < ticks; ++k) gov.tick();
+    };
+    auto noRaise = [&](unsigned d, unsigned cpu, perfcontrol_thread_data *t) {
+        const unsigned a0 = attempts, w0 = writes, f0 = gPerfFastUps[d];
+        csw(CONTEXT_SWITCH, cpu, t);
+        assert(attempts == a0 && writes == w0 && gPerfFastUps[d] == f0);
+    };
+    // Balanced & Performance, domains 2/3, UI & USER_INITIATED at 0 and 38 pm.
+    for (int m : {Balanced, Performance}) {
+        for (unsigned busy : {0u, 38u}) {
+            for (unsigned d : {2u, 3u}) {
+                const unsigned cpu = d == 2u ? 5u : 1u;
+                for (auto *t : {&uiT, &userT}) {
+                    const unsigned exp = m == Performance ? 2u :
+                        (d == 3u && t == &userT ? gA720DispatchLevel : 3u);
+                    arm(m, busy);
+                    assert(gov.cur[d] == 8 && gov.down[d] == 2 && !gov.fastPoll);
+                    noRaise(d, cpu, t);
+                    gov.tick(); checkVote(d, exp);
+                    assert(gov.cur[d] == 0 && gDomain[d].demand == 0 && !gov.down[d] && !gPeerRise[d]);
+                    gov.tick(); checkVote(d, 0);
+                }
+            }
+        }
+    }
+    // 349 pm keeps dispatch floor for one sample; 350 pm suppresses it.
+    arm(Balanced, 349); noRaise(3, 1, &userT);
+    gov.tick(); checkVote(3, 6);
+    assert(gov.cur[3] == 3 && gDomain[3].demand == 3 && !gov.down[3] && !gPeerRise[3]);
+    gov.tick(); checkVote(3, 3);
+    arm(Balanced, 350, 3); assert(gov.down[3] == 3 && gov.fastPoll);
+    noRaise(3, 1, &userT); gov.tick(); checkVote(3, 3);
+    assert(gov.cur[3] == 3 && gDomain[3].demand == 3 && !gov.down[3]);
+    // Cap always wins and dispatchFloor clamps to prev without exceeding cap.
+    arm(Balanced, 38); noRaise(3, 1, &userT);
+    unsigned cur = 8, dn = 0;
+    assert(commitDomainVote(3, 0, 2, 1, false, 0, cur, dn, true));
+    checkVote(3, 0); assert(cur == 0 && !dn && gDomain[3].demand == 0);
+    assert(commitDomainVote(3, 8, 2, 1, false, 0, cur, dn, true));
+    checkVote(3, 2); assert(cur == 2 && gDomain[3].demand == 2);
+    assert(commitDomainVote(3, 4, 4, 1, false, 0, cur, dn, true));
+    assert(!commitDomainVote(3, 0, 4, 1, false, 0, cur, dn, true));
+    checkVote(3, 4); assert(cur == 0 && gDomain[3].demand == 0);
+    assert(commitDomainVote(3, 0, 4, 1, false, 0, cur, dn, true));
+    checkVote(3, 0);
+    // Suppressed: Saver, thermal (taper > 0 with cap unchanged), screen-off.
+    arm(Saver, 38); noRaise(2, 5, &uiT); noRaise(3, 1, &userT);
+    gov.tick(); checkVote(2, 0); checkVote(3, 0);
+    arm(Balanced, 38); noRaise(2, 5, &uiT); noRaise(3, 1, &userT);
+    cpuTempDeciC = 860; gov.tick();
+    assert(gGovTaperPm == 250 && gPerfCapLevel[2] == 8 && gPerfCapLevel[3] == 8);
+    checkVote(2, 0); checkVote(3, 0);
+    arm(Balanced, 38); noRaise(3, 1, &userT);
+    dark = true; gov.tick(); assert(gScreenOffCached); checkVote(3, 0);
+    // Suppressed: wrong mode, idle/other CSW, d1, background, no TID.
+    arm(Balanced, 38); noRaise(2, 5, &uiT); noRaise(3, 1, &userT);
+    gPowerMode = Performance; gov.tick();
+    assert(gPerfModeCached == Performance); checkVote(2, 0); checkVote(3, 0);
+    arm(Balanced, 38); noRaise(2, 5, &uiT); noRaise(3, 1, &userT);
+    csw(IDLE, 5, &idleT); csw(CONTEXT_SWITCH, 1, &nonUiT);
+    gov.tick(); checkVote(2, 0); checkVote(3, 0);
+    arm(Balanced, 38, 1); assert(gov.cur[1] == 8 && gov.down[1] == 1);
+    noRaise(1, 3, &uiT); gov.tick(); checkVote(1, 0);
+    arm(Balanced, 38); noRaise(2, 5, &bgT); noRaise(3, 1, &noTidT);
+    gov.tick(); checkVote(2, 0); checkVote(3, 0);
+    // Suppressed: wrong cycle and stale dispatch after suspend.
+    arm(Balanced, 38); noRaise(3, 1, &userT);
+    gSleepCycle += 2; cur = 8; dn = 0;
+    assert(commitDomainVote(3, 0, 8, 1, false, 0, cur, dn, true));
+    checkVote(3, 0);
+    tb710fu_cpu_sleep_prepare(); nowNs += 5 * kMs; tb710fu_cpu_sleep_resume();
+    gov.tick(); assert(gov.submitCycle == sleepCycle());
+    arm(Balanced, 38); noRaise(3, 1, &userT);
+    tb710fu_cpu_sleep_prepare(); nowNs += 5 * kMs; tb710fu_cpu_sleep_resume();
+    gov.tick(); assert(gov.submitCycle == sleepCycle());
+    arm(Balanced, 38, 2, false); gov.tick(); checkVote(3, 0);
+    assert(!gPeerRise[1] && !gPeerRise[2] && !gPeerRise[3]);
+}
+""")
+
 
 if __name__ == "__main__":
     unittest.main()
