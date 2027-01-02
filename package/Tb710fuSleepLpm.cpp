@@ -1442,6 +1442,10 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
                 else if (armcpu_gic_spi_status(kWakeSpiPmic) & 1u) gLastVotesRc = -114;
                 else if (!waitAdspRest()) gLastVotesRc = -110;
                 if (gLastVotesRc < 0) return;
+            } else if (gUfsParkRc == -11) {
+                // ufsPark returns -11 on live/unreadable UTRLDBR or UTMRLDBR.
+                gLastVotesRc = -111;
+                return;
             }
             // A last active transaction may still own a TCS. Delay only
             // for busy, before sampling vote payloads. Budget ten 10 us

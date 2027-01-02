@@ -349,15 +349,58 @@ int main() {
                 assert(!tickSuspendHook());
                 tb710fu_lpm_enter_masked();
                 const bool optional = mode >= 2 && ufs >= (mode == 3 ? 2 : 1);
-                const bool allowed = mode == 1 || (optional && !failure);
+                const bool liveDdr = mode == 1 && ufs >= 1 && failure == 4;
+                const bool allowed = (mode == 1 && !liveDdr) || (optional && !failure);
                 assert((votesWrites == 1) == allowed && (gVotesActive != 0) == allowed);
                 assert(audioChecks == (optional && (!failure || failure == 3) ? 1u : 0u));
-                assert((gLastVotesRc < 0) == (mode >= 2 && !allowed));
+                assert((gLastVotesRc < 0) == ((mode >= 2 && !allowed) || liveDdr));
+                if (liveDdr) assert(gLastVotesRc == -111 && !tcsReadyCalls && !snapshotCalls);
                 tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
                 assert(votesClears == votesWrites);
+                if (liveDdr) assert(!ufsUnparkCalls);
             }
         }
     }
+
+    // DDR-only mode suppresses TCS votes on ufsPark == -11 (live/unreadable
+    // UTRLDBR or UTMRLDBR), keeps RSC wake/OSI, never unparks, and recovers
+    // on the next clean cycle. Unrequested UFS mode 0 and other errors remain unchanged.
+    for (int ufs = 1; ufs <= 2; ++ufs) {
+        reset(true); tb710fu_lpm_init_boot();
+        gSleepRpmhMode = 1; gSleepUfsMode = ufs; storageRc = -11;
+        tb710fu_lpm_before_sleep(); assert(!tickSuspendHook());
+        tb710fu_lpm_enter_masked();
+        assert(rscWakeWrites == 1u && osiCalls == 2u && !gLastOsiRc && gUfsParkRc == -11);
+        assert(gLastVotesRc == -111 && !tcsReadyCalls && !snapshotCalls && !votesWrites && !gVotesActive);
+        tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+        assert(!votesClears && !ufsUnparkCalls);
+
+        storageRc = 0;
+        tb710fu_lpm_before_sleep(); assert(!tickSuspendHook());
+        tb710fu_lpm_enter_masked();
+        assert(rscWakeWrites == 2u && osiCalls == 4u && !gLastOsiRc && !gUfsParkRc);
+        assert(gLastVotesRc == 3 && tcsReadyCalls == 1u && snapshotCalls == 1u && votesWrites == 1u && gVotesActive);
+        tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+        assert(votesClears == 1u && !gVotesActive && ufsUnparkCalls == 1u);
+
+        constexpr int errors[] = {-12, -10, -5, -4, -3, 1};
+        for (int otherErr : errors) {
+            reset(true); tb710fu_lpm_init_boot();
+            gSleepRpmhMode = 1; gSleepUfsMode = ufs; storageRc = otherErr;
+            tb710fu_lpm_before_sleep(); assert(!tickSuspendHook());
+            tb710fu_lpm_enter_masked();
+            assert(gUfsParkRc == otherErr && gLastVotesRc == 3 && snapshotCalls == 1u && votesWrites == 1u && gVotesActive);
+            tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+            assert(votesClears == 1u && !ufsUnparkCalls);
+        }
+    }
+    reset(true); tb710fu_lpm_init_boot();
+    gSleepRpmhMode = 1; gSleepUfsMode = 0; storageRc = -11;
+    tb710fu_lpm_before_sleep(); assert(!tickSuspendHook());
+    tb710fu_lpm_enter_masked();
+    assert(!ufsParkCalls && gUfsParkRc == 1 && gLastVotesRc == 3 && snapshotCalls == 1u && votesWrites == 1u && gVotesActive);
+    tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+    assert(votesClears == 1u && !ufsUnparkCalls);
 
     // Late CPU_OFF can keep either half of the handshake denied for >3 ms.
     for (unsigned deny = 0; deny <= 1; ++deny) {
