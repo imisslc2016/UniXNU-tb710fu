@@ -52,7 +52,8 @@ volatile int32_t gLastOsiRc, gLastVotesRc, gUfsParkRc, gUfsUnparkRc, gAlarmRc;
 volatile uint32_t gVotesActive, gPmicIrqs, gPmicKeyHits, gPmicAlarmHits;
 volatile uint32_t gPmicIdleRun, gPmicWakeReason;
 uint64_t gPmicIdleTick;
-uint32_t gArmedState, gWakeKnownCount;
+uint32_t gArmedState, gWakeKnownCount, gSleepKeyHits;
+bool gSleepKeyArmed, gEntryKeyWake;
 struct { bool parked; } gUfsState;
 SleepVoteTable gDdrTable, gBusTable, gFullTable;
 
@@ -156,10 +157,10 @@ bool ensurePmicIrqInited() {
 bool ensureRpmhInited() { ++rpmhCalls; return (gRpmhReady = rpmhPresent); }
 bool ensureStatsMapped() { return true; }
 bool ensureUfsMapped() { return true; }
-uint32_t armedState;
+uint32_t armedState, beginResidencyCalls, endResidencyCalls;
 uint32_t gAdspWaitMs, gAdspAwakeMask;
-void beginResidency(uint32_t state) { armedState = state; }
-void endResidency() { armedState = 0; }
+void beginResidency(uint32_t state) { ++beginResidencyCalls; armedState = state; }
+void endResidency() { ++endResidencyCalls; armedState = 0; }
 void spinUs(uint32_t us) {
     osiPauseUs += us;
     if (us == 10u) {
@@ -229,7 +230,9 @@ int main() {
         gVotesActive = gPmicIrqs = gPmicKeyHits = gPmicAlarmHits = gPmicIdleRun = gPmicWakeReason = 0;
         gPmicIdleTick = 0u;
         customTicks = false; mockTicks = 0u; qtimerCalls = foreignCalls = 0;
-        gArmedState = 0u; gUfsState = {false};
+        gArmedState = 0u; gSleepKeyHits = 0u; gSleepKeyArmed = gEntryKeyWake = false;
+        beginResidencyCalls = endResidencyCalls = 0u;
+        gUfsState = {false};
     };
     auto expectRefused = [&](uint32_t sec) {
         wakeAfterSeconds = sec; tb710fu_lpm_before_sleep();
@@ -925,6 +928,78 @@ int main() {
     assert(pmicWakePending(true));
     gPmicKey.chn = &keyChn; gPmicAlarm.chn = nullptr;
     assert(pmicWakePending(true));
+
+    // Entry PON IRQ serviced during WillSleep: captured & consumed once,
+    // skips UFS+OSI+RPMh while preserving paired residency, no alarm/clears.
+    reset(true); tb710fu_lpm_init_boot();
+    gSleepUfsMode = 2; wakeAfterSeconds = 15u;
+    tb710fu_lpm_before_sleep();
+    keyIrqStatus = 0x80u; onPmicIrq(nullptr);
+    assert(!keyIrqStatus && gPmicKeyHits == 1u && keyClears == 2u);
+    assert(tickSuspendHook() == 1 && !alarmSetCalls && gAlarmRc == 1 && !gArmedState);
+    tb710fu_lpm_enter_masked();
+    assert(beginResidencyCalls == 1u && !armedState && !ufsParkCalls && !osiCalls &&
+           !rscWakeWrites && !votesWrites && !gVotesActive);
+    assert(tb710fu_lpm_pmic_should_wake() == 1 && gPmicWakeReason == 1u && keyClears == 2u);
+    assert(tb710fu_lpm_pmic_should_wake() == 0 && keyClears == 2u);
+    assert(tb710fu_lpm_exit_masked() == 1 && endResidencyCalls == 1u && !ufsUnparkCalls && !alarmOffCalls);
+    tb710fu_lpm_after_wake();
+    assert(!wakeAfterSeconds && wakeAfterSetCalls == 1u);
+
+    // Second clean entry after an entry-IRQ cycle enters E3 normally.
+    tb710fu_lpm_before_sleep();
+    assert(tickSuspendHook() == 0 && gArmedState == kSleepStates[3]);
+    tb710fu_lpm_enter_masked();
+    assert(beginResidencyCalls == 2u && armedState == kSleepStates[3] && ufsParkCalls == 1u &&
+           osiCalls == 2u && rscWakeWrites == 1u && votesWrites == 1u && gVotesActive);
+    assert(tb710fu_lpm_pmic_should_wake() == 0);
+    assert(tb710fu_lpm_exit_masked() == 0 && endResidencyCalls == 2u && ufsUnparkCalls == 1u && votesClears == 1u);
+    tb710fu_lpm_after_wake();
+
+    // Cancelled WillSleep with serviced PON rebaselines on the next WillSleep.
+    reset(true); tb710fu_lpm_init_boot();
+    tb710fu_lpm_before_sleep();
+    keyIrqStatus = 0x80u; onPmicIrq(nullptr);
+    assert(gPmicKeyHits == 1u);
+    tb710fu_lpm_before_sleep();
+    assert(tickSuspendHook() == 0 && gArmedState == kSleepStates[3]);
+    tb710fu_lpm_enter_masked();
+    assert(gVotesActive && votesWrites == 1u && !tb710fu_lpm_pmic_should_wake());
+    tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+
+    // Unrelated PON APID bits and invalid UINT32_MAX during WillSleep are ignored;
+    // raw latched key and non-PMIC routes stay -1.
+    reset(true); tb710fu_lpm_init_boot();
+    tb710fu_lpm_before_sleep();
+    keyIrqStatus = 0x40u; onPmicIrq(nullptr);
+    assert(!keyIrqStatus && gPmicKeyHits == 0u && keyClears == 2u);
+    keyIrqStatus = UINT32_MAX; onPmicIrq(nullptr);
+    assert(keyIrqStatus == UINT32_MAX && gPmicKeyHits == 0u && keyClears == 2u);
+    assert(!foreignCalls && gPmicIdleRun == 1u);
+    keyIrqStatus = 0u;
+    alarmIrqStatus = UINT32_MAX; onPmicIrq(nullptr);
+    assert(alarmIrqStatus == UINT32_MAX && !gPmicAlarmHits && !alarmClears && !alarmOffCalls);
+    assert(!foreignCalls && gPmicIdleRun == 2u);
+    alarmIrqStatus = 0u;
+    assert(tickSuspendHook() == 0 && gArmedState == kSleepStates[3]);
+    tb710fu_lpm_enter_masked();
+    assert(gVotesActive && votesWrites == 1u && !tb710fu_lpm_pmic_should_wake());
+    tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+
+    reset(true); tb710fu_lpm_init_boot();
+    tb710fu_lpm_before_sleep();
+    keyIrqStatus = 0x80u; onPmicIrq(nullptr);
+    keyIrqStatus = 0x80u;
+    assert(tickSuspendHook() == -1 && !gEntryKeyWake);
+    tb710fu_lpm_enter_masked();
+    assert(tb710fu_lpm_pmic_should_wake() == 1 && !keyIrqStatus);
+    tb710fu_lpm_exit_masked(); tb710fu_lpm_after_wake();
+
+    reset(true); tb710fu_lpm_init_boot();
+    tb710fu_lpm_before_sleep();
+    keyIrqStatus = 0x80u; onPmicIrq(nullptr);
+    gSleepForceWakeSpi = kWakeSpiTlmm;
+    assert(tickSuspendHook() == -1 && !gEntryKeyWake);
 }
 """
         )

@@ -232,6 +232,9 @@ volatile uint32_t gPmicWakeReason = 0u; // 1=power key, 2=rtc alarm
 volatile int32_t gAlarmRc = 1;
 volatile int32_t gAlarmTestRc = 1;
 uint32_t gArmedState = 0u; // handed from tick suspend to prepare on the masked boot core
+uint32_t gSleepKeyHits = 0u;
+bool gSleepKeyArmed = false;
+bool gEntryKeyWake = false;
 
 SocMode gBefore[kResidencyModes] = {};
 uint64_t gWindowStart = 0;
@@ -429,15 +432,16 @@ void onPmicIrq(void *) {
     uint32_t k = 0u, a = 0u;
     if (gPmicKey.rc == 0 && gPmicKey.chn) {
         k = rd32(gPmicKey.chn, kSpmiIrqStatus);
-        if (k) {
+        if (k && k != UINT32_MAX) {
+            // Publish this rising edge before acknowledging its latch.
+            if (k & gPmicKey.bit) __atomic_add_fetch(&gPmicKeyHits, 1u, __ATOMIC_RELEASE);
             wr32(gPmicKey.chn, kSpmiIrqClear, k);
             (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(k));
-            if (k & gPmicKey.bit) gPmicKeyHits = gPmicKeyHits + 1u;
         }
     }
     if (gPmicAlarm.rc == 0 && gPmicAlarm.chn) {
         a = rd32(gPmicAlarm.chn, kSpmiIrqStatus);
-        if (a) {
+        if (a && a != UINT32_MAX) {
             wr32(gPmicAlarm.chn, kSpmiIrqClear, a);
             (void)spmiWrite8(gPmicAlarm.chn, 0x14u, static_cast<uint8_t>(a));
             if (a & gPmicAlarm.bit) {
@@ -446,8 +450,10 @@ void onPmicIrq(void *) {
             }
         }
     }
+    // An unreadable status neither identifies a foreign source nor
+    // proves the IRQ made progress. Keep the storm guard active.
     if (k == 0u && a == 0u) dropForeign();
-    if (k != 0u || a != 0u) {
+    if ((k && k != UINT32_MAX) || (a && a != UINT32_MAX)) {
         gPmicIdleRun = 0u;
         gPmicIdleTick = 0u;
     } else {
@@ -1239,7 +1245,7 @@ int lpmStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
         __atomic_load_n(&gLastVotesRc, __ATOMIC_RELAXED),
         __atomic_load_n(&gLastOsiRc, __ATOMIC_RELAXED),
         route == PmicArmed ? 1u : 0u, static_cast<int>(gPmicAttachRc), gPmicSpiRb,
-        gPmicIrqs, gPmicKeyHits, gPmicAlarmHits, gPmicForeign, gPmicForeignLast, route == PmicStorm ? 1u : 0u,
+        gPmicIrqs, __atomic_load_n(&gPmicKeyHits, __ATOMIC_ACQUIRE), gPmicAlarmHits, gPmicForeign, gPmicForeignLast, route == PmicStorm ? 1u : 0u,
         gPmicKey.apid, gPmicKey.rc, gPmicAlarm.apid, gPmicAlarm.owner, gPmicAlarm.rc,
         __atomic_load_n(&gPmicWakeReason, __ATOMIC_RELAXED), gPdcVer,
         st513, st240,
@@ -1360,14 +1366,23 @@ bool pmicWakePending(bool allowForeign) {
 
 // ArmCpu calls this only after the secondary CPUs are off, with interrupts
 // masked and a routable wake SPI. C4/D4/E3 stop the local virtual timer.
-// Refusing tick suspension keeps WFI, its deadline and the PON/Hall poll.
+// Return 0 for deep entry, -1 for WFI with the PON/Hall poll, or +1
+// to check a serviced edge after board prepare and before the first wait.
 int suspendStandbyPoll() {
+    const bool armedBaseline = gSleepKeyArmed;
+    gSleepKeyArmed = false;
+    gEntryKeyWake = false;
     const uint32_t state = armcpu_sleep_deep[0];
     if (__atomic_load_n(&gSleepConfigBusy, __ATOMIC_ACQUIRE)) return -1;
     if (!state || pmicRoute() != PmicArmed || gPmicKey.rc || !gPmicKey.chn ||
         armcpu_sleep_force_wake_spi(0, 0u) != kWakeSpiPmic) return -1;
     // A key already in flight needs neither deep entry nor a new RTC alarm.
     if (rd32(gPmicKey.chn, kSpmiIrqStatus) & gPmicKey.bit) return -1;
+    // A rising PON serviced during WillSleep already cleared HW status.
+    if (armedBaseline && __atomic_load_n(&gPmicKeyHits, __ATOMIC_ACQUIRE) != gSleepKeyHits) {
+        gEntryKeyWake = true;
+        return 1;
+    }
     const uint32_t seconds = armcpu_sleep_wake_after(0, 0u);
     if (seconds) {
         gAlarmRc = spmiAlarmSet(seconds);
@@ -1382,6 +1397,9 @@ int suspendStandbyPoll() {
 // Called once from registerStandby() after ArmCpu platform sleep is registered.
 // Arms PMIC0 SPI 513 and enables default Cluster-E3 (0x0100c344) deep sleep out of the box.
 extern "C" void tb710fu_lpm_init_boot(void) {
+    gSleepKeyHits = __atomic_load_n(&gPmicKeyHits, __ATOMIC_ACQUIRE);
+    gSleepKeyArmed = false;
+    gEntryKeyWake = false;
     int depth = __atomic_load_n(&gSleepDepth, __ATOMIC_ACQUIRE);
     (void)PE_parse_boot_argn("tb710fu-sleep-depth", &depth, sizeof(depth));
     if (depth < 0) depth = 0;
@@ -1398,6 +1416,9 @@ extern "C" void tb710fu_lpm_init_boot(void) {
 extern "C" void tb710fu_lpm_before_sleep(void) {
     gArmedState = 0u;
     gAlarmRc = 1;
+    gEntryKeyWake = false;
+    gSleepKeyHits = __atomic_load_n(&gPmicKeyHits, __ATOMIC_ACQUIRE);
+    gSleepKeyArmed = true;
     (void)ensureStatsMapped();
     {
         SleepConfigUpdate update;
@@ -1434,6 +1455,7 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
     gUfsParkRc = 1;
     gUfsUnparkRc = 1;
     beginResidency(state);
+    if (gEntryKeyWake) return;
     // A new rising edge can arrive after normal IRQ delivery stops. Never
     // clear it on entry, even if the status read still returned zero.
     const auto wakeLatched = [] {
@@ -1519,7 +1541,13 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
 // Called from checkStandbyPower(513) on PMIC0 SPMI arbiter wake IRQ.
 // Returns 1=power key, 2=RTC alarm, 0=spurious/foreign.
 extern "C" int tb710fu_lpm_pmic_should_wake(void) {
+    const bool entryKey = gEntryKeyWake;
+    gEntryKeyWake = false;
     if (pmicRoute() != PmicArmed) return 0;
+    if (entryKey) {
+        gPmicWakeReason = 1u;
+        return 1;
+    }
     if (gPmicKey.chn) {
         const uint32_t st = rd32(gPmicKey.chn, kSpmiIrqStatus);
         if (st & gPmicKey.bit) {
@@ -1556,6 +1584,8 @@ extern "C" int tb710fu_lpm_pmic_should_wake(void) {
 // Masked boot-core context right after wake (inline or reset-vector sleepDeepFinish).
 // Returns 1=power key, 2=RTC alarm, 0=other/unclassified.
 extern "C" int tb710fu_lpm_exit_masked(void) {
+    gSleepKeyArmed = false;
+    gEntryKeyWake = false;
     const bool armed = pmicRoute() == PmicArmed;
     uint32_t reason = armed ? gPmicWakeReason : 0u;
     // A reset-vector wake may leave no GIC pending bit for should_wake.

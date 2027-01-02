@@ -4553,6 +4553,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
             tb710fu_lpm_after_wake();
         gWakeCycle.begin(restores);
         gEntryKey.begin();
+        if (tb710fu_lpm_before_sleep) tb710fu_lpm_before_sleep();
         __atomic_add_fetch(&gStandbyWill, 1u, __ATOMIC_RELEASE);
         kbd_set_sleeping(true);
         torchPark(false);
@@ -4584,7 +4585,6 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         if (tb710fu_a750_sleep_prepare) tb710fu_a750_sleep_prepare();
         if (tb710fu_audio_sleep_suspend) tb710fu_audio_sleep_suspend();
         if (tb710fu_cpu_sleep_prepare) tb710fu_cpu_sleep_prepare();
-        if (tb710fu_lpm_before_sleep) tb710fu_lpm_before_sleep();
         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
                     armcpu_sleep_stats.entries,
                     (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));

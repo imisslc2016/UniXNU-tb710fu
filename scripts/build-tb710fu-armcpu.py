@@ -318,20 +318,48 @@ def transform_armcpu(text):
          '    st.phase = 5;\n'
          '    return;\n'
          '  }'),
-        ('  if (gSleepPsciState != 0) {',
-         '  if (gSleepPsciState != 0 && tickTicks != 0) {'),
-        ('    if (tickTicks != 0 && suspendTick != nullptr && suspendTick () == 0) {',
+        ('  bool tickSuspended = false;\n'
+         '  uint32_t deepState = 0;\n'
+         '  if (gSleepPsciState != 0) {\n'
+         '    int (*suspendTick) (void) = __atomic_load_n (&gSleepTickSuspend, __ATOMIC_ACQUIRE);\n'
+         '    if (tickTicks != 0 && suspendTick != nullptr && suspendTick () == 0) {\n'
+         '      tickSuspended = true;\n'
+         '      tickAt = ARMCPU_SLEEP_NEVER;\n'
+         '    }',
+         '  bool tickSuspended = false;\n'
+         '  bool entryWakeCheck = false;\n'
+         '  uint32_t deepState = 0;\n'
+         '  if (gSleepPsciState != 0 && tickTicks != 0) {\n'
+         '    int (*suspendTick) (void) = __atomic_load_n (&gSleepTickSuspend, __ATOMIC_ACQUIRE);\n'
          '    if (gSleepDeep != nullptr && gSleepResetEntry != 0 && armGicSleepSpi (forcedSpi, words) &&\n'
-         '        suspendTick != nullptr && suspendTick () == 0) {'),
+         '        suspendTick != nullptr) {\n'
+         '      const int tickRc = suspendTick ();\n'
+         '      if (tickRc == 0) {\n'
+         '        tickSuspended = true;\n'
+         '        tickAt = ARMCPU_SLEEP_NEVER;\n'
+         '      } else if (tickRc == 1) {\n'
+         '        entryWakeCheck = true;\n'
+         '      }\n'
+         '    }'),
         ('        board->tick ();',
          '        if (board->should_wake (kVirtualTimerPpi)) { reason = ArmcpuWakeSource; }'),
         ('      if (event == ArmcpuTimerWake) {',
          '      if (reason == ArmcpuWakeSource) { break; }\n'
          '      if (event == ArmcpuTimerWake) {'),
-        ('  struct armcpu_sleep_storm storm = {};',
+        ('  struct armcpu_sleep_storm storm = {};\n'
+         '  uint32_t intid = ARMCPU_SLEEP_SPURIOUS;\n'
+         '  enum armcpu_wake_reason reason = ArmcpuWakeNone;\n'
+         '  for (;;) {',
          '  struct armcpu_sleep_storm storm = {};\n'
          '  uint64_t firstEmpty = 0;\n'
-         '  unsigned emptyInlines = 0;'),
+         '  unsigned emptyInlines = 0;\n'
+         '  uint32_t intid = ARMCPU_SLEEP_SPURIOUS;\n'
+         '  enum armcpu_wake_reason reason = ArmcpuWakeNone;\n'
+         '  if (entryWakeCheck && board != nullptr && board->should_wake != nullptr && board->should_wake (forcedSpi)) {\n'
+         '    intid = forcedSpi;\n'
+         '    reason = ArmcpuWakeSource;\n'
+         '  }\n'
+         '  while (reason == ArmcpuWakeNone) {'),
         # CPU_SUSPEND returns a signed PSCI status. Handle both zero-extended
         # and sign-extended negative status words before deciding to retry.
         ('      const int64_t rc = psciCall (gSleepHvc, ARMCPU_PSCI_FN_CPU_SUSPEND, deepState, gSleepResetEntry, 0);',

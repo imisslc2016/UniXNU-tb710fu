@@ -28,6 +28,7 @@ PmicSrc gPmicKey{0x013u, 0x80u, 1, 0u, nullptr, keyBuf, 0},
 volatile uint8_t *gIntrVa = intrBuf, *gChnAll = allBuf;
 uint32_t gSpmiApids = 16u, keySt = 0u, almSt = 0u, intrWord = 0u;
 volatile int32_t gAlarmRc = 1, gUfsUnparkRc = 1;
+bool gSleepKeyArmed, gEntryKeyWake;
 volatile uint32_t gPmicForeign = 0u, gPmicForeignLast = 0u, gPmicWakeReason = 0u;
 volatile uint32_t gPmicIdleRun = 0u, gVotesActive = 0u;
 uint64_t gPmicIdleTick = 0;
@@ -82,6 +83,7 @@ int main() {
         keySt = almSt = intrWord = 0u; failReadAt = failWriteReg = failWriteVal = -1; failWriteOnce = false;
         gPmicClock.obs = clkBuf; gPmicAlarm.chn = almBuf; gPmicAlarm.rc = 0;
         gPmicKey.chn = keyBuf; gPmicRoute = PmicArmed; gAlarmRc = 1;
+        gSleepKeyArmed = gEntryKeyWake = false;
         gPmicForeign = gPmicForeignLast = gPmicWakeReason = gPmicIdleRun = 0u;
     };
     auto isOp = [&](size_t i, volatile uint8_t *b, bool m, uint32_t r, uint32_t v) {
