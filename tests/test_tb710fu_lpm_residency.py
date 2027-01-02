@@ -205,6 +205,42 @@ int main() {
     pauses = smemReads = 0; wakeAfter = UINT32_MAX;
     assert(!waitAdspRest() && (gAdspAwakeMask & 2u) && gAdspWaitMs <= 500 && gAdspWaitMs >= 499);
     assert(smemReads <= 1004); // two reads per ms and one check of each other subsystem
+
+    // An empty SMEM baseline is usable only for one fully witnessed
+    // APSS interval. Cross the 32-bit low word between enter and exit.
+    constexpr uint64_t start = (1ull << 32) - 40ull;
+    constexpr uint32_t e3 = 0x0100c344u;
+    const Sub empty = makeSub(0, 0, 0, 0);
+    const Sub first = makeSub(1, start + 20, start + 60, 40);
+    auto initial = [&](Sub before, Sub after, uint32_t state = e3) {
+        gResidency = {};
+        smemReads = 0;
+        slots[0] = slots[1] = slots[2] = {};
+        nowTicks = start;
+        apssSub = adspSub = before;
+        beginResidency(state);
+        nowTicks += 100;
+        apssSub = adspSub = after;
+        endResidency();
+        assert(r.cycles == 1 && r.lastTicks == 100 && !r.samples[kAdsp]);
+        return r.lastMask;
+    };
+    assert(initial(empty, first) == (1u << kApss));
+    assert(r.lastCount[kApss] == 1 && r.samples[kApss] == 1 && r.total[kApss] == 40);
+    beginResidency(e3);
+    nowTicks += 100;
+    apssSub = makeSub(2, start + 130, start + 160, 70);
+    endResidency();
+    assert(r.cycles == 2 && r.samples[kApss] == 2 && r.total[kApss] == 70);
+    assert(!initial(empty, first, 0) && !initial(empty, empty));
+    assert(!initial(makeSub(0, 0, 0, 0, -1), first));
+    assert(!initial(makeSub(0, 0, 0, 0, 4), first));
+    assert(!initial(makeSub(0, 0, 0, 0, 8, true), first));
+    assert(!initial(empty, makeSub(1, start - 1, start + 39, 40)));
+    assert(!initial(empty, makeSub(1, start, start + 101, 101)));
+    assert(!initial(empty, makeSub(1, start + 20, start + 60, 41)));
+    assert(!initial(empty, makeSub(1, start + 20, start + 20, 0)));
+    assert(!initial(empty, makeSub(2, start + 20, start + 60, 40)));
 }
 """
         )

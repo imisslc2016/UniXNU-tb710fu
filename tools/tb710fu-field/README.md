@@ -124,6 +124,9 @@ no completed wait produce a null group. Battery results remain independent.
   by `window_ms` to estimate its share of the window. These states overlap.
   Independent rounding can add 1 ms. A zero is a measured zero. A null
   means the channel lacked a trustworthy pair for at least one cycle.
+  An initially empty APSS record qualifies only if two stable reads on
+  each side show one complete entry and exit inside the armed window
+  and the accumulated ticks match that duration exactly.
 
 The optional `penSleep` group is separate from the sleep clocks and power
 source. It takes numeric snapshots of `kern.tb710fu_pen_sleep_status` and

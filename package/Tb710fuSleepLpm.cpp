@@ -93,6 +93,8 @@ struct SocMode {
     uint32_t count;
     uint64_t accum;
     bool valid;
+    bool emptyApss = false;
+    uint64_t firstApssExit = 0;
 };
 
 // The five counters describe overlapping states. Each has independent
@@ -736,14 +738,17 @@ SocMode readSubsystem(uint16_t host, uint16_t item, bool *asleep = nullptr) {
     const uint64_t out = (static_cast<uint64_t>(w[5]) << 32) | w[4];
     const uint64_t acc = (static_cast<uint64_t>(w[7]) << 32) | w[6];
     const uint64_t now = qtimerTicks();
-    if ((!in && !out && !acc && !w[1]) || in > now || out > now) return {};
+    const bool apss = host == 0xffffu && item == 631u;
+    if (!in && !out && !acc && !w[1]) return {0, 0, false, apss};
+    if (in > now || out > now) return {};
     // An ADSP interval may already be open at either endpoint. Its
     // accumulator only includes completed intervals. APSS is awake here.
     if (in > out && item == 631u) return {};
     const uint64_t open = in > out ? now - in : 0;
     if (acc > UINT64_MAX - open) return {};
     if (asleep) *asleep = in > out;
-    return {w[1], acc + open, true};
+    const bool first = apss && w[1] == 1u && in && out > in && acc == out - in;
+    return {w[1], acc + open, true, false, first ? out : 0};
 }
 
 void readResidency(SocMode modes[kResidencyModes]) {
@@ -773,7 +778,12 @@ void endResidency() {
     for (unsigned i = 0; i < kResidencyModes; ++i) {
         const SocMode &a = gBefore[i], &b = after[i];
         r.last[i] = r.lastCount[i] = 0;
-        if (!span || !a.valid || !b.valid || b.count < a.count || b.accum < a.accum ||
+        // A stable, full-size but empty APSS record can precede the
+        // first collapse. Only accept it as a zero baseline when the
+        // sole completed interval fits entirely inside this armed window.
+        const bool first = i == kApss && gWindowState && a.emptyApss &&
+            b.firstApssExit && b.firstApssExit <= end && b.firstApssExit - b.accum >= gWindowStart;
+        if (!span || !(a.valid || first) || !b.valid || b.count < a.count || b.accum < a.accum ||
             b.accum - a.accum > span) continue;
         ++r.samples[i];
         r.lastMask |= 1u << i;
