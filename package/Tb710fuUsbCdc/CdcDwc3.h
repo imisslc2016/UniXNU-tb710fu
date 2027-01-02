@@ -162,13 +162,18 @@ static inline int tb710fu_cdc_idle_ready(const struct tb710fu_dwc3 *d,
         !tb710fu_cdc_reclaim_active(d, events_before);
 }
 
-// A missed plug notification must add at most one extra 20 ms interval.
+#define TB710FU_CDC_LIT_DETACHED_MS 32u
+#define TB710FU_CDC_DARK_DETACHED_MS 40u
+
+// A missed plug notification adds a bounded backoff on top of the 20 ms
+// idle poll: 32 ms for a confirmed-detached lit panel, 40 ms when dark.
 // Apply this only after the original cold/recovery/SETUP decisions.
 static inline unsigned tb710fu_cdc_detached_ms(const struct tb710fu_dwc3 *d,
         unsigned base_ms, uint64_t events_before, int detached, int dark, int pending)
 {
-    if (base_ms == 20u && detached && dark &&
-        tb710fu_cdc_idle_ready(d, events_before, pending)) return 40u;
+    if (base_ms == 20u && detached &&
+        tb710fu_cdc_idle_ready(d, events_before, pending))
+        return dark ? TB710FU_CDC_DARK_DETACHED_MS : TB710FU_CDC_LIT_DETACHED_MS;
     return base_ms;
 }
 

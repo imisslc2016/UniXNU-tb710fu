@@ -22,6 +22,7 @@ class CdcParkTests(unittest.TestCase):
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "CdcDwc3.h"
 #include "CdcUsbPower.h"
 typedef void *event_t;
 enum { THREAD_UNINT, THREAD_WAITING, THREAD_AWAKENED, THREAD_CONTINUE_NULL, NSEC_PER_MSEC };
@@ -189,6 +190,22 @@ int main(void) {
     on_block = revoke_hint;
     cdc_wait_poll(40, gCdcCableEpoch);
     assert(poll_wakes == old + 3 && tb710fu_cdc_dark_waits() == 2);
+    tb710fu_cdc_detached_hint(1);
+    const unsigned lit_cable = gCdcCableEpoch;
+    const uint64_t before_lit = now;
+    cdc_wait_poll(TB710FU_CDC_LIT_DETACHED_MS, lit_cable);
+    assert(now == before_lit + 32 && tb710fu_cdc_dark_waits() == 2);
+    revoke_hint();
+    cdc_wait_poll(TB710FU_CDC_LIT_DETACHED_MS, lit_cable);
+    assert(clears == prev + 3 && poll_wakes == old + 4 && tb710fu_cdc_dark_waits() == 2);
+    tb710fu_cdc_detached_hint(1);
+    during_wait = cable_bounce;
+    cdc_wait_poll(TB710FU_CDC_LIT_DETACHED_MS, gCdcCableEpoch);
+    assert(clears == prev + 4 && poll_wakes == old + 5 && (gCdcCableEpoch & 1u));
+    assert(tb710fu_cdc_dark_waits() == 2);
+    on_block = revoke_hint;
+    cdc_wait_poll(TB710FU_CDC_LIT_DETACHED_MS, gCdcCableEpoch);
+    assert(poll_wakes == old + 6 && tb710fu_cdc_dark_waits() == 2);
 }
 """
         with tempfile.TemporaryDirectory() as tmp:

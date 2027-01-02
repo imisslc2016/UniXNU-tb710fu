@@ -1898,7 +1898,8 @@ static void cdc_wait_poll(unsigned ms, uint32_t cable)
         (ms > 20u && cable != __atomic_load_n(&gCdcCableEpoch, __ATOMIC_ACQUIRE)))
         clear_wait(current_thread(), THREAD_AWAKENED);
     else {
-        if (ms > 20u) __atomic_add_fetch(&gCdcDarkWaits, 1u, __ATOMIC_RELAXED);
+        if (ms == TB710FU_CDC_DARK_DETACHED_MS)
+            __atomic_add_fetch(&gCdcDarkWaits, 1u, __ATOMIC_RELAXED);
         (void)thread_block(THREAD_CONTINUE_NULL);
     }
 }
@@ -2209,16 +2210,17 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
             }
             if (!yield_marked) cdc_lane_op(NULL, "cdcblk");
             const uint32_t cable = __atomic_load_n(&gCdcCableEpoch, __ATOMIC_ACQUIRE);
+            const int has_panel = tb710fu_backlight_is_off != NULL;
             const int dark = poll_ms == 20u && (cable & 1u) &&
-                tb710fu_backlight_is_off && tb710fu_backlight_is_off();
+                has_panel && tb710fu_backlight_is_off();
             const int pending = gPendingCmd != 0u;
             const unsigned wait_ms = tb710fu_cdc_detached_ms(&gCdc.controller, poll_ms,
-                events_before, cable & 1u, dark, pending);
+                events_before, has_panel && (cable & 1u), dark, pending);
             cdc_poll_phase(poll_ms != 20u ? kCdcPollFast :
                 !tb710fu_cdc_idle_ready(&gCdc.controller, events_before, pending) ? kCdcPollEndpoint :
-                !tb710fu_backlight_is_off ? kCdcPollNoPanel :
+                !has_panel ? kCdcPollNoPanel :
                 !(cable & 1u) ? kCdcPollNeedProof :
-                wait_ms == 40u ? kCdcPollDark : kCdcPollLit);
+                wait_ms == TB710FU_CDC_DARK_DETACHED_MS ? kCdcPollDark : kCdcPollLit);
             cdc_wait_poll(wait_ms, cable);
             if (!yield_marked) {
                 yield_marked = 1;

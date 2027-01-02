@@ -929,14 +929,19 @@ static void test_reclaim_polling(void)
     assert(tb710fu_cdc_detached_ms(d, 0, d->events, 1, 1, 0) == 0);
     assert(tb710fu_cdc_detached_ms(d, 2, d->events, 1, 1, 0) == 2);
     assert(tb710fu_cdc_detached_ms(d, 20, d->events, 0, 1, 0) == 20);
-    assert(tb710fu_cdc_detached_ms(d, 20, d->events, 1, 0, 0) == 20);
+    assert(tb710fu_cdc_detached_ms(d, 20, d->events, 1, 0, 0) == 32);
     assert(tb710fu_cdc_detached_ms(d, 20, d->events, 1, 1, 1) == 20);
+    assert(tb710fu_cdc_detached_ms(d, 0, d->events, 1, 0, 0) == 0);
+    assert(tb710fu_cdc_detached_ms(d, 2, d->events, 1, 0, 0) == 2);
+    assert(tb710fu_cdc_detached_ms(d, 20, d->events, 0, 0, 0) == 20);
+    assert(tb710fu_cdc_detached_ms(d, 20, d->events, 1, 0, 1) == 20);
     uint8_t *inhibit[] = {&d->connected, &d->failed, &d->configured, &d->dtr, &d->panic_mode,
                          &d->notification_pending, &d->pending_dtr_valid, &d->pending_address_valid,
                          &d->pending_configuration_valid, &d->setup_pending, &d->busy[1], &d->cancel_pending[2]};
     for (unsigned j = 0; j < sizeof(inhibit) / sizeof(inhibit[0]); ++j) {
         *inhibit[j] = 1;
         assert(tb710fu_cdc_detached_ms(d, 20, d->events, 1, 1, 0) == 20);
+        assert(tb710fu_cdc_detached_ms(d, 20, d->events, 1, 0, 0) == 20);
         *inhibit[j] = 0;
     }
     const uint64_t before = d->events;
@@ -944,6 +949,7 @@ static void test_reclaim_polling(void)
     tb710fu_dwc3_poll(d);
     assert(tb710fu_cdc_reclaim_active(d, before));
     assert(tb710fu_cdc_detached_ms(d, 20, before, 1, 1, 0) == 20);
+    assert(tb710fu_cdc_detached_ms(d, 20, before, 1, 0, 0) == 20);
     assert(!tb710fu_cdc_reclaim_active(d, d->events));
     d->stale[1] = 1;
     d->stale_until[1] = d->polls + 1;
