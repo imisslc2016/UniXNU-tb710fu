@@ -1928,7 +1928,8 @@ void dcvsWorker(void *, wait_result_t)
     for (;;) {
         if (idleSleepMs == 1000u)
             __atomic_fetch_add(&gDcvsDarkWaits, 1u, __ATOMIC_RELAXED);
-        tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime, &gDcvsResample);
+        tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime, &gDcvsResample,
+                              watching ? &gDcvsIdleArmed : nullptr);
         const bool fromIdle = watching;
         const int measuredMode = burstMode;
         burstMode = -1;

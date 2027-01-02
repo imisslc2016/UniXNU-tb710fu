@@ -144,6 +144,24 @@ def replay(scenario):
 
 
 class DcvsTests(unittest.TestCase):
+    def test_submit_during_idle_wait_registration(self):
+        replay(r"""
+int main() {
+    init(5);
+    s.onEnqueue = [] {
+        if (s.pos == 2) {
+            assert(gDcvsIdleArmed);
+            submit(false); // same 19.2 MHz tick as the last fence snapshot
+            assert(!gDcvsIdleArmed && gInteractionStart == s.now);
+        }
+    };
+    s.onBlock = [] { s.busyPct = s.pos == 3 ? 100 : 0; };
+    run();
+    assert(s.ticks[1].wait == 32 && !s.ticks[1].blocked);
+    assert(s.ticks[2].wait == 6 && s.ticks[3].level == 5);
+}
+""")
+
     def test_worker_exit_retires_the_render_hint(self):
         replay(r"""
 int main() {
