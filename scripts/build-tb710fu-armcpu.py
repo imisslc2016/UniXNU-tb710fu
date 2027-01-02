@@ -75,6 +75,30 @@ public:
 };
 '''
 
+# TB710FU suspends the PON/Hall poll only for a real power-down. Firmware
+# can return inline with an error, or even SUCCESS but no deliverable IRQ.
+# Keep ordinary interrupt processing (including the LPI storm guard) intact.
+SLEEP_INLINE_RECOVERY = '''    const bool special = intid >= 1020 && intid < 8192;
+    if (tickSuspended && tickAt == ARMCPU_SLEEP_NEVER) {
+      const uint64_t now = counter ();
+      if (!special) {
+        emptyInlines = 0;
+      } else {
+        // Eight empty returns within one missing poll interval indicate no progress.
+        if (emptyInlines == 0 || now - firstEmpty >= tickTicks) {
+          firstEmpty = now;
+          emptyInlines = 0;
+        }
+        if (++emptyInlines >= 8) { deepState = 0; }
+      }
+      if (deepState == 0) {
+        // Stay in WFI for this cycle. Keep the original resume callback paired.
+        tickAt = now + tickTicks;
+        sleepArmTimer (armcpu_sleep_next (wakeAt, tickAt));
+      }
+    }
+    if (special) { continue; }'''
+
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -292,10 +316,15 @@ def transform_armcpu(text):
         ('      if (event == ArmcpuTimerWake) {',
          '      if (reason == ArmcpuWakeSource) { break; }\n'
          '      if (event == ArmcpuTimerWake) {'),
-        # Let stray PCIe/Wi-Fi LPIs (INTID >= 8192) be acknowledged & counted in the
-        # storm detector instead of immediately aborting sleep on the first beacon.
-        ('    if (intid >= 1020) { continue; }',
-         '    if (intid >= 1020 && intid < 8192) { continue; }'),
+        ('  struct armcpu_sleep_storm storm = {};',
+         '  struct armcpu_sleep_storm storm = {};\n'
+         '  uint64_t firstEmpty = 0;\n'
+         '  unsigned emptyInlines = 0;'),
+        # CPU_SUSPEND returns a signed PSCI status. Handle both zero-extended
+        # and sign-extended negative status words before deciding to retry.
+        ('      const int64_t rc = psciCall (gSleepHvc, ARMCPU_PSCI_FN_CPU_SUSPEND, deepState, gSleepResetEntry, 0);',
+         '      const int32_t rc = static_cast<int32_t> (psciCall (gSleepHvc, ARMCPU_PSCI_FN_CPU_SUSPEND, deepState, gSleepResetEntry, 0));'),
+        ('    if (intid >= 1020) { continue; }', SLEEP_INLINE_RECOVERY),
         ('    if (intid >= 32 && (keep[intid / 32] & bit) != 0) {',
          '    if (armGicSleepSpi (intid, words) && (keep[intid / 32] & bit) != 0) {'),
         # If the last wake SPI storms, only a running local timer can

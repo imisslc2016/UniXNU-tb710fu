@@ -30,6 +30,57 @@ static_assert(!armGicSleepSpi(0xffffff, 32));
 int main() {}
 """)
 
+    def test_inline_psci_retry_and_standby_poll(self):
+        builder = BOARD.parents[1] / "scripts/build-tb710fu-armcpu.py"
+        recovery = runpy.run_path(str(builder))["SLEEP_INLINE_RECOVERY"]
+        self.compile_and_run(r"""
+#include <stdint.h>
+#include <assert.h>
+constexpr uint64_t ARMCPU_SLEEP_NEVER = UINT64_MAX, tickTicks = 200;
+static uint64_t timeNow, nextTimer, wakeAt, tickAt, firstEmpty;
+static unsigned emptyInlines, writes;
+static bool tickSuspended;
+static uint32_t deepState;
+static uint64_t counter() { return timeNow; }
+static void sleepArmTimer(uint64_t at) { nextTimer = at; ++writes; }
+static uint64_t armcpu_sleep_next(uint64_t a, uint64_t b) { return a < b ? a : b; }
+static bool dispatch(uint32_t intid, uint64_t at) {
+    timeNow = at;
+    do {
+""" + recovery + r"""
+        return true;
+    } while (false);
+    return false;
+}
+int main() {
+    // A shallow wait owns its existing timer.
+    assert(!dispatch(1023, 0) && !writes);
+    tickSuspended = true;
+    wakeAt = tickAt = ARMCPU_SLEEP_NEVER;
+    // PSCI error plus no IRQ: resume polling at the next 5 Hz interval.
+    assert(!dispatch(1023, 5) && tickAt == 205 && nextTimer == 205 && writes == 1);
+    assert(dispatch(513, 20) && writes == 1);
+    // A real wake and an earlier deadline both survive the handoff to WFI.
+    tickAt = ARMCPU_SLEEP_NEVER;
+    wakeAt = 150;
+    assert(dispatch(27, 50) && tickAt == 250 && nextTimer == 150 && writes == 2);
+    deepState = 1;
+    tickAt = wakeAt = ARMCPU_SLEEP_NEVER;
+    for (unsigned i = 1; i <= 10; ++i) {
+        assert(!dispatch(1023, i * tickTicks) && deepState == 1 && writes == 2);
+    }
+    const uint32_t interrupts[] = {513, 8192};
+    for (uint32_t id : interrupts) {
+        assert(dispatch(id, 2001) && !emptyInlines);
+        for (unsigned i = 0; i < 7; ++i) assert(!dispatch(1023, 2001));
+        assert(deepState == 1 && writes == 2);
+    }
+    assert(!dispatch(1020, 2002) && !deepState && writes == 3);
+    assert(tickAt == 2202 && nextTimer == tickAt);
+    assert(!dispatch(1023, 2003) && writes == 3);
+}
+""")
+
     def test_panel_time_and_invalid_samples(self):
         source = r"""
 #include <stdint.h>
