@@ -92,6 +92,12 @@ bool readGpuTemperature(uintptr_t, int &t) {
 uint64_t mach_absolute_time() { return s.now; }
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) { *out = t; }
 extern "C" uint64_t tb710fu_touch_last_mach() { return s.touchMach; }
+constexpr unsigned kDomains = 4;
+uint32_t gCurBusyPm[kDomains];
+unsigned gFrameMs = 250;
+""",
+        part(cpu, 'extern "C" bool tb710fu_cpu_frame_idle(void) {', 'extern "C" int tb710fu_power_mode(void) {'),
+        r"""
 extern "C" bool tb710fu_backlight_is_off() { return s.dark; }
 void thread_wakeup(event_t) { ++s.wakeups; }
 void clear_wait(int, int) { s.now += 1000; }
@@ -703,6 +709,100 @@ int main() {
 }
 """)
 
+    def test_verified_quiet_sample_flag_and_exclusions(self):
+        replay(r"""
+enum Case { Clean, Busy, Outstanding, Changed, Unknown, Dark, Warm, Cooling,
+            BadTemp, Forced, Touch, DisplayWait, DarkSubmit, NoBcl, Saver,
+            TooClose, Pair, Long, Late, CpuBusy, Custom };
+Case scenario;
+int main() {
+    for (Case c : {Clean, Busy, Outstanding, Changed, Unknown, Dark, Warm, Cooling,
+                   BadTemp, Forced, Touch, DisplayWait, DarkSubmit, NoBcl, Saver}) {
+        init(2);
+        scenario = c;
+        s.onBlock = [] {
+            if (s.pos != 2) return;
+            if (scenario == Busy) s.busyPct = 1;
+            if (scenario == Outstanding) submit(false);
+            if (scenario == Changed) submit(true);
+            if (scenario == Unknown) s.unknown = true;
+            if (scenario == Dark) s.dark = true;
+            if (scenario == Warm) s.temp = TbPower::thermalPolicy(TbPower::Balanced).gpuSoftTemp;
+            if (scenario == Cooling) s.temp = TbPower::thermalPolicy(TbPower::Balanced).gpuCoolTemp;
+            if (scenario == BadTemp) s.badTemp = true;
+            if (scenario == Forced) gDcvsForceLevel = 1;
+            if (scenario == Touch) s.touchMach = s.now;
+            if (scenario == DisplayWait) native_adreno_display_fence_wait();
+            if (scenario == NoBcl) gDcvsBcl = 2;
+            if (scenario == Saver) s.mode = TbPower::Saver;
+            if (scenario == DarkSubmit) { s.dark = true; submit(true); s.dark = false; }
+        };
+        run();
+        const uint64_t cur = gDcvsSample.submissions.snapshot();
+        assert(gDcvsSample.quiet(s.now, 32000000ull, cur) == (c == Clean));
+        if (c == Clean) {
+            unsigned mhz = 0, pct = 0, dc = 0;
+            assert(gDcvsSample.read(s.now, 32000000ull, mhz, pct, dc));
+            assert(mhz == kTbGpuMHz[1] && pct == 0 && dc == 520);
+        }
+    }
+
+    // One drained job is insufficient. After two well-spaced jobs,
+    // only allow early release while the next submit can wake both workers.
+    for (Case c : {Clean, TooClose, Pair, Long, Late, CpuBusy, Custom, Outstanding, Unknown}) {
+        init(21);
+        scenario = c;
+        gCurBusyPm[3] = c == CpuBusy ? 40u : 39u;
+        gFrameMs = c == Custom ? 300u : 250u;
+        s.onBlock = [] {
+            const uint64_t cur = gDcvsSample.submissions.snapshot();
+            if (s.pos == 2) {
+                assert(gDcvsSample.quiet(s.now, 32000000ull, cur));
+                submit(true);
+            }
+            if (s.pos == 4) assert(!gDcvsSample.quiet(s.now, 32000000ull, cur));
+            if (s.pos == (scenario == TooClose ? 14u : 15u)) {
+                submit(scenario != Outstanding);
+                if (scenario == Pair) submit(true);
+                if (scenario == Unknown) s.unknown = true;
+                // 19.2 MHz busy counter. Include work seen on later ticks.
+                s.counter += scenario == Long ? 38400u : 19200u;
+            }
+            if (s.pos == 17) s.counter += scenario == Late ? 19200u : 19199u;
+            if (s.pos == 20 && scenario == Clean) assert(!gDcvsIdleArmed);
+            if (s.pos == 21) {
+                assert(!!gDcvsIdleArmed == (scenario == Clean));
+                assert(gDcvsSample.quiet(s.now, 32000000ull, cur) == (scenario == Clean));
+                if (scenario == Clean) {
+                    const unsigned before = s.wakeups;
+                    submit(true);
+                    assert(!gDcvsIdleArmed && s.wakeups == before + 1);
+                    assert(!gDcvsSample.quiet(s.now, 32000000ull, cur));
+                }
+            }
+        };
+        run();
+    }
+    gCurBusyPm[3] = 0;
+    gFrameMs = 250;
+
+    // Unknown fences require a full unchanged drained interval before re-asserting quiet.
+    init(4);
+    s.onBlock = [] {
+        const uint64_t cur = gDcvsSample.submissions.snapshot();
+        if (s.pos == 2) {
+            s.unknown = true;
+        } else if (s.pos == 3) {
+            assert(!gDcvsSample.quiet(s.now, 32000000ull, cur));
+            s.unknown = false;
+        } else if (s.pos == 4) {
+            assert(!gDcvsSample.quiet(s.now, 32000000ull, cur));
+        }
+    };
+    run();
+    assert(gDcvsSample.quiet(s.now, 32000000ull, gDcvsSample.submissions.snapshot()));
+}
+""")
 
 if __name__ == "__main__":
     unittest.main()

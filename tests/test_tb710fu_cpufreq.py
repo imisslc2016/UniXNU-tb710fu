@@ -123,6 +123,137 @@ void checkVote(unsigned d, unsigned i) {
 ) + section("void perfctlCsw(", "void registerPerfControl(")
 
 
+REPLAY_GOVERNOR = r"""
+constexpr uint32_t kRegEnable = 0x0, kRegDomainState = 0x20, kRegDcvsCtrl = 0xb0, kXoKHz = 19200;
+""" + section("constexpr unsigned kDdrLevels", "struct BcmInfo {") + section(
+    "struct BwmonRegs {", "void initBwmon("
+) + r"""
+Window gL3{};
+Levels gL3Levels{};
+struct { bool ready; unsigned curLevel; } gDdr{true, 0};
+unsigned gDdrEnable = 1, gFrameMs = 250, gFramePct = 42;
+volatile uint32_t gFrameWindows = 0;
+uint32_t gDarkLongWaits = 0, gDarkShortWaits = 0;
+uint64_t gGovSampleTime = 0, gGovWindowNs = 0;
+int gGovInputDeciC = 0;
+uint32_t gGovTaperPm = 0, gGovChanges[kDomains] = {}, gGovMeanMHz[kDomains] = {}, gGovMeanBusy[kDomains] = {};
+TbPower::GpuSample gGpuSample{};
+const TbPower::GpuSample *tb710fu_dcvs_sample() { return &gGpuSample; }
+constexpr uint64_t kMs = 1000000ull;
+uint64_t nowNs = 1000 * kMs, overrideWaitNs = 0, touchMach = 0, cpuIdleNs[kCpus] = {};
+unsigned cpuBusyPm[kCpus] = {}, lastWaitMs = 0, bwmonZoneMax[2] = {}, bwmonClears[2] = {};
+int cpuTempDeciC = 500, gpuTempDeciC = 500;
+bool peerThermalReady = true;
+void (*onNsToAbs)() = nullptr;
+uint64_t mach_absolute_time() { return nowNs; }
+void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) {
+    *t = ns;
+    if (onNsToAbs) { auto f = onNsToAbs; onNsToAbs = nullptr; f(); }
+}
+void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+uint64_t tb710fu_cpu_idle_mach(int c) { return cpuIdleNs[c]; }
+uint64_t tb710fu_touch_last_mach() { return touchMach; }
+int readCpuTsensDeciC() { return cpuTempDeciC; }
+int tb710fu_a750_temp_deci_c() { return gpuTempDeciC; }
+extern "C" bool tb710fu_a750_cpu_peer_ready(uint64_t, uint64_t) { return peerThermalReady; }
+extern "C" void tb710fu_governor_policy_changed() { assert(!governor.held && !(sleepCycle() & 1u)); }
+extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t, const uint32_t *, const uint32_t *) {
+    lastWaitMs = ms;
+    const uint64_t step = overrideWaitNs == UINT64_MAX ? 0u :
+                          (overrideWaitNs ? overrideWaitNs : static_cast<uint64_t>(ms) * kMs);
+    overrideWaitNs = 0;
+    nowNs += step;
+    for (unsigned c = 0; c < kCpus; ++c) cpuIdleNs[c] += step * (1000u - cpuBusyPm[c]) / 1000u;
+}
+bool filterTurboForDomain(unsigned) { return false; }
+void buildLevels(Window &, Levels &, bool) { assert(false); }
+bool initCpuDdrVoter() { return gDdr.ready; }
+void setL3Level(unsigned level) {
+    assert(governor.held && irqEnabled && level < gL3Levels.count);
+    gL3.voted = static_cast<int>(level);
+    gL3.votedKHz = gL3Levels.khz[level];
+}
+bool sendCpuDdrVote(unsigned level) {
+    assert(governor.held && irqEnabled && level < kDdrLevels);
+    gDdr.curLevel = level;
+    return true;
+}
+uint32_t rd32(uintptr_t base, uint32_t reg) {
+    assert(governor.held && irqEnabled);
+    if (base == 0x1000) return bwmonZoneMax[0];
+    if (base == 0x2000) return bwmonZoneMax[1];
+    assert(reg == kRegEnable);
+    return 1u;
+}
+void wr32(uintptr_t base, uint32_t reg, uint32_t val) {
+    assert(governor.held && irqEnabled);
+    if (base == 0x1000 && reg == kBwmonLlccRegs.clear && (val & 1u)) {
+        bwmonZoneMax[0] = 0;
+        ++bwmonClears[0];
+    } else if (base == 0x2000 && reg == kBwmonDdrRegs.clear && (val & 1u)) {
+        bwmonZoneMax[1] = 0;
+        ++bwmonClears[1];
+    }
+}
+#define IOLog(...) ((void)0)
+""" + section("void clearBwmonPeak(", "inline uint16_t le16p(") + section(
+    "void updateWiActiveEnd(", "void perfctlWorkIntervalNotify("
+) + section(
+    "static inline uint32_t computeCpuThermalTaperPm(", "// Snapshot the existing governor."
+) + section(
+    'extern "C" void tb710fu_cpu_sleep_prepare(', '// The touch and display workloops'
+) + r"""
+struct ReplayGovernor {
+    unsigned peerEnabled = 1;
+    uint64_t peerMaxAge = 128 * kMs;
+    uint64_t gpuQuietMaxAge = 32 * kMs;
+    uint64_t lastIdle[kCpus] = {};
+    uint64_t lastT = nowNs;
+    unsigned cur[kDomains] = {};
+    unsigned down[kDomains] = {};
+    TbPower::CpuDomainActivity activity[kDomains] = {};
+    bool ready[kDomains] = {};
+    unsigned deferred = 0;
+    bool l3Ready = false;
+    unsigned curL3 = 0;
+    unsigned downL3 = 0;
+    uint64_t frameAbs = 250 * kMs, frameEnd = 0, interactionAbs = 0, highFpsEnd = 0;
+    int mode = -1;
+    TbPower::SubmitWindow submitWindow{};
+    TbPower::FrameStartup startup{};
+    TbPower::SubmitStartup submitStartup{};
+    uint32_t submitCycle = sleepCycle();
+    const TbPower::GpuSample *gpuSample = tb710fu_dcvs_sample();
+    const TbPower::LitSubmissions &submissions = gpuSample->submissions;
+    uint64_t litCursor = 0;
+    uint64_t winNs = 0;
+    uint64_t mhzNs[kDomains] = {};
+    uint64_t busyNs[kDomains] = {};
+    uint32_t changes[kDomains] = {};
+    bool fastPoll = false;
+    bool ddrInitTried = true;
+    uint64_t ddrDelayNs = 0;
+    TbPower::DdrVoteWindow ddrWindow{};
+    TbPower::SustainedLoad load{};
+    unsigned deepIdleTicks = 0;
+    bool deepIdle = false;
+    bool sustained = false;
+    uint64_t bwmonElapsedNs = 0;
+    uint32_t llccBwMbps = 0;
+    uint32_t ddrBwMbps = 0;
+    ReplayGovernor() {
+        for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = tb710fu_cpu_idle_mach(static_cast<int>(c));
+        litCursor = submissions.snapshot();
+    }
+    void tick() {
+        do {
+""" + section("        const bool darkPanel =", "    }\n}\n}  // namespace") + r"""
+        } while (false);
+    }
+};
+"""
+
+
 class CpuFreqTests(unittest.TestCase):
     def run_cpp(self, test):
         with tempfile.TemporaryDirectory() as tmp:
@@ -808,132 +939,7 @@ int main() {
 """)
 
     def test_sleep_cycle_rebasing_clears_stale_history_and_preserves_post_wake_work(self):
-        self.run_cpp(r"""
-constexpr uint32_t kRegEnable = 0x0, kRegDomainState = 0x20, kRegDcvsCtrl = 0xb0, kXoKHz = 19200;
-""" + section("constexpr unsigned kDdrLevels", "struct BcmInfo {") + section(
-    "struct BwmonRegs {", "void initBwmon("
-) + r"""
-Window gL3{};
-Levels gL3Levels{};
-struct { bool ready; unsigned curLevel; } gDdr{true, 0};
-unsigned gDdrEnable = 1, gFrameMs = 250, gFramePct = 42;
-volatile uint32_t gFrameWindows = 0;
-uint32_t gDarkLongWaits = 0, gDarkShortWaits = 0;
-uint64_t gGovSampleTime = 0, gGovWindowNs = 0;
-int gGovInputDeciC = 0;
-uint32_t gGovTaperPm = 0, gGovChanges[kDomains] = {}, gGovMeanMHz[kDomains] = {}, gGovMeanBusy[kDomains] = {};
-TbPower::GpuSample gGpuSample{};
-const TbPower::GpuSample *tb710fu_dcvs_sample() { return &gGpuSample; }
-constexpr uint64_t kMs = 1000000ull;
-uint64_t nowNs = 1000 * kMs, overrideWaitNs = 0, touchMach = 0, cpuIdleNs[kCpus] = {};
-unsigned cpuBusyPm[kCpus] = {}, lastWaitMs = 0, bwmonZoneMax[2] = {}, bwmonClears[2] = {};
-int cpuTempDeciC = 500, gpuTempDeciC = 500;
-bool peerThermalReady = true;
-void (*onNsToAbs)() = nullptr;
-uint64_t mach_absolute_time() { return nowNs; }
-void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) {
-    *t = ns;
-    if (onNsToAbs) { auto f = onNsToAbs; onNsToAbs = nullptr; f(); }
-}
-void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
-uint64_t tb710fu_cpu_idle_mach(int c) { return cpuIdleNs[c]; }
-uint64_t tb710fu_touch_last_mach() { return touchMach; }
-int readCpuTsensDeciC() { return cpuTempDeciC; }
-int tb710fu_a750_temp_deci_c() { return gpuTempDeciC; }
-extern "C" bool tb710fu_a750_cpu_peer_ready(uint64_t, uint64_t) { return peerThermalReady; }
-extern "C" void tb710fu_governor_policy_changed() { assert(!governor.held && !(sleepCycle() & 1u)); }
-extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t, const uint32_t *, const uint32_t *) {
-    lastWaitMs = ms;
-    const uint64_t step = overrideWaitNs == UINT64_MAX ? 0u :
-                          (overrideWaitNs ? overrideWaitNs : static_cast<uint64_t>(ms) * kMs);
-    overrideWaitNs = 0;
-    nowNs += step;
-    for (unsigned c = 0; c < kCpus; ++c) cpuIdleNs[c] += step * (1000u - cpuBusyPm[c]) / 1000u;
-}
-bool filterTurboForDomain(unsigned) { return false; }
-void buildLevels(Window &, Levels &, bool) { assert(false); }
-bool initCpuDdrVoter() { return gDdr.ready; }
-void setL3Level(unsigned level) {
-    assert(governor.held && irqEnabled && level < gL3Levels.count);
-    gL3.voted = static_cast<int>(level);
-    gL3.votedKHz = gL3Levels.khz[level];
-}
-bool sendCpuDdrVote(unsigned level) {
-    assert(governor.held && irqEnabled && level < kDdrLevels);
-    gDdr.curLevel = level;
-    return true;
-}
-uint32_t rd32(uintptr_t base, uint32_t reg) {
-    assert(governor.held && irqEnabled);
-    if (base == 0x1000) return bwmonZoneMax[0];
-    if (base == 0x2000) return bwmonZoneMax[1];
-    assert(reg == kRegEnable);
-    return 1u;
-}
-void wr32(uintptr_t base, uint32_t reg, uint32_t val) {
-    assert(governor.held && irqEnabled);
-    if (base == 0x1000 && reg == kBwmonLlccRegs.clear && (val & 1u)) {
-        bwmonZoneMax[0] = 0;
-        ++bwmonClears[0];
-    } else if (base == 0x2000 && reg == kBwmonDdrRegs.clear && (val & 1u)) {
-        bwmonZoneMax[1] = 0;
-        ++bwmonClears[1];
-    }
-}
-#define IOLog(...) ((void)0)
-""" + section("void clearBwmonPeak(", "inline uint16_t le16p(") + section(
-    "void updateWiActiveEnd(", "void perfctlWorkIntervalNotify("
-) + section(
-    "static inline uint32_t computeCpuThermalTaperPm(", "// Snapshot the existing governor."
-) + section(
-    'extern "C" void tb710fu_cpu_sleep_prepare(', '// The touch and display workloops'
-) + r"""
-struct ReplayGovernor {
-    unsigned peerEnabled = 1;
-    uint64_t peerMaxAge = 128 * kMs;
-    uint64_t lastIdle[kCpus] = {};
-    uint64_t lastT = nowNs;
-    unsigned cur[kDomains] = {};
-    unsigned down[kDomains] = {};
-    TbPower::CpuDomainActivity activity[kDomains] = {};
-    bool ready[kDomains] = {};
-    unsigned deferred = 0;
-    bool l3Ready = false;
-    unsigned curL3 = 0;
-    unsigned downL3 = 0;
-    uint64_t frameAbs = 250 * kMs, frameEnd = 0, interactionAbs = 0, highFpsEnd = 0;
-    int mode = -1;
-    TbPower::SubmitWindow submitWindow{};
-    TbPower::FrameStartup startup{};
-    TbPower::SubmitStartup submitStartup{};
-    uint32_t submitCycle = sleepCycle();
-    const TbPower::LitSubmissions &submissions = tb710fu_dcvs_sample()->submissions;
-    uint64_t litCursor = 0;
-    uint64_t winNs = 0;
-    uint64_t mhzNs[kDomains] = {};
-    uint64_t busyNs[kDomains] = {};
-    uint32_t changes[kDomains] = {};
-    bool fastPoll = false;
-    bool ddrInitTried = true;
-    uint64_t ddrDelayNs = 0;
-    TbPower::DdrVoteWindow ddrWindow{};
-    TbPower::SustainedLoad load{};
-    unsigned deepIdleTicks = 0;
-    bool deepIdle = false;
-    bool sustained = false;
-    uint64_t bwmonElapsedNs = 0;
-    uint32_t llccBwMbps = 0;
-    uint32_t ddrBwMbps = 0;
-    ReplayGovernor() {
-        for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = tb710fu_cpu_idle_mach(static_cast<int>(c));
-        litCursor = submissions.snapshot();
-    }
-    void tick() {
-        do {
-""" + section("        const bool darkPanel =", "    }\n}\n}  // namespace") + r"""
-        } while (false);
-    }
-};
+        self.run_cpp(REPLAY_GOVERNOR + r"""
 int main() {
     using namespace TbPower;
     gWiMaxHoldAbs = 33 * kMs;
@@ -1150,6 +1156,136 @@ int main() {
     gov.tick();
     assert(gov.submitCycle == 20 && gov.fastPoll && gPerfCapLevel[2] == 8);
     assert(!gCurBusyPm[2]);
+}
+""")
+
+    def test_sparse_frame_tail_early_release(self):
+        self.run_cpp(REPLAY_GOVERNOR + r"""
+int main() {
+    using namespace TbPower;
+    gWiMaxHoldAbs = 33 * kMs;
+    gSubmitDurationAbs = SubmitStartup::durationNs;
+    for (unsigned d = 1; d < kDomains; ++d) {
+        setup(d, false);
+        gDomain[d].usableRows = gLevels[d].count;
+        gDomain[d].voted = -1;
+    }
+    gL3.va = 0x3000;
+    gL3.usableRows = gL3Levels.count = 6;
+    gL3.voted = -1;
+    for (unsigned i = 0; i < 6; ++i) {
+        gL3Levels.index[i] = static_cast<uint8_t>(i);
+        gL3Levels.khz[i] = (i + 1u) * 300000u;
+    }
+    gBwmonLlcc.base = 0x1000;
+    gBwmonLlcc.ready = true;
+    gBwmonDdr.base = 0x2000;
+    gBwmonDdr.ready = true;
+
+    ReplayGovernor gov;
+    auto step = [&](unsigned ms) {
+        overrideWaitNs = ms * kMs;
+        gov.tick();
+    };
+    auto post = [&](unsigned ms) {
+        gGpuSample.submissions.record(true);
+        step(ms);
+    };
+    auto start = [&](int mode) {
+        touchMach = gWiActiveEnd = 0;
+        gPowerMode = mode;
+        gGpuSample.publish(0, 0, 0, 0, false);
+        step(500);
+        assert(!gFramingCached && !gov.submitWindow.count && !gov.fastPoll);
+        post(10);
+    };
+    auto quiet = [&] { gGpuSample.publish(nowNs, 231, 0, 500, true, true); };
+    for (int mode : {Balanced, Performance}) {
+        start(mode);
+        assert(gov.frameEnd == nowNs + 250 * kMs && gFramingCached);
+        assert(gov.submitWindow.count == 1 && gov.submitWindow.ageNs[0] == 0);
+        step(50);
+        assert(lastWaitMs == (mode == Performance ? 6u : policies[mode].idleCpuMs));
+        quiet();
+        step(29);
+        assert(gov.frameEnd > nowNs && gFramingCached && gov.fastPoll == (mode == Performance));
+        step(1);
+        assert(gov.submitWindow.count == 1 && gov.submitWindow.ageNs[0] == 80 * kMs);
+        assert(!gov.frameEnd && !gFramingCached && !gov.fastPoll);
+        gov.tick();
+        assert(lastWaitMs == policies[mode].idleCpuMs);
+    }
+    // Keep the four-in-250 ms detector alive across an early release.
+    start(Balanced);
+    step(60); quiet(); step(20);
+    assert(!gov.frameEnd && gov.submitWindow.count == 1);
+    post(20);
+    assert(gov.submitWindow.count == 2 && gov.submitWindow.ageNs[1] == 100 * kMs);
+    step(60); quiet(); step(20);
+    assert(gov.submitWindow.count == 2 && gFramingCached);
+    post(10);
+    assert(gov.submitWindow.count == 3);
+    post(30);
+    assert(gov.highFpsEnd == nowNs + policies[Balanced].interactionMs * kMs && !gov.submitWindow.count);
+    post(10); step(60); quiet(); step(20);
+    assert(gov.highFpsEnd > nowNs && gov.submitWindow.count == 1 && gFramingCached);
+
+    start(Balanced);
+    step(50); quiet(); step(33); // stale
+    assert(gFramingCached);
+    gGpuSample.publish(nowNs, 231, 0, 500, true, false);
+    step(6);
+    assert(gFramingCached);
+    gGpuSample.publish(nowNs, 231, 0, 500, false, true);
+    step(6);
+    assert(gFramingCached);
+    quiet();
+    assert(gGpuSample.quiet(nowNs, gov.gpuQuietMaxAge, gov.litCursor));
+    gGpuSample.submissions.record(true);
+    assert(!gGpuSample.quiet(nowNs, gov.gpuQuietMaxAge, gov.litCursor));
+    step(6);
+    assert(gFramingCached);
+
+    for (unsigned c : {0u, 1u, 3u, 5u}) {
+        start(Balanced);
+        step(60); quiet();
+        cpuBusyPm[c] = 40;
+        step(20);
+        assert(gFramingCached && gCurBusyPm[gCpuDomain[c]] == 40);
+        cpuBusyPm[c] = 39;
+        step(10);
+        assert(!gFramingCached && gCurBusyPm[gCpuDomain[c]] == 39);
+        cpuBusyPm[c] = 0;
+    }
+    start(Balanced);
+    touchMach = nowNs;
+    step(60); quiet(); step(20);
+    assert(gTouchActiveCached && gFramingCached);
+    start(Balanced);
+    step(60); quiet();
+    updateWiActiveEnd(nowNs + 25 * kMs);
+    step(20);
+    assert(gWiActiveEnd > nowNs && gFramingCached);
+    step(10);
+    assert(gWiActiveEnd && gWiActiveEnd <= nowNs && !gFramingCached);
+
+    start(Performance);
+    for (int i = 0; i < 10; ++i) {
+        quiet(); post(33);
+        assert(gov.frameEnd > nowNs && gFramingCached);
+    }
+    start(Saver);
+    step(60); quiet(); step(20);
+    assert(gov.frameEnd > nowNs && gFramingCached);
+    gFrameMs = 300;
+    gov.frameAbs = 300 * kMs;
+    start(Balanced);
+    step(60); quiet(); step(20);
+    assert(gov.frameEnd > nowNs && gFramingCached);
+    step(500);
+    gFrameMs = gov.frameAbs = 0;
+    start(Balanced);
+    assert(gov.frameEnd <= nowNs && !gFramingCached);
 }
 """)
 

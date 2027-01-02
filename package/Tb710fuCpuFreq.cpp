@@ -1289,6 +1289,8 @@ void governorThread(void *, wait_result_t) {
     // Two normal 48 ms TSENS periods plus one 32 ms sampling interval.
     uint64_t peerMaxAge = 0;
     nanoseconds_to_absolutetime(128000000ull, &peerMaxAge);
+    uint64_t gpuQuietMaxAge = 0;
+    nanoseconds_to_absolutetime(32000000ull, &gpuQuietMaxAge);
     registerPowerMode();
     registerPerfStatus();
     registerSleepCpuReport();
@@ -1317,7 +1319,8 @@ void governorThread(void *, wait_result_t) {
     TbPower::SubmitStartup submitStartup = {};
     uint32_t submitCycle = sleepCycle();
     nanoseconds_to_absolutetime(static_cast<uint64_t>(gFrameMs) * 1000000ull, &frameAbs);
-    const auto &submissions = tb710fu_dcvs_sample()->submissions;
+    const auto *gpuSample = tb710fu_dcvs_sample();
+    const auto &submissions = gpuSample->submissions;
     uint64_t litCursor = submissions.snapshot();
 
     uint64_t winNs = 0;
@@ -1423,8 +1426,6 @@ void governorThread(void *, wait_result_t) {
         const uint64_t wiEndNow = __atomic_load_n(&gWiActiveEnd, __ATOMIC_ACQUIRE);
         const bool wiFraming = !screenOff && (wiEndNow != 0u && t < wiEndNow);
         const bool highFps = interacting || (warming && touchBoost);
-        const bool framing = (t < frameEnd) || (t < highFpsEnd) || highFps || wiFraming;
-
         uint64_t busy[kDomains] = {};
         for (unsigned c = 0; c < kCpus; ++c) {
             const uint64_t idle = tb710fu_cpu_idle_mach(static_cast<int>(c));
@@ -1435,6 +1436,19 @@ void governorThread(void *, wait_result_t) {
             const unsigned d = gCpuDomain[c];
             if (b > busy[d]) busy[d] = b;
         }
+
+        // Release the 250 ms sparse-frame tail once an isolated lit submit has
+        // stayed quiet for 80 ms and GPU DCVS confirms a fresh drained queue.
+        if (gFrameMs == 250u && frameAbs && t < frameEnd && !screenOff && !woke &&
+            !resetFrames && mode != TbPower::Saver && delta == 0u &&
+            submitWindow.count == 1u && submitWindow.ageNs[0] >= TbPower::sparseQuietNs &&
+            !wiFraming && !touchBoost && !highFps && t >= highFpsEnd &&
+            busy[0] < TbPower::cpuIdlePm && busy[1] < TbPower::cpuIdlePm &&
+            busy[2] < TbPower::cpuIdlePm && busy[3] < TbPower::cpuIdlePm &&
+            gpuSample->quiet(t, gpuQuietMaxAge, litCursor)) {
+            frameEnd = 0;
+        }
+        const bool framing = (t < frameEnd) || (t < highFpsEnd) || highFps || wiFraming;
 
         const bool hotMemory = load.update(busy);
         uint64_t maxPBusy = 0;
@@ -1755,6 +1769,15 @@ void governorThread(void *, wait_result_t) {
 }
 }  // namespace
 
+// A750 checks this hint only before arming early for an isolated job.
+// The CPU governor rechecks the current interval before releasing its vote.
+extern "C" bool tb710fu_cpu_frame_idle(void) {
+    if (__atomic_load_n(&gFrameMs, __ATOMIC_ACQUIRE) != 250u) return false;
+    for (unsigned d = 0; d < kDomains; ++d)
+        if (__atomic_load_n(&gCurBusyPm[d], __ATOMIC_RELAXED) >= TbPower::cpuIdlePm) return false;
+    return true;
+}
+
 extern "C" int tb710fu_power_mode(void) {
     return __atomic_load_n(&gPowerMode, __ATOMIC_ACQUIRE);
 }
@@ -1923,7 +1946,7 @@ extern "C" void tb710fu_cpufreq_start(void) {
     gMode = mode;
     gCapKHz = capMHz * 1000u;
     gFloorKHz = minMHz * 1000u;
-    gFrameMs = frameMs;
+    __atomic_store_n(&gFrameMs, frameMs, __ATOMIC_RELEASE);
     gFramePct = framePct > 100 ? 100 : framePct;
     if (!gMode) return;
 

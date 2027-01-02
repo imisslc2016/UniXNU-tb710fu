@@ -349,17 +349,23 @@ struct DdrVoteWindow {
     }
 };
 
+// A single lit job must have settled for this long in both governors.
+constexpr uint64_t sparseQuietNs = 80000000ull;
+
 // DCVS publishes the last completed interval. Readers never access MMIO.
 // Atomic payload and timestamp let them skip an in-progress replacement.
 struct GpuSample {
+    static constexpr uint32_t quietBit = 1u << 31;
     uint64_t stamp;
     uint32_t packed;
     LitSubmissions submissions;
-    void publish(uint64_t now, unsigned mhz, unsigned pct, int tempDeciC, bool valid) {
+    void publish(uint64_t now, unsigned mhz, unsigned pct, int tempDeciC, bool valid,
+                 bool quiet = false) {
         __atomic_store_n(&stamp, 0ull, __ATOMIC_RELAXED);
         if (!valid || !now || !mhz || mhz > 4095 || pct > 100 ||
             tempDeciC <= 0 || tempDeciC >= 1500) return;
-        const uint32_t word = mhz | (pct << 12) | (static_cast<unsigned>(tempDeciC) << 19);
+        const uint32_t word = mhz | (pct << 12) | (static_cast<unsigned>(tempDeciC) << 19) |
+                              (quiet ? quietBit : 0u);
         __atomic_store_n(&packed, word, __ATOMIC_RELEASE);
         __atomic_store_n(&stamp, now, __ATOMIC_RELEASE);
     }
@@ -371,8 +377,16 @@ struct GpuSample {
         if (t != __atomic_load_n(&stamp, __ATOMIC_ACQUIRE)) return false;
         mhz = word & 4095u;
         pct = (word >> 12) & 127u;
-        tempDeciC = word >> 19;
+        tempDeciC = (word >> 19) & 4095u;
         return true;
+    }
+
+    bool quiet(uint64_t now, uint64_t maxAge, uint64_t cursor) const {
+        const uint64_t t = __atomic_load_n(&stamp, __ATOMIC_ACQUIRE);
+        if (!t || t > now || now - t > maxAge) return false;
+        const uint32_t word = __atomic_load_n(&packed, __ATOMIC_ACQUIRE);
+        if (t != __atomic_load_n(&stamp, __ATOMIC_ACQUIRE)) return false;
+        return (word & quietBit) != 0u && submissions.snapshot() == cursor;
     }
 };
 } // namespace TbPower
@@ -381,6 +395,7 @@ extern const TbPower::GpuSample *tb710fu_dcvs_sample();
 
 extern "C" int tb710fu_power_mode(void);
 extern "C" int tb710fu_latency_policy(void);
+extern "C" bool tb710fu_cpu_frame_idle(void);
 extern "C" bool tb710fu_a750_cpu_peer_ready(uint64_t now, uint64_t maxAge);
 extern "C" void tb710fu_interaction_started(uint64_t now);
 extern "C" void tb710fu_governor_policy_changed(void);

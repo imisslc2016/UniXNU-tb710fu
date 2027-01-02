@@ -45,7 +45,7 @@ class A750WaitTests(unittest.TestCase):
         stamps += cpu[cpu.index('extern "C" int tb710fu_latency_policy(void) {'):
                       cpu.index('extern "C" void tb710fu_cpu_sleep_prepare(')]
         waits = cpu[cpu.index("// The touch and display workloops"):cpu.index("void detectCpuDomains() {")]
-        start = cpu.index("    const auto &submissions = tb710fu_dcvs_sample()")
+        start = cpu.index("    const auto *gpuSample = tb710fu_dcvs_sample()")
         cursor = cpu[start:cpu.index("    uint64_t winNs =", start)]
         start = cpu.index("        bool resetFrames;")
         frames = cpu[start:cpu.index("        const uint64_t lastTouch =", start)]
@@ -94,6 +94,7 @@ bool readGpuTemperature(uintptr_t, int &t) { t = s.test == Hot ? 940 : 500; retu
 uint64_t mach_absolute_time() { return s.now; }
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) { *out = t; }
 extern "C" uint64_t tb710fu_touch_last_mach() { return s.test == Touch ? s.now : 0; }
+extern "C" bool tb710fu_cpu_frame_idle() { return true; }
 extern "C" bool tb710fu_backlight_is_off() { return s.dark; }
 void thread_wakeup(event_t e) { assert(e == &gInteractionStart); ++s.wakes; }
 void clear_wait(int, int) { ++s.early; }

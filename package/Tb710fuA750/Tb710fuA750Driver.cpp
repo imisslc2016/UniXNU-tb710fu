@@ -1917,6 +1917,7 @@ void dcvsWorker(void *, wait_result_t)
     uint64_t downshiftNs = 0, tempAgeNs = 0;
     bool tempValid = true;
     uint64_t litCursor = gDcvsSample.submissions.snapshot();
+    uint64_t sparseBudget = 0;
     TbPower::SubmitStartup submitStartup = {};
     uint32_t prevSub = 0, prevRet = 0;
     bool prevKnown = native_adreno_fences(&prevSub, &prevRet);
@@ -1949,7 +1950,7 @@ void dcvsWorker(void *, wait_result_t)
             litCursor = __atomic_load_n(&gDcvsRestartCursor, __ATOMIC_ACQUIRE);
             submitStartup = {};
             prevKnown = false;
-            lastFenceTime = highRateTime = quietNs = downshiftNs = 0;
+            lastFenceTime = highRateTime = quietNs = downshiftNs = sparseBudget = 0;
             tempValid = false;
             clearDcvsActivity();
         }
@@ -2036,12 +2037,18 @@ void dcvsWorker(void *, wait_result_t)
         bool resetFrames;
         const uint32_t litJobs = gDcvsSample.submissions.consume(litCursor, resetFrames);
         const bool screenOn = !tb710fu_backlight_is_off();
-        if (resetFrames || !screenOn) lastFenceTime = highRateTime = 0;
+        if (resetFrames || !screenOn) lastFenceTime = highRateTime = sparseBudget = 0;
         uint64_t fenceAgeNs = 1000000000ull;
         if (lastFenceTime && now >= lastFenceTime) {
             absolutetime_to_nanoseconds(now - lastFenceTime, &fenceAgeNs);
         }
         if (screenOn && litJobs) {
+            // Enter at <=5 isolated jobs/s. Once armed, a submit wakes
+            // the worker earlier than a poll. Allow two quiet windows
+            // between jobs to avoid oscillating at the sampling boundary.
+            const uint64_t gapNs = fromIdle ? 2 * TbPower::sparseQuietNs : 200000000ull;
+            sparseBudget = lastFenceTime && litJobs == 1u && fenceAgeNs >= gapNs
+                               ? 2000000ull : 0;
             // A 120/144 Hz stream can have just one submission per sample.
             const bool consecutiveFrame = fenceAgeNs && fenceAgeNs <= 20000000ull;
             if (litJobs >= 2u || consecutiveFrame) highRateTime = now;
@@ -2082,8 +2089,16 @@ void dcvsWorker(void *, wait_result_t)
         // shows up in this sample or signals the wait using a newer timestamp.
         const uint32_t forced = __atomic_load_n(&gDcvsForceLevel, __ATOMIC_RELAXED);
         const bool overrideLevel = forced >= 1u && forced <= kTop;
+        // Before allowing the CPU to release an isolated frame, arm the
+        // first-submit wake path. A new frame need not wait for the next poll.
+        const bool quietSample = extended && mode != TbPower::Saver && ok && temp < kSoftTemp &&
+                                 !busyNs && !litJobs && !resetFrames;
+        // Charge the whole interval, including late busy counter updates.
+        if (sparseBudget) sparseBudget = ok && busyNs < sparseBudget ? sparseBudget - busyNs : 0;
+        const bool earlyArm = quietSample && sparseBudget && fenceAgeNs >= TbPower::sparseQuietNs;
         const bool arm = screenOn && !cooling && !overrideLevel && !touchBoost && !dispBoost &&
-                         level <= timing.idleFloor && effPct < 3u && fenceAgeNs >= timing.idlePollNs;
+                         level <= timing.idleFloor && effPct < 3u &&
+                         (fenceAgeNs >= timing.idlePollNs || (earlyArm && tb710fu_cpu_frame_idle()));
         if (arm) __atomic_store_n(&gDcvsIdleArmed, 1u, __ATOMIC_RELEASE);
         uint32_t curSub = 0, curRet = 0;
         const bool known = native_adreno_fences(&curSub, &curRet);
@@ -2116,8 +2131,9 @@ void dcvsWorker(void *, wait_result_t)
         // desktop, web, and video compositing stay below 30% GPU utilization.
         const bool activeRender = (pct >= 35u) || (ewmaPct >= 30u);
         __atomic_store_n(&gDcvsActiveRender, activeRender ? 1u : 0u, __ATOMIC_RELAXED);
-        // The vote which applied during the measured interval, before the next decision.
-        gDcvsSample.publish(now, kTbGpuMHz[level], pct, temp, ok);
+        const bool verifiedQuiet = watching && quietSample &&
+                                   gDcvsSample.submissions.snapshot() == litCursor;
+        gDcvsSample.publish(now, kTbGpuMHz[level], pct, temp, ok, verifiedQuiet);
 
         // UI floors only apply with a lit panel and a successful BCL handshake.
         // Only real touch or Performance-mode continuous rendering raises the full
