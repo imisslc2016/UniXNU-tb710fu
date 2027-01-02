@@ -1929,6 +1929,11 @@ void dcvsWorker(void *, wait_result_t)
     uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
     bool watching = false;
     int burstMode = -1;
+    // Worker-local hint for the next submit. A parked level is not a live vote.
+    unsigned parkedLevel = 0;
+    uint64_t parkedNs = 0;
+    bool hadLoad = false;
+    int parkedMode = -1, cleanMode = -1;
     int quietMode = -1;
     for (;;) {
         if (idleSleepMs == 1000u)
@@ -1937,6 +1942,8 @@ void dcvsWorker(void *, wait_result_t)
                               watching ? &gDcvsIdleArmed : nullptr);
         const bool fromIdle = watching;
         const int measuredMode = burstMode;
+        const int priorClean = cleanMode;
+        cleanMode = -1;
         const int previousQuietMode = quietMode;
         burstMode = -1;
         quietMode = -1;
@@ -1949,6 +1956,8 @@ void dcvsWorker(void *, wait_result_t)
             ewmaPct = highTicks = 0;
             litCursor = __atomic_load_n(&gDcvsRestartCursor, __ATOMIC_ACQUIRE);
             submitStartup = {};
+            parkedLevel = 0;
+            hadLoad = false;
             prevKnown = false;
             lastFenceTime = highRateTime = quietNs = downshiftNs = sparseBudget = 0;
             tempValid = false;
@@ -2007,7 +2016,13 @@ void dcvsWorker(void *, wait_result_t)
         // Only an eligible extra rise needs an early thermal read. A short
         // completed job can use the normal TSENS cadence.
         const bool burstLoad = burstWindow && busyNs * 100u >= ns * 76u;
-        const bool sampled = burstLoad || !tempValid || cooling ||
+        // Forget the saved level one idle hold after release, or on a policy edge.
+        if (parkedLevel) {
+            if (parkedMode != mode || ns >= parkedNs) parkedLevel = 0;
+            else parkedNs -= ns;
+        }
+        const bool reclaim = parkedLevel && gDcvsSample.submissions.snapshot() != litCursor;
+        const bool sampled = burstLoad || reclaim || !tempValid || cooling ||
                              temp >= (kSoftTemp - 30) || tempAgeNs >= 48000000ull;
         if (sampled) {
             tempValid = readGpuTemperature(thermal->getVirtualAddress(), temp);
@@ -2046,7 +2061,8 @@ void dcvsWorker(void *, wait_result_t)
             // Enter at <=5 isolated jobs/s. Once armed, a submit wakes
             // the worker earlier than a poll. Allow two quiet windows
             // between jobs to avoid oscillating at the sampling boundary.
-            const uint64_t gapNs = fromIdle ? 2 * TbPower::sparseQuietNs : 200000000ull;
+            const uint64_t gapNs = (fromIdle && !parkedLevel)
+                                       ? 2 * TbPower::sparseQuietNs : 200000000ull;
             sparseBudget = lastFenceTime && litJobs == 1u && fenceAgeNs >= gapNs
                                ? 2000000ull : 0;
             // A 120/144 Hz stream can have just one submission per sample.
@@ -2096,9 +2112,24 @@ void dcvsWorker(void *, wait_result_t)
         // Charge the whole interval, including late busy counter updates.
         if (sparseBudget) sparseBudget = ok && busyNs < sparseBudget ? sparseBudget - busyNs : 0;
         const bool earlyArm = quietSample && sparseBudget && fenceAgeNs >= TbPower::sparseQuietNs;
-        const bool arm = screenOn && !cooling && !overrideLevel && !touchBoost && !dispBoost &&
-                         level <= timing.idleFloor && effPct < 3u &&
-                         (fenceAgeNs >= timing.idlePollNs || (earlyArm && tb710fu_cpu_frame_idle()));
+        const bool canMeasure = screenOn && !resetFrames && mode != TbPower::Saver &&
+                                extended && !overrideLevel && ok && !cooling && temp < kSoftTemp;
+        // Release a sustained vote after two clean samples and at least 80 ms
+        // since the last job. Arm before looking at fences, even while the
+        // previous OPP is high. Never relax the CPU's sparse-frame test.
+        const bool unboosted = canMeasure && !touchBoost && !dispBoost;
+        if (!canMeasure) parkedLevel = 0;
+        // Do not renew an old high vote on a stream of tiny periodic updates.
+        if (!canMeasure || litJobs) hadLoad = false;
+        if (canMeasure && busyNs >= 2000000ull) hadLoad = true;
+        const bool eligible = unboosted && !litJobs && level > timing.idleFloor && lastFenceTime;
+        const bool settled = eligible && !busyNs && priorClean == mode && effPct < 20u &&
+                             fenceAgeNs >= TbPower::sparseQuietNs && tb710fu_cpu_frame_idle();
+        const bool normalArm = screenOn && !cooling && !overrideLevel && !touchBoost && !dispBoost &&
+                               level <= timing.idleFloor && effPct < 3u &&
+                               (fenceAgeNs >= timing.idlePollNs || (earlyArm && tb710fu_cpu_frame_idle()));
+        const bool arm = normalArm || settled ||
+                         (fromIdle && unboosted && level == timing.idleFloor && !litJobs && !busyNs);
         if (arm) __atomic_store_n(&gDcvsIdleArmed, 1u, __ATOMIC_RELEASE);
         uint32_t curSub = 0, curRet = 0;
         const bool known = native_adreno_fences(&curSub, &curRet);
@@ -2111,10 +2142,18 @@ void dcvsWorker(void *, wait_result_t)
         const bool quietQueue = drained && prevKnown && curSub == prevSub;
         // A sample spanning a long idle wait understates the first job's
         // demand. Measure one fresh interval only if work may still be queued.
-        const bool canMeasure = screenOn && !resetFrames && mode != TbPower::Saver &&
-                                extended && !overrideLevel && ok && !cooling && temp < kSoftTemp;
-        if (fromIdle && litJobs && !drained && canMeasure) burstMode = mode;
+        const bool firstPending = fromIdle && litJobs && !drained && canMeasure;
+        if (firstPending) burstMode = mode;
+        // The submit callback runs under the ring lock after acceptance.
+        // A try-lock miss can restore a recently released vote, never
+        // establish an idle queue. Reject a mismatched or already retired job.
+        const bool sameCursor = gDcvsSample.submissions.snapshot() == litCursor;
+        const bool accepted = firstPending && sameCursor &&
+                              (!known || (prevKnown && uint32_t(curSub - prevSub) == litJobs));
+        const unsigned recover = accepted && sampled ? parkedLevel : 0u;
         watching = arm && quietQueue;
+        if (!watching) parkedLevel = 0;
+        if (eligible && !busyNs && quietQueue && sameCursor) cleanMode = mode;
         if (arm && !watching) __atomic_store_n(&gDcvsIdleArmed, 0u, __ATOMIC_RELEASE);
         if (known) prevSub = curSub;
         prevKnown = known;
@@ -2131,7 +2170,7 @@ void dcvsWorker(void *, wait_result_t)
         // desktop, web, and video compositing stay below 30% GPU utilization.
         const bool activeRender = (pct >= 35u) || (ewmaPct >= 30u);
         __atomic_store_n(&gDcvsActiveRender, activeRender ? 1u : 0u, __ATOMIC_RELAXED);
-        const bool verifiedQuiet = watching && quietSample &&
+        const bool verifiedQuiet = watching && normalArm && quietSample &&
                                    gDcvsSample.submissions.snapshot() == litCursor;
         gDcvsSample.publish(now, kTbGpuMHz[level], pct, temp, ok, verifiedQuiet);
 
@@ -2242,6 +2281,19 @@ void dcvsWorker(void *, wait_result_t)
             while (target < kMediumLevel && target < ceiling && kTbGpuMHz[target] < need)
                 ++target;
         }
+        // A submit racing the downvote clears the watch. governor_wait
+        // rechecks it after enqueue, including a same-tick submission.
+        if (settled && watching && sameCursor && uiFloor == timing.idleFloor &&
+            target > timing.idleFloor && mode == tb710fu_power_mode() && !tb710fu_backlight_is_off() &&
+            __atomic_load_n(&gDcvsForceLevel, __ATOMIC_RELAXED) == forced &&
+            __atomic_load_n(&gDcvsIdleArmed, __ATOMIC_ACQUIRE) &&
+            gDcvsSample.submissions.snapshot() == litCursor) {
+            parkedLevel = hadLoad ? target : 0u;
+            parkedMode = mode;
+            parkedNs = timing.idleNs;
+            target = timing.idleFloor;
+        }
+        if (recover > target) target = recover;
         // Apply the interaction floor even when the proportional ramp starts
         // at level 1. Thermal limits below always have the final vote.
         if (!cooling && target < uiFloor) target = uiFloor;
@@ -2254,7 +2306,8 @@ void dcvsWorker(void *, wait_result_t)
             // PM, recovery or a policy edge can race the fence snapshot.
             // Never start an extra upvote for a sample already known stale.
             if (dcvsInterrupted(cycle)) continue;
-            if (target > level && (mode != tb710fu_power_mode() ||
+            if (target > level && (__atomic_load_n(&gDcvsForceLevel, __ATOMIC_RELAXED) != forced ||
+                                   mode != tb710fu_power_mode() ||
                                    (screenOn && tb710fu_backlight_is_off()))) continue;
             if (!sendDcvsVote(target)) { native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u; break; }
             level = target;

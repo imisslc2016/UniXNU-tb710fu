@@ -804,5 +804,151 @@ int main() {
 }
 """)
 
+    def test_lit_late_release_and_exclusions(self):
+        replay(r"""
+enum Case { Clean, TooSoon, CpuBusy, BadTemp, Unknown, Forced, ModeChange, RaceFence };
+Case scenario;
+bool armedAt9, armedAt10;
+int main() {
+    for (Case c : {Clean, TooSoon, CpuBusy, BadTemp, Unknown, Forced, ModeChange, RaceFence}) {
+        init(10);
+        scenario = c;
+        armedAt9 = armedAt10 = false;
+        gCurBusyPm[3] = c == CpuBusy ? 40u : 0u;
+        s.onBlock = [] {
+            if (s.pos == 2) submit(false);
+            else if (s.pos == 3) s.busyPct = 100;
+            else if (s.pos == 4) { s.busyPct = 0; s.retired = s.submits; }
+            else if (s.pos == 6 && scenario == BadTemp) s.badTemp = true;
+            else if (s.pos == 8) {
+                if (scenario == TooSoon) s.ticks[7].blocked = 9;
+                if (scenario == Unknown) s.unknown = true;
+                if (scenario == Forced) gDcvsForceLevel = 3;
+                if (scenario == ModeChange) s.mode = TbPower::Performance;
+            }
+        };
+        s.onFence = [] { if (s.pos == 8 && scenario == RaceFence) submit(false); };
+        s.onEnqueue = [] {
+            if (s.pos == 8 && scenario != BadTemp)
+                assert(!gDcvsIdleArmed && s.ticks[7].level == 5u && s.ticks[7].wait == 16u);
+            if (s.pos == 9) {
+                armedAt9 = gDcvsIdleArmed != 0u;
+                if (scenario == Clean)
+                    assert(gDcvsSample.stamp &&
+                           !gDcvsSample.quiet(s.now, 32000000ull, gDcvsSample.submissions.snapshot()));
+            }
+            if (s.pos == 10) armedAt10 = gDcvsIdleArmed != 0u;
+        };
+        run();
+        assert(s.ticks[2].wait == 6u && s.ticks[3].level == 5u && armedAt9 == (c == Clean));
+        if (c == Clean) {
+            assert(s.ticks[8].wait == 32u && s.ticks[8].level == 1u);
+        } else if (c == TooSoon) {
+            assert(s.ticks[8].wait == 16u && s.ticks[8].level == 5u);
+            assert(armedAt10 && s.ticks[9].wait == 32u && s.ticks[9].level == 1u);
+        } else {
+            const unsigned expect = c == BadTemp ? 1u : (c == Forced ? 3u : (c == ModeChange ? 5u : 4u));
+            assert(s.ticks[8].wait == 16u && s.ticks[8].level == expect);
+        }
+    }
+    gCurBusyPm[3] = 0u;
+}
+""")
+
+    def test_lit_parked_recovery_and_races(self):
+        replay(r"""
+enum Case { WakeBlock, WakeReg, WakeVote, LockBusy, RaceFence, Retired, BadTemp, Forced, ModeChange, InTime, Expired, Pm };
+Case scenario;
+unsigned wakes;
+int main() {
+    for (Case c : {WakeBlock, WakeReg, WakeVote, LockBusy, RaceFence, Retired, BadTemp, Forced, ModeChange, InTime, Expired, Pm}) {
+        init(11);
+        // Performance has no Balanced two-submit floor to mask a failed restore.
+        s.mode = TbPower::Performance;
+        scenario = c;
+        wakes = 0;
+        s.onBlock = [] {
+            if (s.pos == 2) submit(false);
+            else if (s.pos == 3) s.busyPct = 100;
+            else if (s.pos == 4) { s.busyPct = 0; s.retired = s.submits; }
+            else if (s.pos == 9) {
+                if (scenario == WakeBlock) {
+                    wakes = s.wakeups; submit(false); assert(s.wakeups > wakes && !gDcvsIdleArmed);
+                } else if (scenario == RaceFence || scenario == Retired) submit(scenario == Retired);
+                else if (scenario == BadTemp) { s.badTemp = true; submit(false); }
+                else if (scenario == Forced) { gDcvsForceLevel = 3; submit(false); }
+                else if (scenario == LockBusy) { s.unknown = true; submit(false); }
+                else if (scenario == ModeChange) { s.mode = TbPower::Balanced; submit(false); }
+                else if (scenario == InTime || scenario == Expired) {
+                    s.ticks[8].blocked = scenario == InTime ? 449 : 450;
+                    submit(false);
+                }
+                else if (scenario == Pm) {
+                    tb710fu_a750_sleep_prepare(); tb710fu_a750_sleep_resume(); submit(false);
+                }
+            }
+        };
+        s.onVote = [](unsigned level) {
+            if (scenario == WakeVote && s.pos == 8 && level == 1u) {
+                wakes = s.wakeups; submit(false); assert(s.wakeups > wakes && !gDcvsIdleArmed);
+            }
+        };
+        s.onEnqueue = [] {
+            if (s.pos == 9 && scenario == WakeReg) {
+                assert(gDcvsIdleArmed); wakes = s.wakeups; submit(false);
+                assert(s.wakeups > wakes && !gDcvsIdleArmed);
+            }
+        };
+        s.onFence = [] { if (scenario == RaceFence && s.pos == 9) submit(false); };
+        run();
+        assert(s.ticks[2].wait == 6u && s.ticks[3].level == 5u);
+        assert(s.ticks[8].wait == 24u && s.ticks[8].level == 1u);
+        if (c == WakeReg || c == WakeVote) assert(!s.ticks[8].blocked);
+        if (c == WakeBlock) assert(s.ticks[8].blocked == 24u);
+        const bool recovered = c == WakeBlock || c == WakeReg || c == WakeVote || c == LockBusy || c == InTime;
+        const unsigned expectWait = (c == Retired || c == BadTemp || c == Forced) ? 16u : 6u;
+        const unsigned expectLevel = recovered ? 5u : (c == Forced ? 3u : 1u);
+        assert(s.ticks[9].wait == expectWait && s.ticks[9].level == expectLevel);
+        if (c == Pm) assert(s.ticks[10].wait == 16u && s.ticks[10].level == 1u);
+    }
+}
+""")
+
+    def test_lit_parked_recovery_tiny_job_does_not_renew(self):
+        replay(r"""
+static bool heavy;
+static unsigned wakes;
+int main() {
+    for (bool h : {false, true}) {
+        heavy = h;
+        wakes = 0;
+        init(17);
+        s.mode = TbPower::Performance;
+        s.onBlock = [] {
+            if (s.pos == 2) submit(false);
+            else if (s.pos == 3) s.busyPct = 100;
+            else if (s.pos == 4) { s.busyPct = 0; s.retired = s.submits; }
+            else if (s.pos == 9) {
+                wakes = s.wakeups; submit(false);
+                assert(s.wakeups > wakes && !gDcvsIdleArmed);
+            } else if (s.pos == 10) {
+                s.counter += heavy ? 38400u : 15360u; // 2.0 ms vs 0.8 ms at 19.2 MHz XO
+                s.retired = s.submits;
+            } else if (s.pos == 16) {
+                wakes = s.wakeups; submit(false);
+                assert(s.wakeups > wakes && !gDcvsIdleArmed);
+            }
+        };
+        run();
+        assert(s.ticks[2].wait == 6u && s.ticks[3].level == 5u);
+        assert(s.ticks[8].wait == 24u && s.ticks[8].level == 1u);
+        assert(s.ticks[9].wait == 6u && s.ticks[9].level == 5u);
+        assert(s.ticks[10].wait == 10u && s.ticks[10].level == 5u);
+        assert(s.ticks[15].wait == 24u && s.ticks[15].level == 1u);
+        assert(s.ticks[16].wait == 6u && s.ticks[16].level == (h ? 5u : 1u));
+    }
+}
+""")
+
 if __name__ == "__main__":
     unittest.main()
