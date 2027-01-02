@@ -1387,7 +1387,9 @@ void perfctlCsw(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp, ui
     if (d == 3u && initiated && foreground && !active &&
         (tb710fu_latency_policy() & TbPower::A720Dispatch))
         want = gA720DispatchLevel;
-    if (pCoreFg && d >= 2u && !(cycle & 1u) && want)
+    // D1 shares APC1 with X4. Protect only a live vote above the idle knee
+    // when a downshift samples the interval just before dispatch.
+    if (pCoreFg && (d >= 2u || want > levels.idleKnee) && !(cycle & 1u) && want)
         __atomic_store_n(&run.running, foregroundKey(cycle, sampledMode) | want, __ATOMIC_RELEASE);
     (void)perfctlRaise(d, want, sampledMode, cycle,
                        pCoreFg ? PerfVote::Foreground : PerfVote::Normal);
@@ -1917,7 +1919,7 @@ void governorThread(void *, wait_result_t) {
             if (screenOff && cap > kScreenOffCapKHz[d]) cap = kScreenOffCapKHz[d];
             unsigned capIdx = l.count - 1;
             while (capIdx > 0 && l.khz[capIdx] > cap) --capIdx;
-            const bool protectDispatch = interactive && d >= 2u && busy[d] < 350u;
+            const bool protectDispatch = interactive && d >= 1u && busy[d] < 350u;
             const unsigned hold = TbPower::cpuDownHold(mode, screenOff, fastPoll, d1Idle);
             if (commitDomainVote(d, want, capIdx, hold, framing && !d1Idle,
                                  d1Idle ? 0u : peerFloor, cur[d], down[d], protectDispatch, idle)) ++changes[d];

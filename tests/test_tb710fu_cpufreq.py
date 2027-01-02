@@ -1670,7 +1670,7 @@ int main() {
             gov.tick(); assert(!insideWrite); checkVote(3, 0);
         }
     }
-    // Suppressed: wrong mode, idle/other CSW, d1, background, no TID.
+    // Suppressed: wrong mode, idle/other CSW, cold d1, background, no TID.
     arm(Balanced, 38); noRaise(2, 5, &uiT); noRaise(3, 1, &userT);
     gPowerMode = Performance; gov.tick();
     assert(gPerfModeCached == Performance); checkVote(2, 0); checkVote(3, 0);
@@ -1692,6 +1692,39 @@ int main() {
     tb710fu_cpu_sleep_prepare(); nowNs += 5 * kMs; tb710fu_cpu_sleep_resume();
     gov.tick(); assert(gov.submitCycle == sleepCycle());
     arm(Balanced, 38, 2, false); gov.tick(); checkVote(3, 0);
+    assert(!gPeerRise[1] && !gPeerRise[2] && !gPeerRise[3]);
+
+    // On the shared D1 rail a cold dispatch still gets no floor. A live
+    // foreground run requested above idleKnee can collide with a downshift:
+    // the previous sample saw 449 pm, but the next may see just 0 or 21 pm.
+    for (int m : {Balanced, Performance}) {
+        for (unsigned busy : {0u, 21u}) {
+            for (unsigned cpu : {3u, 4u}) {
+                for (auto *t : {&uiT, &userT}) {
+                    arm(m, 449, 1);
+                    assert(gov.cur[1] == 8 && gov.down[1] == 1 && gCurBusyPm[1] == 449);
+                    noRaise(1, cpu, t);
+                    csw(IDLE, cpu == 3u ? 4u : 3u, &idleT);
+                    for (unsigned &b : cpuBusyPm) b = busy;
+                    gov.tick(); checkVote(1, 6);
+                    assert(!gov.cur[1] && !gov.down[1] && !gDomain[1].demand &&
+                           !gDomain[1].tailMode && !gDomain[1].parkedLevel && !gPeerRise[1]);
+                    gov.tick(); checkVote(1, 0);
+                }
+            }
+        }
+    }
+    arm(Balanced, 449, 1); noRaise(1, 3, &uiT);
+    for (unsigned &b : cpuBusyPm) b = 21;
+    csw(IDLE, 3, &idleT); gov.tick(); checkVote(1, 0);
+    gQueueWaitMinAbs = 2 * kMs; gQueueWaitMaxAbs = 1000 * kMs;
+    perfcontrol_thread_data queued{PERFCONTROL_CLASS_UI, 43, gQueueWaitMinAbs};
+    arm(Balanced, 21, 1); noRaise(1, 4, &queued);
+    gov.tick(); checkVote(1, 6); gov.tick(); checkVote(1, 0);
+    arm(Balanced, 21, 1); noRaise(1, 3, &queued);
+    gPowerMode = Performance; gov.tick(); checkVote(1, 0);
+    arm(Balanced, 21, 1); noRaise(1, 3, &queued);
+    cpuTempDeciC = 860; gov.tick(); checkVote(1, 0);
     assert(!gPeerRise[1] && !gPeerRise[2] && !gPeerRise[3]);
 }
 """)
